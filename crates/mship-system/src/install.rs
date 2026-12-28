@@ -91,9 +91,7 @@ fn running_vms() -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| {
-            std::fs::read_to_string(e.path().join("run.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok()).is_some_and(|p| unsafe { libc::kill(p, 0) } == 0)
-        })
+        .filter(|e| mship_core::vmm::launcher(&e.path()).is_some())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect()
 }

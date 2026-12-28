@@ -162,7 +162,7 @@ impl Phone {
     }
 
     fn launcher_pid(&self) -> Option<i32> {
-        read(self.vm.dir.join("run.pid")).trim().parse().ok()
+        mship_core::vmm::launcher(&self.vm.dir)
     }
 
     /// The test VM's crosvm processes.

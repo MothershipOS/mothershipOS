@@ -26,11 +26,12 @@ python () {
             else:
                 uris.append("file://%s;subdir=fw" % port_file(d, f['local']))
     d.setVar('SRC_URI', ' '.join(uris))
+    d.setVar('SYSTEM_STAMP', port_stamp(d, 'system'))
 }
 
 do_compile[cleandirs] = "${B}/root"
 python do_compile() {
-    import hashlib, re, shutil, subprocess
+    import hashlib, json, re, shutil, subprocess
     b, u, port = d.getVar('B'), d.getVar('UNPACKDIR'), d.getVar('PORT_DIR')
     root = b + '/root'
     shutil.copytree(u + '/in' + port + '/rootfs', root, symlinks=True, dirs_exist_ok=True)
@@ -51,6 +52,10 @@ python do_compile() {
                 o.write(data)
     if (d.getVar('PORT_PACKAGES') or '').strip():
         shutil.copytree(d.getVar('STAGING_DIR_HOST') + '/usr/local/lib/mothership', root + '/usr/local/lib/mothership', dirs_exist_ok=True)
+    # which sources this is, for the handle tests' results
+    os.makedirs(root + '/usr/share/mothership', exist_ok=True)
+    with open(root + '/usr/share/mothership/build.json', 'w') as f:
+        json.dump({'device': os.path.basename(port), 'system': d.getVar('SYSTEM_STAMP')}, f)
     # its units: enabled by their [Install], as systemctl enable would
     units = root + '/etc/systemd/system'
     for n in sorted(os.listdir(units)) if os.path.isdir(units) else []:

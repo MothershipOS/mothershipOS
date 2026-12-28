@@ -1,7 +1,7 @@
 //! mship-dev: the mothershipOS developer tools, run on the PC, for the port named by `MSHIP_PORT` (default
 //! nio).
 //!
-//! The dev link (USB NCM: the PC is 10.42.0.1, the phone 10.42.0.2): `sh`, `proxy`, `deploy`.
+//! The dev link (USB NCM: the PC is 10.42.0.1, the phone 10.42.0.2): `sh`, `proxy`, `deploy`, `handles`.
 //! The diagnostic initramfs (USB ACM): `console`. Recovery: `edl`. The debug UART: `uart`. Backups to the NAS:
 //! `backup`. (One-off prototypes stay in archive/prototypes.)
 
@@ -9,6 +9,7 @@ mod backup;
 mod console;
 mod deploy;
 mod edl;
+mod handles;
 mod live;
 mod proxy;
 mod serial;
@@ -93,6 +94,8 @@ enum Cmd {
         /// Sahara command mode only: serial, hardware id, OEM PK hash (secure boot or not); nothing is loaded
         #[arg(long)] info: bool,
     },
+    /// The handle tests on the phone, and their results for the build
+    Handles { #[command(subcommand)] cmd: handles::Cmd },
     /// The debug UART and the phone's USB mode in the terminal
     Uart { device: Option<String> },
     /// Raw partitions of the phone onto the NAS, verified end to end (--nas user@host, or MSHIP_NAS)
@@ -147,6 +150,7 @@ fn run(cli: Cli) -> Result<i32> {
                 expect, commit, reset,
             })
         }
+        Cmd::Handles { cmd } => handles::main(cmd),
         Cmd::Uart { device } => uart::main(device),
         Cmd::Backup { cmd, nas } => backup(cmd, nas),
     }

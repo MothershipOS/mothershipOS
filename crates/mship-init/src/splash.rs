@@ -62,6 +62,10 @@ fn el2(args: &[&str]) {
 /// Fork a child that shows the el2 splash and drives it through the boot. Returns immediately; the child polls
 /// for the framebuffer, draws HYP→EL2, and exits on its own. Never blocks init.
 pub fn start() {
+    // a phone whose boot image has no el2 keeps its boot logo, and main.rs raises the backlight
+    if !Path::new(EL2).exists() {
+        return;
+    }
     match unsafe { libc::fork() } {
         0 => {
             // wait for the DRM fbdev to appear (display probes a few seconds in), up to ~20 s, so /dev/tty1 is

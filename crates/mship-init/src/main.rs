@@ -434,9 +434,24 @@ fn ram_host() -> ! {
 // SAFETY: this only ever FEEDS the watchdog; it never disables it (never writes WDT_EN=0, never closes
 // /dev/watchdog with the magic 'V'). The hardware stays armed; if this thread ever stops, the phone resets.
 const WDIOC_KEEPALIVE: libc::c_ulong = 0x8004_5705; // _IOR('W', 5, int)
-const WDT_BASE: libc::off_t = 0x1798_0000; // APSS watchdog register block (SDM845, kpss layout)
+/// The SoCs whose watchdog is fed here. Elsewhere it is left alone: nio's boot loader turns it off.
+const WDT_FED: &[&str] = &["qcom,apss-wdt-sdm845"];
 const WDT_RST: usize = 0x04; // writing 1 here resets (pets) the bark/bite counter
 const WDT_STS: usize = 0x0c; // status register; read back to flush the pet write to hardware
+
+/// The watchdog's registers from its device tree node (`compatible`, `reg`), if it is one to feed. Never a fixed address:
+/// at another SoC's there is something else, or nothing, and the phone hangs before it has USB.
+fn wdt_base(compatible: &[u8], reg: &[u8]) -> Option<libc::off_t> {
+    compatible.split(|b| *b == 0).any(|c| WDT_FED.iter().any(|w| w.as_bytes() == c)).then_some(())?;
+    // #address-cells = 2 in the SoC's node
+    libc::off_t::try_from(u64::from_be_bytes(reg.get(..8)?.try_into().ok()?)).ok().filter(|a| *a != 0)
+}
+
+fn wdt_to_feed() -> Option<libc::off_t> {
+    fs::read_dir("/proc/device-tree/soc@0").ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("watchdog@")))
+        .find_map(|p| wdt_base(&fs::read(p.join("compatible")).ok()?, &fs::read(p.join("reg")).ok()?))
+}
 
 /// Pet the APSS hardware watchdog forever on a background thread, by writing 1 to WDT_RST (exactly the
 /// pet the bringup kernel uses) via /dev/mem, plus the /dev/watchdog keepalive. After each write we read a
@@ -444,14 +459,15 @@ const WDT_STS: usize = 0x0c; // status register; read back to flush the pet writ
 /// hardware (without it the register write does not take effect and the phone still bites ~32 s in).
 /// Best-effort and non-blocking. This only ever FEEDS the watchdog; it never disables it.
 fn watchdog_pet() {
-    std::thread::spawn(|| {
+    let Some(wdt) = wdt_to_feed() else { return log("WATCHDOG none to feed on this phone") };
+    std::thread::spawn(move || {
         // Primary: map the WDT register block through /dev/mem (STRICT_DEVMEM allows this MMIO; it is not RAM).
         let base: *mut u8 = {
             let memfd = unsafe { libc::open(cstr("/dev/mem").as_ptr(), libc::O_RDWR | libc::O_SYNC | libc::O_CLOEXEC) };
             if memfd < 0 {
                 std::ptr::null_mut()
             } else {
-                let m = unsafe { libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, WDT_BASE) };
+                let m = unsafe { libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, wdt) };
                 unsafe { libc::close(memfd) };
                 if m == libc::MAP_FAILED { std::ptr::null_mut() } else { m as *mut u8 }
             }
@@ -505,6 +521,11 @@ fn sensors_warmup() {
         let name = fs::read_to_string(p.join("name")).unwrap_or_default();
         let name = name.trim();
         if !(name.contains("slpi") || name == "dsps" || name.contains("sdsp")) {
+            continue;
+        }
+        // its firmware is on the root on some phones: the root's service starts it there
+        let fw = fs::read_to_string(p.join("firmware")).unwrap_or_default();
+        if !["", ".zst", ".xz"].iter().any(|x| Path::new(&format!("/lib/firmware/{}{x}", fw.trim())).is_file()) {
             continue;
         }
         if fs::read_to_string(p.join("state")).map(|s| s.trim() == "offline").unwrap_or(false) {
@@ -603,4 +624,17 @@ fn main() -> ExitCode {
             2
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_watchdog_of_a_known_soc_is_fed() {
+        let reg = |a: u64| [a.to_be_bytes(), 0x1000u64.to_be_bytes()].concat();
+        assert_eq!(wdt_base(b"qcom,apss-wdt-sdm845\0qcom,kpss-wdt\0", &reg(0x1798_0000)), Some(0x1798_0000));
+        assert_eq!(wdt_base(b"qcom,apss-wdt-sm8250\0qcom,kpss-wdt\0", &reg(0x17c1_0000)), None); // nio
+        assert_eq!(wdt_base(b"qcom,apss-wdt-sdm845\0", &[0; 4]), None);
+    }
 }

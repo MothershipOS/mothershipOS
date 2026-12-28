@@ -49,6 +49,13 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Output without the prompt at its end (`# `, the RAM host's `~ # `)
+fn without_prompt(s: &str) -> &str {
+    let t = s.trim_end();
+    let Some(t) = t.strip_suffix('#') else { return s };
+    t.strip_suffix("~ ").or_else(|| t.strip_suffix("/ ")).unwrap_or(t)
+}
+
 /// (output, exit status; None: timed out)
 pub fn run(cmd: &str, timeout: Duration) -> Result<(String, Option<i32>)> {
     let mut s = TcpStream::connect_timeout(&HOST.parse()?, Duration::from_secs(5))?;
@@ -111,6 +118,8 @@ pub fn run(cmd: &str, timeout: Duration) -> Result<(String, Option<i32>)> {
     let text = strip_ansi(&String::from_utf8_lossy(&buf).replace('\r', ""));
     // the echoed first line (the command with stty) goes
     let text = text.split_once("stty -echo").map_or(text.clone(), |(_, r)| r.split_once('\n').map_or(String::new(), |(_, r)| r.to_string()));
+    // the marker's line is read after the command: the shell's prompt for it comes before the marker
+    let text = if rc.is_some() { without_prompt(&text) } else { &text };
     let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("echo ZQ") && !matches!(l.trim(), "~ #" | "/ #")).collect();
     Ok((lines.join("\n").trim().to_string(), rc))
 }
@@ -119,4 +128,18 @@ pub fn main(cmd: &str, timeout: f64) -> Result<i32> {
     let (out, rc) = run(cmd, Duration::from_secs_f64(timeout))?;
     println!("{out}");
     Ok(rc.unwrap_or(124))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_prompt;
+
+    #[test]
+    fn the_prompt_is_not_output() {
+        assert_eq!(without_prompt("active\n# "), "active\n");
+        assert_eq!(without_prompt("{}\n~ # "), "{}\n");
+        assert_eq!(without_prompt("no newline# "), "no newline");
+        assert_eq!(without_prompt("ends in ##\n# "), "ends in ##\n");
+        assert_eq!(without_prompt("plain\n"), "plain\n");
+    }
 }

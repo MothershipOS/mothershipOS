@@ -190,8 +190,7 @@ fn inside(p: &str) -> bool {
 }
 
 fn running(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("run.pid")).ok().and_then(|p| p.trim().parse::<i32>().ok())
-        .is_some_and(|p| unsafe { libc::kill(p, 0) } == 0)
+    mship_core::vmm::launcher(dir).is_some()
 }
 
 /// What a source brought: files, directories, symlinks; no device nodes, FIFOs or sockets (refused), no setuid or

@@ -405,12 +405,11 @@ def firmware(nodes, tree, initramfs, known):
 HARDWARE = ("audio", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint")
 DEVICE_KEYS = {"_doc", "panel", "home_key", "backlight", "boot", "dp_audio", "modem", "hardware", "video"}
 PANEL_KEYS = {"refresh_hz": int, "dpi": int, "scale": (int, float), "top_inset": int}
-# hardware whose service serves nothing without its file
-CONFIGS = {"audio": "audio.json", "cameras": "camera.json", "sensors": "sensors.json", "fingerprint": "fingerprint.json"}
 
 
-def port_answers(tree):
-    """device.json and the device services' files: everything answered, nothing misspelt"""
+def port_answers(tree, by_handles=()):
+    """device.json and the device services' files: everything answered, nothing misspelt.
+    by_handles: the hardware keys the handle check answers for (handles.py)"""
     out, base = [], "/etc/mothership/"
     for p, h in tree.files("/etc/mothership"):
         if p.endswith(".json"):
@@ -434,10 +433,10 @@ def port_answers(tree):
     hw = c.get("hardware", {})
     out += ["device.json: unknown hardware %s" % k for k in hw if k not in HARDWARE]
     for k in HARDWARE:
+        if k in by_handles:
+            continue
         if k not in hw:
             out.append("device.json: hardware.%s isn't said: true, or in words why not" % k)
         elif hw[k] is False or (isinstance(hw[k], str) and not hw[k].strip()):
             out.append("device.json: hardware.%s: say in words why not" % k)
-        elif hw[k] is True and k in CONFIGS and not tree.exists(base + CONFIGS[k]):
-            out.append("device.json says the phone has %s, and there is no %s%s for its service" % (k, base, CONFIGS[k]))
     return out

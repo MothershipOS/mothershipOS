@@ -38,7 +38,8 @@ never emulated.
 
 ## Host userspace
 `cargo xtask dist` builds the release tarball (programs, `dist/rootfs` and the port's `rootfs/`, crosvm, sway,
-vhost-device-sound); `mship-system install <tar>` on the phone installs it and runs `mship-system setup` (packages,
+vhost-device-sound). It and the boot image need every handle of `handles.json` from the port, or `--ignore-handles`
+([ports](ports.md#every-handle-or-no-build)). `mship-system install <tar>` on the phone installs it and runs `mship-system setup` (packages,
 the mship user, audio, swap). Restarting `mship-sway` restarts the whole session.
 
 ## VMs

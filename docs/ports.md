@@ -34,9 +34,9 @@ repository names `motorola_nio` and `xiaomi_polaris` work too:
 
 ```
 cargo xtask boot-image                         # the nio: target/boot/nio-el2.itb
-MSHIP_PORT=polaris cargo xtask boot-image      # target/polaris/boot/polaris-boot.img
+MSHIP_PORT=polaris cargo xtask boot-image --ignore-handles 'audio:*,camera:all'   # and the others it lacks; target/polaris/boot/polaris-boot.img
 MSHIP_PORT=polaris cargo xtask port-firmware   # the root's firmware, fetched and checked
-MSHIP_PORT=polaris cargo xtask dist            # the release (with the port's rootfs and firmware)
+MSHIP_PORT=polaris cargo xtask dist --ignore-handles …   # the release (with the port's rootfs and firmware)
 ```
 
 The default port builds in `target/` (the paths `mship-dev deploy` and the nio's docs use), every other port in
@@ -50,6 +50,8 @@ An option of the port that contradicts `common.config` stops the build, as does 
 | Path | What |
 |---|---|
 | `port.json` | what the build needs (below) |
+| `handles.json` | what provides each of mothershipOS's handles on this phone ([below](#every-handle-or-no-build)) |
+| `handle-results.json` | what the handle tests found on this phone, written by `mship-dev handles` |
 | `kernel/configs/<device>-host.config` | the phone's own options, on top of the arm64 defconfig trimmed to Qualcomm and `common.config`; every request is checked after `olddefconfig` (an unmet one fails the build) |
 | `kernel/configs/<device>-host.defconfig` | the resolved savedefconfig, for review (a difference is reported, not an error) |
 | `kernel/dts/` | board DTS kept outside the kernel tree (the nio's ABL path) |
@@ -89,9 +91,60 @@ An option of the port that contradicts `common.config` stops the build, as does 
   (`HOST_PACKAGES`, crates/mship-core/src/programs.rs).
 - `abl_dtb` (the nio): `cargo xtask abl-dtb`'s board DTS and its captured board facts.
 
+## Every handle, or no build
+
+mothershipOS's `handles.json` lists the [handles](hardware-handles.md) a phone has to provide. What goes on a phone
+(`cargo xtask boot-image`, `fit`, `dist`; `yocto/build.sh <device>`) isn't built when the port lacks one. The error
+names each missing handle and why. To build anyway, name them for that build; they are then reported as a warning:
+
+```
+yocto/build.sh polaris --ignore-handles modem:0,audio:*
+MSHIP_PORT=polaris cargo xtask dist --ignore-handles modem:0 --ignore-handles 'audio:*'     # `*`: every handle
+MSHIP_IGNORE_HANDLES='modem:0 audio:*'                                                      # the same, for both
+```
+
+A handle is there when all of this holds:
+
+- `device.json` `hardware` says `true` for its kind; otherwise its text is the reason shown;
+- the port's `handles.json` says what provides it: `"touch:panel0": { "devices": ["syna,rmi4-i2c"] }`. `devices`:
+  compatibles, all of them on in the device tree; `driver`: the kernel module, for hardware the device tree doesn't match;
+- its service's file is in `/etc/mothership` (audio, cameras, sensors, fingerprint);
+- in the Yocto images: those devices are on in the device tree that was built, and this kernel has their drivers.
+
+A new
+handle class goes into `handles.json`; every phone then needs it. The hardware video decoder isn't a handle: a port
+without one is not stopped.
+
+### Tested on the phone
+
+Those checks show that the parts are there, not that they work. That takes the handle tests (`crates/mship-handle-test`)
+on the phone: data goes through each handle into a test VM and is found at the other end, also after it was taken back,
+its service restarted or the VM killed. Stop your VMs first; the run borrows the screen, sound and radios and puts
+everything back.
+
+```
+cargo xtask handle-test                      # the tests and their VM: target/handle-test.tar
+cargo run -p mship-dev -- handles install    # onto the phone MSHIP_PORT names (another phone on the link is refused)
+cargo run -p mship-dev -- handles run        # all of them, or e.g. `run --level host`, `run battery`
+cargo run -p mship-dev -- handles confirm modem "<case>"    # you did what a case asks a person for, and it worked
+```
+
+`run` writes the port's `handle-results.json`: each case with its result and the sources it was made with; commit it. What
+was measured stays in `target/handle-tests/` (it can name networks and addresses).
+
+- Every build reports handles that aren't shown to work as a warning: never tested, failed, tested with other sources,
+  waiting for a person, or "not here" although the port says it is.
+- `--release` (`yocto/build.sh`, `cargo xtask boot-image|fit|dist`; or `MSHIP_RELEASE=1`) makes them errors.
+  `--ignore-handles` turns those into warnings too.
+- "Other sources" is any change to what the phone runs: the kernel, the device tree and `mship-init` (the phone says its
+  stamp in `/proc/version`), or the programs, `dist/`, `host/` and the port's `rootfs/` (`/usr/share/mothership/build.json`).
+  Test last, before the release. Not in the stamp: the versions of the packages the root is made with.
+
+A pass is for the phone that was tested; `mship check` looks at each phone.
+
 ## Adding a device
 
-1. Make the port repository with `port.json`, `kernel/configs/<device>-host.config`, `boot/initramfs.json`,
+1. Make the port repository with `port.json`, `handles.json`, `kernel/configs/<device>-host.config`, `boot/initramfs.json`,
    `boot/splash.png` and `rootfs/` (with `etc/mothership/device.json`); the rest of the table above as the phone needs.
 2. Add it under the folder name `MSHIP_PORT` will use: `git submodule add <url> devices/<device>`.
 3. Kernel: options only this phone needs in its fragment; drivers as patches in mothershipOS's `kernel/patches` (next

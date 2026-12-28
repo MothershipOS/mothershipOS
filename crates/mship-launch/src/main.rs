@@ -552,8 +552,7 @@ fn run() -> Res<i32> {
     let platform = m.platform().0.to_string();
     let name = dir.file_name().unwrap().to_string_lossy().into_owned();
     // one instance: a second start would remove the running one's sockets and take its hardware back on exit
-    let old: Option<i32> = std::fs::read_to_string(dir.join("run.pid")).ok().and_then(|p| p.trim().parse().ok());
-    if old.is_some_and(|p| p != std::process::id() as i32 && signal(p as u32, 0)) {
+    if mship_core::vmm::launcher(&dir).is_some_and(|p| p != std::process::id() as i32) {
         return Err(format!("{name} is already running"));
     }
     std::fs::write(dir.join("run.pid"), format!("{}\n", std::process::id())).map_err(err)?;

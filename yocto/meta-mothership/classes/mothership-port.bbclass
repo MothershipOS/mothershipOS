@@ -18,6 +18,14 @@ def port_json(d, rel='port.json'):
     import json
     return json.loads(port_read(d, rel))
 
+def port_stamp(d, part):
+    """What this tree builds (mothership.handles.stamp): boot or system"""
+    H = mothership.handles
+    top, device = d.getVar('MOTHERSHIP_DIR'), os.path.basename(d.getVar('PORT_DIR'))
+    for f in H.inputs(top, device, {'boot': H.BOOT, 'system': H.SYSTEM}[part]):
+        bb.parse.mark_dependency(d, top + '/' + f)
+    return H.stamp(top, device)[part]
+
 def port_get(d, path):
     v = port_json(d)
     for k in path.split('/'):

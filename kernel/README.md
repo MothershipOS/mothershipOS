@@ -24,6 +24,10 @@ The phone's own options are in `devices/<device>/kernel/configs/<device>-host.co
 Drivers belong here as patches. A module in `drivers/` is for one that stays outside the tree: add `<name>.c` and
 list `<name>` in the phone's port.json `kernel.modules`.
 
+**To check on the phones:** four patches made for one phone change the other too. The nio starts with 0052 (WLED
+without CABC), 0053 (the bootloader's display timing stopped) and 0054 (the power key's settled level); what they change
+wasn't looked at there. Not tried on polaris: 0018 (the choice of display mixers).
+
 ## Adding an option
 
 - **For every phone:** `configs/common.config`.

@@ -16,6 +16,8 @@ python () {
     with open(kernel + '/sources.lock.json') as f:
         src = json.load(f)['linux']
     d.setVar('LINUX_VERSION', src['version'])
+    # /proc/version says which sources the running phone booted
+    d.setVar('BOOT_STAMP', port_stamp(d, 'boot'))
     uris = ["%s;name=linux" % src['url']]
     d.setVarFlag('SRC_URI', 'linux.sha256sum', src['sha256'])
     uris += ["file://%s" % p for p in sorted(glob.glob(kernel + '/patches/*.patch'))]
@@ -39,7 +41,7 @@ DEPENDS += "zstd-native elfutils-native openssl-native"
 KERNEL_LOCALVERSION = ""
 KERNEL_VERSION_SANITY_SKIP = "1"
 KERNEL_IMAGETYPES = "Image"
-KERNEL_EXTRA_ARGS += "KBUILD_BUILD_USER=mothership KBUILD_BUILD_HOST=mothership-build KBUILD_BUILD_VERSION=1"
+KERNEL_EXTRA_ARGS += "KBUILD_BUILD_USER=mship-${BOOT_STAMP} KBUILD_BUILD_HOST=mothership-build KBUILD_BUILD_VERSION=1"
 KERNEL_DEBUG_TIMESTAMPS = "0"
 INHIBIT_PACKAGE_STRIP = "1"
 

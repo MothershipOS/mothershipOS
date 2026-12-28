@@ -45,8 +45,9 @@ DEPENDS = "virtual/crypt"
 EXTRA_OEMAKE = "ARCH=arm64 CROSS_COMPILE=${TARGET_PREFIX} CC='${CC}' SKIP_STRIP=y HOSTCC='${BUILD_CC}' EXTRA_CFLAGS='${CFLAGS}' EXTRA_LDFLAGS='${LDFLAGS}'"
 do_configure() {
 	oe_runmake defconfig
-	# tc: needs kernel headers that are gone; the rest: a file on its own
-	sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
+	# tc: needs kernel headers that are gone; the SHA instructions: x86 only, and don't build elsewhere
+	sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
+		-e 's/^CONFIG_\(SHA1_HWACCEL\|SHA256_HWACCEL\)=y/# CONFIG_\1 is not set/' .config
 	yes '' | oe_runmake oldconfig
 	grep -q '^CONFIG_STATIC=y' .config || bbfatal "busybox: not static"
 }

@@ -149,6 +149,8 @@ pub fn host_kernel() -> Result<Kernel> {
     let work = port_target().join("host-kernel");
     std::fs::create_dir_all(&work)?;
     let build_host = format!("KBUILD_BUILD_HOST={}", port_str("kernel/build_host").unwrap_or_else(|_| "mothership-build".into()));
+    // /proc/version says which sources the running phone booted (test results: handles.rs)
+    let build_user = format!("KBUILD_BUILD_USER=mship-{}", crate::handles::stamp()?.0);
     let tree = kernel_tree(&work, &host_source()?, &kernel_dir().join("patches"))?;
     boot_logo(&port().join("boot/splash.png"), &tree.join("drivers/video/logo/logo_mothership_clut224.ppm"))?;
     docker(&["build", "-q", "-t", KBUILD_IMAGE, &root().join("xtask/docker/host-kernel").to_string_lossy()])?;
@@ -157,7 +159,7 @@ pub fn host_kernel() -> Result<Kernel> {
     let tree_name = tree.file_name().unwrap().to_string_lossy().into_owned();
     let kmake = |args: &[&str]| -> Result<()> {
         let mut a: Vec<String> = ["run", "--rm", "-u", &user, "-v", &vol, "-w", "/k"].iter().map(|s| s.to_string()).collect();
-        for e in ["KBUILD_BUILD_USER=mothership", build_host.as_str(), "KBUILD_BUILD_TIMESTAMP=2026-09-27 00:00:00 UTC", "KBUILD_BUILD_VERSION=1"] {
+        for e in [build_user.as_str(), build_host.as_str(), "KBUILD_BUILD_TIMESTAMP=2026-09-27 00:00:00 UTC", "KBUILD_BUILD_VERSION=1"] {
             a.extend(["-e".into(), e.into()]);
         }
         a.extend([KBUILD_IMAGE.into(), "make".into(), "-s".into(), "-C".into(), format!("/k/{tree_name}"), "O=/k/build".into(),
@@ -233,13 +235,13 @@ pub fn host_kernel() -> Result<Kernel> {
 // ---------------------------------------------------------------- initramfs
 
 /// A newc cpio archive.
-struct Cpio {
+pub struct Cpio {
     out: Vec<u8>,
     ino: u32,
 }
 
 impl Cpio {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Cpio { out: vec![], ino: 1 }
     }
 
@@ -263,15 +265,15 @@ impl Cpio {
         self.pad();
     }
 
-    fn dir(&mut self, name: &str) {
+    pub fn dir(&mut self, name: &str) {
         self.entry(name, 0o040755, (0, 0), &[]);
     }
 
-    fn file(&mut self, name: &str, mode: u32, data: &[u8]) {
+    pub fn file(&mut self, name: &str, mode: u32, data: &[u8]) {
         self.entry(name, 0o100000 | mode, (0, 0), data);
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         self.entry("TRAILER!!!", 0, (0, 0), &[]);
         self.out
     }

@@ -1,0 +1,212 @@
+"""The handles a phone has to provide (handles.json) against what it says it has (its handles.json and device.json) and what
+the handle tests found on it (its handle-results.json, written by `mship-dev handles`).
+
+As a program, for yocto/build.sh and `cargo xtask`: handles.py check|warn|stamp <top> <device>
+  check   what stops a build, before it starts (exit 1); warn: what is wrong and ignored, or untested
+  stamp   what this tree builds, as `<boot> <system>` (see stamp())
+Environment: MSHIP_IGNORE_HANDLES: handles to do without; MSHIP_RELEASE: 1 for a release, which every handle must have
+been tested for."""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+
+
+def load(path):
+    with open(path) as f:
+        return {k: v for k, v in json.load(f).items() if k != "_doc"}
+
+
+def missing(required, provided, hardware, has_config):
+    """{handle: why the phone doesn't have it}. hardware: device.json's; has_config(name): is it in /etc/mothership"""
+    out = {}
+    for h, r in required.items():
+        key, config = r.get("hardware"), r.get("config")
+        answer = hardware.get(key) if key else True
+        if answer is not True:
+            out[h] = answer if isinstance(answer, str) and answer.strip() else "device.json hardware.%s doesn't say why" % key
+        elif not (provided.get(h, {}).get("devices") or provided.get(h, {}).get("driver")):
+            out[h] = "the device's handles.json doesn't say what provides it"
+        elif config and not has_config(config):
+            out[h] = "its service has no /etc/mothership/%s" % config
+    return out
+
+
+def unproven(provided, compatibles, modules, driven_by_core=()):
+    """{handle: what isn't in the device tree or the kernel}. compatibles: [[compatible]] of the enabled nodes"""
+    out = {}
+    for h, p in provided.items():
+        why = []
+        driver = p.get("driver")
+        if driver and not modules.has(driver):
+            why.append("this kernel has no driver %s" % driver)
+        for c in p.get("devices", []):
+            nodes = [n for n in compatibles if c in n]
+            if not nodes:
+                why.append("%s isn't on in the device tree" % c)
+            elif not driver and not any(modules.for_compatible(x) or any(fnmatch.fnmatchcase(x, k) for k in driven_by_core) for n in nodes for x in n):
+                why.append("this kernel has no driver for %s" % c)
+        if why:
+            out[h] = "; ".join(why)
+    return out
+
+
+def mistakes(required, provided, ignore):
+    """Names that aren't handles: in the device's list, in what to ignore"""
+    return ["the device's handles.json: %s is no handle of handles.json" % h for h in provided if h not in required] + \
+           ["--ignore-handles %s: no such handle (handles.json)" % i for i in ignore if not any(match(i, h) for h in required)]
+
+
+def match(pattern, handle):
+    """`audio:mic`; `audio:*`; `*`"""
+    return handle.startswith(pattern[:-1]) if pattern.endswith("*") else handle == pattern
+
+
+def split(gone, ignore):
+    """(missing, missing but ignored)"""
+    let = {h: w for h, w in gone.items() if any(match(i, h) for i in ignore)}
+    return {h: w for h, w in gone.items() if h not in let}, let
+
+
+def names(text):
+    return (text or "").replace(",", " ").split()
+
+
+def say(gone):
+    return "".join("  - %s: %s\n" % x for x in gone.items())
+
+
+def advice(gone):
+    return "To build without them: --ignore-handles %s" % ",".join(gone)
+
+
+# ---------------------------------------------------------------- tested on the phone
+
+# what each stamp stands for: (folder, names), the device's under devices/<device>
+BOOT = (("kernel", r"sources\.lock\.json|(patches|configs|drivers)/.*"), ("crates/mship-init", r".*"),
+        ("devices/%s", r"port\.json|kernel/configs/.*-host\.config|kernel/dts/.*|boot/[^/]+\.(its|dtsi?|json|png)"))
+SYSTEM = ((".", r"Cargo\.(toml|lock)"), ("crates", r"(?!(mship-dev|mship-handle-test|mship-testguest)/).*"), ("dist", r".*"), ("host", r".*"),
+          ("devices/%s", r"rootfs/.*|firmware/firmware\.json|yocto/firmware\.json"))
+
+
+def inputs(top, device, part):
+    """The files a stamp covers, relative to top, sorted"""
+    out = set()
+    for folder, names in part:
+        folder = folder % device if "%s" in folder else folder
+        base = os.path.normpath(top + "/" + folder)
+        for d, dirs, files in os.walk(base):
+            rel = os.path.relpath(d, base)
+            # only where a name can match: devices/<device> also holds kernel trees and dumps
+            if rel == ".":
+                tops = set(re.findall(r"(?:^|\||\()(\w+)", names)) if names != ".*" and not names.startswith("(?!") else None
+                dirs[:] = [x for x in dirs if tops is None or x in tops] if folder != "." else []
+            dirs[:] = [x for x in dirs if x not in ("__pycache__", "u-boot-src", "target")]
+            for f in files + [x for x in dirs if os.path.islink(d + "/" + x)]:
+                r = f if rel == "." else rel + "/" + f
+                if re.fullmatch(names, r) and not r.endswith((".md", ".pyc", ".log")):
+                    out.add(os.path.normpath(folder + "/" + r))
+    return sorted(out)
+
+
+def digest(top, files):
+    h = hashlib.sha256()
+    for f in files:
+        p = top + "/" + f
+        if os.path.islink(p):
+            data = b"-> " + os.readlink(p).encode()
+        else:
+            with open(p, "rb") as i:
+                data = i.read()
+        h.update(b"%s\0%s\n" % (f.encode(), hashlib.sha256(data).hexdigest().encode()))
+    return h.hexdigest()[:12]
+
+
+def stamp(top, device):
+    """What a build of this tree is, for test results: boot (kernel, device tree, initramfs; the phone says it in
+    /proc/version) and system (the programs and files of the root; /usr/share/mothership/build.json)"""
+    return {"boot": digest(top, inputs(top, device, BOOT)), "system": digest(top, inputs(top, device, SYSTEM))}
+
+
+def untested(required, handles, results, now):
+    """{handle: why its tests don't count} for the `handles` a phone has. results: handle-results.json; now: stamp()"""
+    out = {}
+    begins = lambda case, starts: any(case.startswith(s) for s in starts)
+    for h in handles:
+        contract, mine = required[h]["contract"], required[h].get("cases", [])
+        others = [s for o, r in required.items() if o != h and r["contract"] == contract for s in r.get("cases", [])]
+        rows = [r for r in results.get("cases", []) if "mship." + r["class"] == contract and (begins(r["case"], mine) or not begins(r["case"], others))
+                and not any(r["case"].startswith(o + ":") for o in required if o != h)]
+        fresh = [r for r in rows if (r.get("boot"), r.get("system")) == (now["boot"], now["system"])]
+        of = lambda what: [r for r in fresh if r["result"] == what and not (what == "manual" and r.get("confirmed"))]
+        own = [r for r in fresh if r.get("own") and begins(r["case"], mine)] or [r for r in fresh if r.get("own") and r["level"] == "data"]
+        more = lambda v: " (and %d more)" % (len(v) - 1) if len(v) > 1 else ""
+        if not rows:
+            out[h] = "never tested on this phone"
+        elif of("fail"):
+            out[h] = "failed: %s%s" % (of("fail")[0]["case"], more(of("fail")))
+        elif len(fresh) < len(rows):
+            old = [r for r in rows if r not in fresh]
+            out[h] = "%d of %d cases were tested with another build, the last on %s" % (len(old), len(rows), time.strftime("%Y-%m-%d", time.gmtime(max(r.get("at", 0) for r in old))))
+        elif own and all(r["result"] == "not_here" for r in own):
+            out[h] = "the device says it has it, the tests didn't find it: %s" % own[0]["case"]
+        elif of("not_run"):
+            out[h] = "not tested: %s%s" % (of("not_run")[0]["case"], more(of("not_run")))
+        elif of("manual"):
+            out[h] = "to be confirmed by a person: %s%s" % (of("manual")[0]["case"], more(of("manual")))
+        elif not any(r["result"] == "pass" or r.get("confirmed") for r in own):
+            out[h] = "nothing went through it in a test"
+    return out
+
+
+def is_release():
+    return os.environ.get("MSHIP_RELEASE") in ("1", "yes", "true")
+
+
+def load_results(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def main(what, top, device):
+    if what == "stamp":
+        print("%(boot)s %(system)s" % stamp(top, device))
+        return 0
+    dev = "%s/devices/%s" % (top, device)
+    etc = dev + "/rootfs/etc/mothership/"
+    required = load(top + "/handles.json")
+    provided = load(dev + "/handles.json") if os.path.exists(dev + "/handles.json") else {}
+    with open(etc + "device.json") as f:
+        hardware = json.load(f).get("hardware", {})
+    ignore = names(os.environ.get("MSHIP_IGNORE_HANDLES"))
+    wrong = mistakes(required, provided, ignore)
+    everything = missing(required, provided, hardware, lambda n: os.path.exists(etc + n))
+    gone, let = split(everything, ignore)
+    results = load_results(dev + "/handle-results.json")
+    unsure, let2 = split(untested(required, [h for h in required if h not in everything], results, stamp(top, device)), ignore)
+    if what == "warn":
+        if let:
+            print("WARNING: %s: %d handles are missing and ignored; VMs don't get them:\n%s" % (device, len(let), say(let)), file=sys.stderr, end="")
+        if unsure or let2:
+            print("WARNING: %s: %d handles aren't shown to work:\n%s" % (device, len(unsure) + len(let2), say({**unsure, **let2})), file=sys.stderr, end="")
+        return 0
+    stop = dict(gone)
+    if wrong:
+        print("ERROR: " + "\n".join(wrong), file=sys.stderr)
+    if gone:
+        print("ERROR: %s doesn't provide %d of mothershipOS's handles:\n%s" % (device, len(gone), say(gone)), file=sys.stderr, end="")
+    if is_release() and unsure:
+        stop.update(unsure)
+        print("ERROR: a release for %s, and %d handles aren't shown to work (mship-dev handles):\n%s" % (device, len(unsure), say(unsure)), file=sys.stderr, end="")
+    if stop:
+        print(advice(stop), file=sys.stderr)
+    return 1 if wrong or stop else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:4]))

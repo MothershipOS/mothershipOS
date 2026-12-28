@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use mship_core::vmm;
 
-use crate::util::{Result, alive, fail, load_value, rd, run, sleep_s};
+use crate::util::{Result, alive, fail, load_value, run, sleep_s};
 
 pub const VMS: &str = "/var/lib/mothership/vms";
 const CROSVM: &str = "/opt/mship-gpu/bin/crosvm";
@@ -34,7 +34,7 @@ pub fn names() -> Vec<String> {
 
 /// The VMM's pid (vm.json VMs: the launcher's run.pid), if it runs.
 pub fn pid(d: &Path) -> Option<i32> {
-    rd(d.join("run.pid"), "").parse().ok().filter(|p| alive(*p))
+    vmm::launcher(d)
 }
 
 /// The launcher runs, or a crosvm it left behind (which still has the VM's disk open).

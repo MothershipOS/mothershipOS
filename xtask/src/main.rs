@@ -14,6 +14,8 @@
 //!   the sway session) and the port's pinned root firmware (proprietary when the port has any: don't publish such a
 //!   tarball). On the phone, `mship-system install <tar>` installs it.
 //!
+//! `boot-image`, `fit` and `dist` stop when the phone lacks a handle (handles.rs).
+//!
 //! Nothing here builds a VM: each VM is a repository of its own with its own build, and mothershipOS installs it
 //! on the phone (`mship-system vm-install`, docs/vm-packages.md).
 
@@ -21,6 +23,8 @@ use anyhow::{Result, bail};
 
 mod boot;
 mod gpu;
+mod handles;
+mod handletest;
 mod host;
 mod util;
 use util::*;
@@ -129,6 +133,10 @@ fn dist() -> Result<()> {
     let rel = out.join("release");
     std::fs::write(&rel, format!("{release}\n"))?;
     add_file(&mut tar, &rel, "usr/share/mothership/release", 0o644, rootown)?;
+    // which sources this is, for the handle tests' results
+    let build = out.join("build.json");
+    std::fs::write(&build, serde_json::to_string(&serde_json::json!({"device": port_name(), "system": handles::stamp()?.1}))? + "\n")?;
+    add_file(&mut tar, &build, "usr/share/mothership/build.json", 0o644, rootown)?;
     tar.finish()?;
     println!("{}", path.display());
     Ok(())
@@ -141,17 +149,18 @@ fn main() -> Result<()> {
         "gpu" => gpu::gpu().map(|_| ()),
         "host-kernel" => boot::host_kernel().map(|_| ()),
         "initramfs" => boot::host_kernel().and_then(|k| boot::initramfs(&k.modroot)).map(|_| ()),
-        "boot-image" => boot::boot_image().map(|_| ()),
-        "fit" => boot::fit().map(|_| ()),
+        "boot-image" => handles::with_handles(boot::boot_image).map(|_| ()),
+        "fit" => handles::with_handles(boot::fit).map(|_| ()),
         "port-firmware" => boot::port_firmware().map(|f| f.iter().for_each(|(r, p)| println!("{r}  {}", p.display()))),
         "abl-dtb" => boot::abl_dtb(&std::env::args().skip(2).collect::<Vec<_>>()).map(|_| ()),
         "sway" => host::sway().map(|_| ()),
         "vhost-sound" => host::vhost_sound().map(|_| ()),
         "hexagonrpc" => host::hexagonrpcd().map(|_| ()),
-        "dist" => dist(),
+        "dist" => handles::with_handles(dist),
+        "handle-test" => handletest::package(),
         "" | "help" => {
             println!(
-                "cargo xtask <task>\n  check         clippy (warnings are errors) and the tests\n  gpu           the phone's VMM: crosvm, virglrenderer, minigbm\n  host-kernel   the phone's kernel and modules\n  initramfs     the phone's initramfs (mship-init, busybox, early firmware, the kernel's modules)\n  boot-image    the port's boot image (FIT for the nio's boot_b, or an Android boot image)\n  port-firmware the port's pinned root firmware, fetched and checked\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n  sway          sway-mship and its wlroots\n  vhost-sound   the VMs' sound backend\n  hexagonrpc    the sensor DSP's file server (hexagonrpcd)\n  dist          build for the phone and pack the release tarball (target/dist)"
+                "cargo xtask <task>\n  check         clippy (warnings are errors) and the tests\n  gpu           the phone's VMM: crosvm, virglrenderer, minigbm\n  host-kernel   the phone's kernel and modules\n  initramfs     the phone's initramfs (mship-init, busybox, early firmware, the kernel's modules)\n  boot-image    the port's boot image (FIT for the nio's boot_b, or an Android boot image)\n  port-firmware the port's pinned root firmware, fetched and checked\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n  sway          sway-mship and its wlroots\n  vhost-sound   the VMs' sound backend\n  hexagonrpc    the sensor DSP's file server (hexagonrpcd)\n  dist          build for the phone and pack the release tarball (target/dist)\n  handle-test   the handle tests and their test VM (target/handle-test.tar; mship-dev handles install)\n\nboot-image, fit and dist stop when the phone lacks a handle of handles.json; to build without it:\n  --ignore-handles modem:0,audio:*   (or MSHIP_IGNORE_HANDLES); reported as a warning.\n  --release  (or MSHIP_RELEASE=1): also stop on handles whose tests on the phone didn't pass with these sources"
             );
             Ok(())
         }

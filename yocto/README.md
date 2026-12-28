@@ -8,7 +8,8 @@ SSH from Settings (it switches Ubuntu's `ssh.socket`); polaris's first boot stag
 
 ```
 yocto/build.sh nio                  # everything for the phone, checked
-yocto/build.sh polaris
+yocto/build.sh nio --release        # only if every handle passed its tests on the phone
+yocto/build.sh polaris --ignore-handles modem:0,audio:\*   # without handles the phone lacks: a warning, not an error
 yocto/build.sh polaris linux-mothership        # one recipe
 yocto/sync.sh <user@host>           # copy mothershipOS with its devices to a build host, then run build.sh there
 python3 -m unittest discover yocto/tests       # the check's own tests
@@ -38,7 +39,9 @@ images to `build/tmp/deploy/images/<machine>/mothership-<machine>/`.
 |---|---|
 | a kernel option that `kernel/configs/common.config` or the device asked for isn't set, or the two contradict each other | `linux-mothership` |
 | a firmware file is absent or isn't the pinned one; the boot image is over its partition | `mship-boot-image`, `mothership-port` |
-| `device.json`: a key misspelt, a panel fact or a kind of hardware unanswered, a service's file missing | `mothership-images` |
+| the phone lacks a handle of `handles.json` that isn't ignored for this build ([ports](../docs/ports.md#every-handle-or-no-build)) | `build.sh` before it starts, `mothership-images` against what was built |
+| with `--release`: a handle isn't shown to work by its tests on the phone with these sources (else a warning) | the same two |
+| `device.json`: a key misspelt, a panel fact unanswered | `mothership-images` |
 | a program the Rust sources, a unit or a script starts isn't in the images | `mothership-images` |
 | a library, a loader, a user, a unit or a folder something needs is missing | `mothership-images` |
 | a module loaded by name isn't in this kernel | `mothership-images` |

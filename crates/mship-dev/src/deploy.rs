@@ -13,8 +13,8 @@ use sha2::Digest;
 
 use crate::shell;
 
-/// Serve one file at /new.itb until dropped.
-fn serve(data: Vec<u8>) -> Result<u16> {
+/// Serve one file, at any path, while this program runs.
+pub fn serve(data: Vec<u8>) -> Result<u16> {
     let l = TcpListener::bind(("10.42.0.1", 0)).context("the dev link (10.42.0.1) is not up")?;
     let port = l.local_addr()?.port();
     std::thread::spawn(move || {

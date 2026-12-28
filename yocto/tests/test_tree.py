@@ -10,7 +10,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../meta-mothership/lib"))
-from mothership import bootimage, kernel, tree as T
+from mothership import bootimage, handles as H, kernel, tree as T
 
 
 class Case(unittest.TestCase):
@@ -79,9 +79,71 @@ class Case(unittest.TestCase):
         bad["hardware"]["wifi"] = False
         bad["panel"]["dip"] = bad["panel"].pop("dpi")
         self.put("port/etc/mothership/device.json", json.dumps(bad))
-        self.assertEqual(len(T.port_answers(self.tree())), 5)
+        self.assertEqual(len(T.port_answers(self.tree())), 4)
+        self.assertEqual(len(T.port_answers(self.tree(), {"location", "wifi"})), 2)
         self.put("port/etc/mothership/device.json", "{,}")
         self.assertIn("not JSON", T.port_answers(self.tree())[0])
+
+    def test_handles(self):
+        need = {"a:0": {"hardware": "audio", "config": "audio.json"}, "a:1": {"hardware": "audio"}, "g:0": {"hardware": "location"}, "t:0": {}, "k:0": {}}
+        have = {"a:0": {"devices": ["x"]}, "a:1": {"devices": ["x"]}, "t:0": {"driver": "tt"}}
+        gone = H.missing(need, have, {"audio": True}, lambda n: False)
+        self.assertEqual(sorted(gone), ["a:0", "g:0", "k:0"])
+        self.assertEqual(H.missing(need, have, {"audio": "no sound yet"}, lambda n: True)["a:1"], "no sound yet")
+        self.assertEqual([sorted(x) for x in H.split(gone, H.names("a:*,k:0"))], [["g:0"], ["a:0", "k:0"]])
+        self.assertEqual(H.split(gone, ["*"])[0], {})
+        self.assertEqual(len(H.mistakes(need, {"zz:0": {}}, ["a:*", "mic"])), 2)
+
+    def test_handles_are_proven(self):
+        class Kernel:
+            has = staticmethod(lambda m: m == "there")
+            for_compatible = staticmethod(lambda c: ["m"] if c == "a,driven" else [])
+        on = [["a,driven"], ["a,exact", "a,driven"], ["a,alone"], ["a,core"]]
+        p = lambda *c, **k: {"h:0": dict(devices=list(c), **k)}
+        for good in (p("a,driven"), p("a,exact"), p("a,core"), p("a,alone", driver="there")):
+            self.assertEqual(H.unproven(good, on, Kernel, ["a,c*"]), {})
+        for bad in (p("a,off"), p("a,alone"), p("a,driven", driver="gone")):
+            self.assertEqual(list(H.unproven(bad, on, Kernel, [])), ["h:0"])
+
+    def test_handles_are_tested(self):
+        need = {"a:out": {"contract": "mship.a", "cases": ["out:"]}, "a:in": {"contract": "mship.a", "cases": ["in:"]}, "b:0": {"contract": "mship.b"}}
+        now = {"boot": "b1", "system": "s1"}
+        row = lambda case, result="pass", c="a", **k: dict({"class": c, "level": "data", "case": case, "own": True, "result": result, "at": 9, "boot": "b1", "system": "s1"}, **k)
+        r = lambda *rows, h=("a:out",): H.untested(need, h, {"cases": list(rows)}, now)
+        self.assertEqual(r(row("out: tone"), row("in: voice", "fail"), row("a:in: published", "fail")), {})
+        self.assertIn("failed: in: voice", r(row("out: tone"), row("in: voice", "fail"), h=["a:in"])["a:in"])
+        self.assertIn("failed: devices", r(row("out: tone"), row("devices", "fail"))["a:out"])
+        for bad, why in (((), "never"), ((row("in: voice"),), "never"), ((row("out: tone", boot="b0"),), "another build"), ((row("out: tone", system="s0"),), "another build"),
+                         ((row("out: tone", "not_here"),), "didn't find"), ((row("out: tone"), row("x", "not_run", at=0)), "not tested"),
+                         ((row("out: tone"), row("call", "manual")), "by a person"), ((row("slot", own=False),), "nothing went through")):
+            self.assertIn(why, r(*bad)["a:out"])
+        self.assertEqual(r(row("out: tone"), row("call", "manual", confirmed=5)), {})
+        self.assertEqual(r(row("host", c="b", level="host"), row("data", c="b"), h=["b:0"]), {})
+
+    def test_stamps(self):
+        for f in ("kernel/patches/1.patch", "kernel/README.md", "crates/x/src/a.rs", "crates/mship-dev/src/a.rs", "crates/mship-init/m.rs", "devices/p/boot/a.dts",
+                  "devices/p/boot/bd-address", "devices/p/kernel-work/huge.c", "devices/p/rootfs/etc/x", "devices/q/rootfs/etc/x", "Cargo.lock", "README.md"):
+            self.put(f, f)
+        s = lambda: H.stamp(self.d, "p")
+        first = s()
+        self.assertEqual(H.inputs(self.d, "p", H.BOOT), ["crates/mship-init/m.rs", "devices/p/boot/a.dts", "kernel/patches/1.patch"])
+        self.assertEqual(H.inputs(self.d, "p", H.SYSTEM), ["Cargo.lock", "crates/mship-init/m.rs", "crates/x/src/a.rs", "devices/p/rootfs/etc/x"])
+        for f, changed in (("kernel/README.md", []), ("devices/q/rootfs/etc/x", []), ("crates/mship-dev/src/a.rs", []), ("devices/p/boot/a.dts", ["boot"]), ("crates/x/src/a.rs", ["system"])):
+            self.put(f, "changed")
+            now = s()
+            self.assertEqual([k for k in now if now[k] != first[k]], changed, f)
+            first = now
+
+    def test_the_devices_lists(self):
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        need = H.load(top + "/handles.json")
+        for c in os.listdir(top + "/docs/contracts") if os.path.isdir(top + "/docs/contracts") else []:
+            # power: the VMs' votes, no part of the phone
+            if c.startswith("mship.") and c != "mship.power-1.md":
+                self.assertIn(c.rsplit("-", 1)[0], {r["contract"] for r in need.values()})
+        for d in os.listdir(top + "/devices"):
+            if os.path.exists("%s/devices/%s/port.json" % (top, d)):
+                self.assertEqual(H.mistakes(need, H.load("%s/devices/%s/handles.json" % (top, d)), []), [])
 
     def test_programs_of_the_sources(self):
         rs = 'pub const PROGRAMS: &[(&str, &str)] = &[\n ("ip", "iproute2"), ("cam", "libcamera-tools"),\n ("iw", "iw"), ("apt-get", "apt"), ("tar", "tar"),\n];\npub const HARDWARE_PACKAGES: &[(&str, &str)] = &[("libcamera-tools", "cameras")];'
