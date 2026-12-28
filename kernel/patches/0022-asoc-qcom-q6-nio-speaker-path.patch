@@ -14,7 +14,7 @@ See motorola_nio/docs/audio.md.
 
 ---
 diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
-index 0f47aadaa..0011edab6 100644
+index 9203456..2273478 100644
 --- a/sound/soc/qcom/qdsp6/q6afe-dai.c
 +++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
 @@ -3,12 +3,16 @@
@@ -196,7 +196,7 @@ index 0f47aadaa..0011edab6 100644
  }
  
  static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
-@@ -435,6 +587,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+@@ -438,6 +590,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
  		return -EINVAL;
  	}
  
@@ -204,7 +204,7 @@ index 0f47aadaa..0011edab6 100644
  	rc = q6afe_port_start(dai_data->port[dai->id]);
  	if (rc < 0) {
  		dev_err(dai->dev, "fail to start AFE port %x\n", dai->id);
-@@ -442,6 +595,19 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+@@ -445,6 +598,19 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
  	}
  	dai_data->is_port_started[dai->id] = true;
  
@@ -224,7 +224,7 @@ index 0f47aadaa..0011edab6 100644
  	return 0;
  }
  
-@@ -1027,6 +1193,7 @@ static void of_q6afe_parse_dai_data(struct device *dev,
+@@ -1078,6 +1244,7 @@ static void of_q6afe_parse_dai_data(struct device *dev,
  	for_each_child_of_node(dev->of_node, node) {
  		unsigned int lines[Q6AFE_MAX_MI2S_LINES];
  		struct q6afe_dai_priv_data *priv;
@@ -232,7 +232,7 @@ index 0f47aadaa..0011edab6 100644
  		int id, i, num_lines;
  
  		ret = of_property_read_u32(node, "reg", &id);
-@@ -1054,6 +1221,13 @@ static void of_q6afe_parse_dai_data(struct device *dev,
+@@ -1108,6 +1275,13 @@ static void of_q6afe_parse_dai_data(struct device *dev,
  			for (i = 0; i < num_lines; i++)
  				priv->sd_line_mask |= BIT(lines[i]);
  
@@ -246,7 +246,7 @@ index 0f47aadaa..0011edab6 100644
  			break;
  		case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
  			priv = &data->priv[id];
-@@ -1113,6 +1287,14 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
+@@ -1167,6 +1341,14 @@ static int q6afe_dai_dev_probe(struct platform_device *pdev)
  		return -ENOMEM;
  
  	dev_set_drvdata(dev, dai_data);
@@ -262,7 +262,7 @@ index 0f47aadaa..0011edab6 100644
  
  	cfg.q6hdmi_ops = &q6hdmi_ops;
 diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
-index 7b59d514b..7c26a1a9e 100644
+index 9ac51c3..d8696c3 100644
 --- a/sound/soc/qcom/qdsp6/q6afe.c
 +++ b/sound/soc/qcom/qdsp6/q6afe.c
 @@ -4,6 +4,7 @@
@@ -286,7 +286,7 @@ index 7b59d514b..7c26a1a9e 100644
  #define AFE_SVC_CMD_SET_PARAM		0x000100f3
  #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
  #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
-@@ -633,6 +640,13 @@ struct afe_param_id_slot_mapping_cfg {
+@@ -650,6 +657,13 @@ struct afe_param_id_slot_mapping_cfg {
  struct q6afe_port {
  	wait_queue_head_t wait;
  	union afe_port_config port_cfg;
@@ -300,7 +300,7 @@ index 7b59d514b..7c26a1a9e 100644
  	struct afe_param_id_slot_mapping_cfg *scfg;
  	struct aprv2_ibasic_rsp_result_t result;
  	int token;
-@@ -979,6 +993,8 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+@@ -1025,6 +1039,8 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
  		}
  		switch (res->opcode) {
  		case AFE_PORT_CMD_SET_PARAM_V2:
@@ -309,7 +309,7 @@ index 7b59d514b..7c26a1a9e 100644
  		case AFE_PORT_CMD_DEVICE_STOP:
  		case AFE_PORT_CMD_DEVICE_START:
  		case AFE_SVC_CMD_SET_PARAM:
-@@ -998,6 +1014,18 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+@@ -1044,6 +1060,18 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
  		}
  	}
  		break;
@@ -326,9 +326,9 @@ index 7b59d514b..7c26a1a9e 100644
 +		}
 +		break;
  	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+ 		vote_res = data->payload;
  		afe->result.opcode = hdr->opcode;
- 		afe->result.status = res->status;
-@@ -1668,6 +1696,177 @@ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+@@ -1710,6 +1738,177 @@ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
   *
   * Return: Will be an negative on packet size on success.
   */
@@ -506,9 +506,9 @@ index 7b59d514b..7c26a1a9e 100644
  int q6afe_port_start(struct q6afe_port *port)
  {
  	struct afe_port_cmd_device_start *start;
-@@ -1678,6 +1877,10 @@ int q6afe_port_start(struct q6afe_port *port)
+@@ -1719,6 +1918,10 @@ int q6afe_port_start(struct q6afe_port *port)
+ 	struct apr_pkt *pkt;
  	int pkt_size;
- 	void *p;
  
 +	ret = q6afe_port_apply_custom(port);
 +	if (ret)
@@ -518,10 +518,10 @@ index 7b59d514b..7c26a1a9e 100644
  				       AFE_MODULE_AUDIO_DEV_INTERFACE,
  				       sizeof(port->port_cfg));
 diff --git a/sound/soc/qcom/qdsp6/q6afe.h b/sound/soc/qcom/qdsp6/q6afe.h
-index a29abe4ce..592bd9e39 100644
+index 0b8c3ec..499fe4c 100644
 --- a/sound/soc/qcom/qdsp6/q6afe.h
 +++ b/sound/soc/qcom/qdsp6/q6afe.h
-@@ -257,6 +257,15 @@ void q6afe_hdmi_port_prepare(struct q6afe_port *port,
+@@ -258,6 +258,15 @@ void q6afe_hdmi_port_prepare(struct q6afe_port *port,
  void q6afe_slim_port_prepare(struct q6afe_port *port,
  			  struct q6afe_slim_cfg *cfg);
  int q6afe_i2s_port_prepare(struct q6afe_port *port, struct q6afe_i2s_cfg *cfg);
@@ -538,7 +538,7 @@ index a29abe4ce..592bd9e39 100644
  void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
  				struct q6afe_cdc_dma_cfg *cfg);
 diff --git a/sound/soc/qcom/qdsp6/q6core.c b/sound/soc/qcom/qdsp6/q6core.c
-index 49cfb32cd..33608adb5 100644
+index 4882575..67cfa99 100644
 --- a/sound/soc/qcom/qdsp6/q6core.c
 +++ b/sound/soc/qcom/qdsp6/q6core.c
 @@ -3,6 +3,7 @@
@@ -601,7 +601,7 @@ index 49cfb32cd..33608adb5 100644
  };
  
  static struct q6core *g_core;
-@@ -93,6 +125,14 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+@@ -93,6 +125,14 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
  				core->get_state_supported = false;
  			core->resp_received = true;
  			break;
@@ -616,7 +616,7 @@ index 49cfb32cd..33608adb5 100644
  		}
  		break;
  	}
-@@ -130,6 +170,13 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
+@@ -130,6 +170,13 @@ static int q6core_callback(struct apr_device *adev, const struct apr_resp_pkt *d
  
  		break;
  	}
@@ -723,7 +723,7 @@ index 49cfb32cd..33608adb5 100644
 +
  static int q6core_probe(struct apr_device *adev)
  {
- 	g_core = kzalloc(sizeof(*g_core), GFP_KERNEL);
+ 	g_core = kzalloc_obj(*g_core);
 @@ -336,6 +470,10 @@ static int q6core_probe(struct apr_device *adev)
  	mutex_init(&g_core->lock);
  	g_core->adev = adev;
@@ -744,10 +744,10 @@ index 49cfb32cd..33608adb5 100644
  		kfree(core->fwk_version);
  	if (core->get_version_supported)
 diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
-index f49243daa..8eb1e7e7f 100644
+index d076c99..ec1ae30 100644
 --- a/sound/soc/qcom/qdsp6/q6routing.c
 +++ b/sound/soc/qcom/qdsp6/q6routing.c
-@@ -1085,6 +1085,10 @@ static int routing_hw_params(struct snd_soc_component *component,
+@@ -1159,6 +1159,10 @@ static int routing_hw_params(struct snd_soc_component *component,
  	case SNDRV_PCM_FORMAT_S24_LE:
  			session->bits_per_sample = 24;
  		break;
@@ -759,10 +759,10 @@ index f49243daa..8eb1e7e7f 100644
  		break;
  	}
 diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
-index 372bdb3e7..e539148bb 100644
+index 8051e57..c47e5da 100644
 --- a/sound/soc/qcom/sm8250.c
 +++ b/sound/soc/qcom/sm8250.c
-@@ -69,6 +69,15 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+@@ -68,6 +68,15 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
  	channels->min = channels->max = 2;
  	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
  
@@ -778,7 +778,7 @@ index 372bdb3e7..e539148bb 100644
  	return 0;
  }
  
-@@ -101,7 +110,8 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+@@ -100,7 +109,8 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
  		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
  		snd_soc_dai_set_sysclk(cpu_dai,
  			Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,

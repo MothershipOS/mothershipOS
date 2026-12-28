@@ -1,5 +1,8 @@
+
+
+---
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
-index 127365ab1..df4b0865d 100644
+index 127365a..df4b086 100644
 --- a/drivers/firmware/qcom/qcom_scm-smc.c
 +++ b/drivers/firmware/qcom/qcom_scm-smc.c
 @@ -15,6 +15,7 @@

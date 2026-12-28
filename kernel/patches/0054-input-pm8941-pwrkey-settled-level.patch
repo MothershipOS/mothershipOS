@@ -10,6 +10,8 @@ With the device tree's mothership,no-long-press-reset the PMIC's own reset on a 
 off while Linux runs, so a stuck key doesn't reset the phone; power + volume down held (12.3 s) still does.
 
 ---
+diff --git a/drivers/input/misc/pm8941-pwrkey.c b/drivers/input/misc/pm8941-pwrkey.c
+index 53249d2..b9d8b4b 100644
 --- a/drivers/input/misc/pm8941-pwrkey.c
 +++ b/drivers/input/misc/pm8941-pwrkey.c
 @@ -5,18 +5,20 @@
@@ -58,7 +60,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  struct pm8941_data {
  	unsigned int	pull_up_bit;
  	unsigned int	status_bit;
-@@ -78,9 +90,11 @@
+@@ -78,9 +90,11 @@ struct pm8941_pwrkey {
  	struct notifier_block reboot_notifier;
  
  	u32 code;
@@ -73,7 +75,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  	const struct pm8941_data *data;
  };
  
-@@ -93,6 +107,12 @@
+@@ -93,6 +107,12 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
  	unsigned int reset_type;
  	int error;
  
@@ -86,7 +88,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  	/* PMICs with revision 0 have the enable bit in same register as ctrl */
  	if (pwrkey->revision == 0)
  		enable_reg = PON_PS_HOLD_RST_CTL;
-@@ -146,78 +166,58 @@
+@@ -146,78 +166,58 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
  	return NOTIFY_DONE;
  }
  
@@ -103,8 +105,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
 +						    struct pm8941_pwrkey, work);
  	unsigned int sts;
 -	int err;
-+	bool down;
- 
+-
 -	if (pwrkey->sw_debounce_time_us) {
 -		if (ktime_before(ktime_get(), pwrkey->sw_debounce_end_time)) {
 -			dev_dbg(pwrkey->dev,
@@ -117,23 +118,25 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
 -	err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
 -	if (err)
 -		return IRQ_HANDLED;
--
++	bool down;
+ 
 -	sts &= pwrkey->data->status_bit;
 -
 -	if (pwrkey->sw_debounce_time_us && !sts)
 -		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
 -						pwrkey->sw_debounce_time_us);
-+	if (regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts))
-+		down = pwrkey->down;	/* ask again if it was down */
-+	else
-+		down = sts & pwrkey->data->status_bit;
- 
+-
 -	/*
 -	 * Simulate a press event in case a release event occurred without a
 -	 * corresponding press event.
 -	 */
 -	if (!pwrkey->last_status && !sts) {
 -		input_report_key(pwrkey->input, pwrkey->code, 1);
++	if (regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts))
++		down = pwrkey->down;	/* ask again if it was down */
++	else
++		down = sts & pwrkey->data->status_bit;
++
 +	if (down != pwrkey->down) {
 +		pwrkey->down = down;
 +		pwrkey->down_since = jiffies;
@@ -150,14 +153,14 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
 +			 PWRKEY_STUCK_MS / 1000);
  	}
 -	pwrkey->last_status = sts;
- 
+-
 -	input_report_key(pwrkey->input, pwrkey->code, sts);
 -	input_sync(pwrkey->input);
--
+ 
 -	return IRQ_HANDLED;
 +	/* does not shorten a settle time an interrupt has just started */
 +	if (down)
-+		queue_delayed_work(system_wq, &pwrkey->work,
++		queue_delayed_work(system_percpu_wq, &pwrkey->work,
 +				   msecs_to_jiffies(pwrkey->stuck ?
 +						    PWRKEY_STUCK_POLL_MS :
 +						    PWRKEY_POLL_MS));
@@ -197,7 +200,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
 +	/* stay awake until the press is reported */
 +	if (device_may_wakeup(pwrkey->dev))
 +		pm_wakeup_event(pwrkey->dev, PWRKEY_SETTLE_MS + 100);
-+	mod_delayed_work(system_wq, &pwrkey->work,
++	mod_delayed_work(system_percpu_wq, &pwrkey->work,
 +			 msecs_to_jiffies(PWRKEY_SETTLE_MS));
  
 -	return 0;
@@ -205,15 +208,15 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  }
  
  static int pm8941_pwrkey_suspend(struct device *dev)
-@@ -236,6 +236,7 @@
+@@ -236,6 +236,7 @@ static int pm8941_pwrkey_resume(struct device *dev)
  
  	if (device_may_wakeup(dev))
  		disable_irq_wake(pwrkey->irq);
-+	mod_delayed_work(system_wq, &pwrkey->work, 0);
++	mod_delayed_work(system_percpu_wq, &pwrkey->work, 0);
  
  	return 0;
  }
-@@ -251,6 +252,7 @@
+@@ -251,6 +252,7 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
  	struct device_node *regmap_node;
  	const __be32 *addr;
  	u32 req_delay, mask, delay_shift;
@@ -221,7 +224,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  	int error;
  
  	if (of_property_read_u32(pdev->dev.of_node, "debounce", &req_delay))
-@@ -361,10 +363,6 @@
+@@ -361,10 +363,6 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -232,7 +235,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  	if (pwrkey->data->pull_up_bit) {
  		error = regmap_update_bits(pwrkey->regmap,
  					   pwrkey->baseaddr + PON_PULL_CTL,
-@@ -377,6 +375,23 @@
+@@ -377,6 +375,23 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -256,7 +259,7 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  	error = devm_request_threaded_irq(&pdev->dev, pwrkey->irq,
  					  NULL, pm8941_pwrkey_irq,
  					  IRQF_ONESHOT,
-@@ -403,11 +418,36 @@
+@@ -403,11 +418,36 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
  		}
  	}
  
@@ -289,11 +292,11 @@ off while Linux runs, so a stuck key doesn't reset the phone; power + volume dow
  
  	platform_set_drvdata(pdev, pwrkey);
  	device_init_wakeup(&pdev->dev, wakeup);
-+	mod_delayed_work(system_wq, &pwrkey->work, 0);
++	mod_delayed_work(system_percpu_wq, &pwrkey->work, 0);
  
  	return 0;
  }
-@@ -418,6 +458,10 @@
+@@ -418,6 +458,10 @@ static void pm8941_pwrkey_remove(struct platform_device *pdev)
  
  	if (pwrkey->data->supports_ps_hold_poff_config)
  		unregister_reboot_notifier(&pwrkey->reboot_notifier);

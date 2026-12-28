@@ -1,8 +1,11 @@
+
+
+---
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
-index d9c3b0a1d..b74cd1438 100644
+index 7e77d88..12acd32 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
-@@ -361,7 +361,14 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+@@ -359,7 +359,14 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
  	int lm_idx[MAX_BLOCKS];
  	int pp_idx[MAX_BLOCKS];
  	int dspp_idx[MAX_BLOCKS] = {0};
@@ -17,8 +20,8 @@ index d9c3b0a1d..b74cd1438 100644
 +	int n = ARRAY_SIZE(rm->mixer_blks);
  
  	if (!topology->num_lm) {
- 		DPU_ERROR("invalid number of lm: %d\n", topology->num_lm);
-@@ -369,8 +376,8 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+ 		DPU_ERROR("zero LMs in topology\n");
+@@ -367,8 +374,8 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
  	}
  
  	/* Find a primary mixer */
@@ -29,7 +32,7 @@ index d9c3b0a1d..b74cd1438 100644
  		if (!rm->mixer_blks[i])
  			continue;
  
-@@ -390,7 +397,7 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+@@ -392,7 +399,7 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
  			int j = _dpu_rm_get_lm_peer(rm, i);
  
  			/* ignore the peer if there is an error or if the peer was already processed */
@@ -38,7 +41,7 @@ index d9c3b0a1d..b74cd1438 100644
  				continue;
  
  			if (!rm->mixer_blks[j])
-@@ -413,6 +420,13 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
+@@ -415,6 +422,13 @@ static int _dpu_rm_reserve_lms(struct dpu_rm *rm,
  		return -ENAVAIL;
  	}
  

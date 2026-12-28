@@ -12,11 +12,12 @@ GPI DMA controllers are unaffected.
 
 ---
 diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+index e9bf342..8e49665 100644
 --- a/drivers/i2c/busses/i2c-qcom-geni.c
 +++ b/drivers/i2c/busses/i2c-qcom-geni.c
-@@ -710,6 +710,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
- 
- 	qcom_geni_i2c_conf(gi2c);
+@@ -1010,6 +1010,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
+ 	if (ret)
+ 		goto out_pm;
  
 +	/* The secure QUP firmware loader can overwrite host FIFO packing. */
 +	if (!gi2c->gpi_mode &&

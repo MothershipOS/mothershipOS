@@ -1,8 +1,11 @@
+
+
+---
 diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
-index 967265ed6..1467000bc 100644
+index 67fc671..e49a1c3 100644
 --- a/drivers/gpu/drm/panel/Kconfig
 +++ b/drivers/gpu/drm/panel/Kconfig
-@@ -534,6 +534,16 @@ config DRM_PANEL_NOVATEK_NT36672A
+@@ -688,6 +688,16 @@ config DRM_PANEL_NOVATEK_NT36672A
  	  around the Novatek NT36672A display controller, such as some
  	  Tianma panels used in a few Xiaomi Poco F1 mobile phones.
  
@@ -20,20 +23,20 @@ index 967265ed6..1467000bc 100644
  	tristate "Novatek NT36672E DSI panel"
  	depends on GPIOLIB
 diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
-index 3615a761b..6a66acec8 100644
+index 3b523cf..af549d6 100644
 --- a/drivers/gpu/drm/panel/Makefile
 +++ b/drivers/gpu/drm/panel/Makefile
-@@ -52,6 +52,7 @@ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35560) += panel-novatek-nt35560.o
- obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35950) += panel-novatek-nt35950.o
+@@ -66,6 +66,7 @@ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35950) += panel-novatek-nt35950.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36523) += panel-novatek-nt36523.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36536) += panel-novatek-nt36536.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672A) += panel-novatek-nt36672a.o
 +obj-$(CONFIG_DRM_PANEL_TIANMA_NT36672C_NIO) += panel-tianma-nt36672c-nio.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672E) += panel-novatek-nt36672e.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT37700F) += panel-novatek-nt37700f.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT37801) += panel-novatek-nt37801.o
- obj-$(CONFIG_DRM_PANEL_NOVATEK_NT39016) += panel-novatek-nt39016.o
 diff --git a/drivers/gpu/drm/panel/panel-tianma-nt36672c-nio.c b/drivers/gpu/drm/panel/panel-tianma-nt36672c-nio.c
 new file mode 100644
-index 000000000..ececd9f74
+index 0000000..ececd9f
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-tianma-nt36672c-nio.c
 @@ -0,0 +1,276 @@
@@ -314,10 +317,10 @@ index 000000000..ececd9f74
 +MODULE_DESCRIPTION("Tianma NT36672C 1080x2520 DSC panel (Motorola nio)");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/regulator/Kconfig b/drivers/regulator/Kconfig
-index d84f3d054..645d5a198 100644
+index 9e4d3b8..bf80d05 100644
 --- a/drivers/regulator/Kconfig
 +++ b/drivers/regulator/Kconfig
-@@ -1100,6 +1100,14 @@ config REGULATOR_QCOM_PM8008
+@@ -1142,6 +1142,14 @@ config REGULATOR_QCOM_PM8008
  	  Select this option to enable support for the voltage regulators in
  	  Qualcomm PM8008 PMICs.
  
@@ -333,10 +336,10 @@ index d84f3d054..645d5a198 100644
  	tristate "Qualcomm REFGEN regulator driver"
  	depends on ARCH_QCOM || COMPILE_TEST
 diff --git a/drivers/regulator/Makefile b/drivers/regulator/Makefile
-index b31013760..0d585c43a 100644
+index 5a764ce..639c6b8 100644
 --- a/drivers/regulator/Makefile
 +++ b/drivers/regulator/Makefile
-@@ -118,6 +118,7 @@ obj-$(CONFIG_REGULATOR_MT6397)	+= mt6397-regulator.o
+@@ -122,6 +122,7 @@ obj-$(CONFIG_REGULATOR_MT6397)	+= mt6397-regulator.o
  obj-$(CONFIG_REGULATOR_MTK_DVFSRC) += mtk-dvfsrc-regulator.o
  obj-$(CONFIG_REGULATOR_QCOM_LABIBB) += qcom-labibb-regulator.o
  obj-$(CONFIG_REGULATOR_QCOM_PM8008) += qcom-pm8008-regulator.o
@@ -346,7 +349,7 @@ index b31013760..0d585c43a 100644
  obj-$(CONFIG_REGULATOR_QCOM_RPMH) += qcom-rpmh-regulator.o
 diff --git a/drivers/regulator/qcom-pm8150l-lcdb.c b/drivers/regulator/qcom-pm8150l-lcdb.c
 new file mode 100644
-index 000000000..5cf79b6cd
+index 0000000..5cf79b6
 --- /dev/null
 +++ b/drivers/regulator/qcom-pm8150l-lcdb.c
 @@ -0,0 +1,132 @@
@@ -484,7 +487,7 @@ index 000000000..5cf79b6cd
 +MODULE_LICENSE("GPL");
 diff --git a/include/drm/panel-tianma-nt36672c-nio.h b/include/drm/panel-tianma-nt36672c-nio.h
 new file mode 100644
-index 000000000..6db667dd6
+index 0000000..6db667d
 --- /dev/null
 +++ b/include/drm/panel-tianma-nt36672c-nio.h
 @@ -0,0 +1,25 @@

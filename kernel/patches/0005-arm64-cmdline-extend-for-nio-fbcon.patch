@@ -1,11 +1,12 @@
 mothershipOS: re-add CMDLINE_EXTEND on arm64 so the kernel appends console=tty0 + fbcon font
 to nio's U-Boot env bootargs (baked into hyp_b). Generic support lives in drivers/of/fdt.c.
 
+---
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
-index f7c4cb4fb..e0a77b927 100644
+index d353c67..596cb87 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
-@@ -2436,6 +2436,13 @@ config CMDLINE_FORCE
+@@ -2586,6 +2586,13 @@ config CMDLINE_FORCE
  	  This is useful if you cannot or don't want to change the
  	  command-line options your boot loader passes to the kernel.
  

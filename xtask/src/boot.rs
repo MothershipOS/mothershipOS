@@ -174,7 +174,7 @@ pub fn host_kernel() -> Result<Kernel> {
     let platforms = std::fs::read_to_string(tree.join("arch/arm64/Kconfig.platforms"))?;
     let mut changes: Vec<(String, Option<String>)> = platforms
         .lines()
-        .filter_map(|l| l.strip_prefix("config ARCH_"))
+        .filter_map(|l| l.strip_prefix("menu").unwrap_or(l).strip_prefix("config ARCH_"))
         .filter(|s| *s != "QCOM" && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .map(|s| (format!("CONFIG_ARCH_{s}"), None))
         .collect();

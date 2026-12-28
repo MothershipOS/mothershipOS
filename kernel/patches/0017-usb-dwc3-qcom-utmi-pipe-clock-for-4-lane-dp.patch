@@ -1,11 +1,14 @@
+
+
+---
 diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
-index 3ac29c6ea..0e8e8858d 100644
+index c39ced1..a01f207 100644
 --- a/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
 +++ b/drivers/phy/qualcomm/phy-qcom-qmp-combo.c
-@@ -51,6 +51,23 @@
- 
+@@ -56,6 +56,22 @@
  #include "phy-qcom-qmp-usb43-pcs-v8.h"
  
+ #include "phy-qcom-qmp-com-aon-v10.h"
 +#include <linux/phy/phy-qcom-qmp-combo.h>
 +
 +/* mothershipOS: USB3 half gone / back (DP-only pin assignments), for the USB controller's glue */
@@ -22,11 +25,10 @@ index 3ac29c6ea..0e8e8858d 100644
 +	return blocking_notifier_chain_unregister(&qmp_combo_usb3_notifier, nb);
 +}
 +EXPORT_SYMBOL_GPL(qcom_qmp_combo_usb3_notifier_unregister);
-+
+ 
  /* QPHY_V3_DP_COM_RESET_OVRD_CTRL register bits */
  /* DP PHY soft reset */
- #define SW_DPPHY_RESET				BIT(0)
-@@ -4439,6 +4456,12 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
+@@ -4850,6 +4866,12 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
  	dev_dbg(qmp->dev, "typec_mux_set: switching from qmpphy mode %d to %d\n",
  		qmp->qmpphy_mode, new_mode);
  
@@ -40,7 +42,7 @@ index 3ac29c6ea..0e8e8858d 100644
  
  	if (qmp->init_count) {
 diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-index d3fad0fcf..40b96b27f 100644
+index d3fad0f..40b96b2 100644
 --- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
 +++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
 @@ -17,6 +17,8 @@
@@ -171,7 +173,7 @@ index d3fad0fcf..40b96b27f 100644
  
 diff --git a/include/linux/phy/phy-qcom-qmp-combo.h b/include/linux/phy/phy-qcom-qmp-combo.h
 new file mode 100644
-index 000000000..0c089d940
+index 0000000..0c089d9
 --- /dev/null
 +++ b/include/linux/phy/phy-qcom-qmp-combo.h
 @@ -0,0 +1,24 @@

@@ -5,14 +5,15 @@ shows anything (the second, with the engine off, works). The splash fetch also f
 it. Stopping the engines at init gives the first modeset the same clean state as every later one.
 
 ---
-diff -Nru a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index da3556e..7917104 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
-@@ -1208,6 +1208,20 @@
+@@ -1203,6 +1203,20 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
  		goto err_pm_put;
  	}
  
-+	for (i = 0; i < ARRAY_SIZE(dpu_kms->rm.hw_intf); i++) {
++	for (int i = 0; i < ARRAY_SIZE(dpu_kms->rm.hw_intf); i++) {
 +		struct dpu_hw_intf *intf = dpu_kms->rm.hw_intf[i];
 +		struct dpu_hw_intf_status st = {};
 +

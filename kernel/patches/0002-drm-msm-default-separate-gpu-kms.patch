@@ -1,5 +1,8 @@
+
+
+---
 diff --git a/drivers/gpu/drm/msm/msm_drv.c b/drivers/gpu/drm/msm/msm_drv.c
-index c2a8aaa33..d7f612221 100644
+index 0227f46..83f0ba2 100644
 --- a/drivers/gpu/drm/msm/msm_drv.c
 +++ b/drivers/gpu/drm/msm/msm_drv.c
 @@ -54,7 +54,7 @@ static bool modeset = true;

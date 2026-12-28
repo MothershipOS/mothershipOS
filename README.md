@@ -41,7 +41,7 @@ and drivers for its hardware, and it can run every VM. **A new VM** uses the con
 
 ## Status
 First port: **Motorola nio** (moto g100 / edge s, XT2125-4, Qualcomm SM8250 / Snapdragon 870).
-- **Works:** boot with u-boot as the hypervisor (EL2) → Linux 6.18 at EL2 with KVM, Ubuntu 26.04 root on UFS.
+- **Works:** boot with u-boot as the hypervisor (EL2) → Linux 7.3 at EL2 with KVM, Ubuntu 26.04 root on UFS.
   Android 16 (PixelOS, Cuttlefish arm64) and Ubuntu 26.04 desktop as VMs at the same time: GPU through virtio-gpu
   native context (Mesa freedreno/turnip), displays by DRM lease with zero-copy scanout, hardware video decode,
   Bluetooth, battery, USB, modem (LTE data, SMS, call signalling), the phone's speaker, earpiece, headset and mics,

@@ -17,10 +17,12 @@ before PAS shutdown. Recovered by disassembly + unicorn MMIO trace of the stock 
   with eight VMIDs, 5 among them), in the same assignment as the ADSP's.
 - mothership,manual-boot on a PAS node: no automatic start (a bring-up under test is started by hand).
 
+---
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 9c64aad..a01255c 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -1730,6 +1730,7 @@
+@@ -1979,6 +1979,7 @@ EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh_available);
   * qcom_q6v5_pas only starts the ADSP at EL2 with it).
   */
  #define QCOM_SCM_EL2_VMID_ADSP		6
@@ -28,7 +30,7 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
  #define QCOM_SCM_EL2_ASSIGN_FID		0xc2000c16	/* SIP, MP_ASSIGN */
  #define QCOM_SCM_EL2_ASSIGN_ARGINFO	0x1117
  
-@@ -1742,9 +1743,11 @@
+@@ -1991,9 +1992,11 @@ static void qcom_scm_el2_share_cmd_db(struct device *dev)
  	struct resource cmd;
  	dma_addr_t pa;
  	void *buf;
@@ -42,7 +44,7 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
  		return;
  	node = of_find_compatible_node(NULL, NULL, "qcom,cmd-db");
  	if (!node) {
-@@ -1764,24 +1767,33 @@
+@@ -2013,24 +2016,33 @@ static void qcom_scm_el2_share_cmd_db(struct device *dev)
  	src = buf;
  	region = buf + 64;
  	dest = buf + 128;
@@ -84,20 +86,22 @@ diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
  }
  
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index 37546c5..2ca2ec6 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-@@ -396,6 +396,7 @@
+@@ -427,6 +427,7 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
  	{ .compatible = "qcom,sm8250-mdss" },
  	/* mothershipOS: EL2 without QHEE, the LPASS Q6 (SID 0x1800) fetches through this SMMU */
  	{ .compatible = "qcom,sm8250-adsp-pas" },
 +	{ .compatible = "qcom,sm8250-slpi-pas" },
+ 	{ .compatible = "qcom,sm8450-mdss" },
  	{ .compatible = "qcom,x1e80100-mdss" },
  	{ }
- };
 diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index c9a6405..cdcadf7 100644
 --- a/drivers/remoteproc/qcom_q6v5_pas.c
 +++ b/drivers/remoteproc/qcom_q6v5_pas.c
-@@ -69,17 +69,17 @@
+@@ -71,17 +71,17 @@ static int nio_cbcr_on(void __iomem *r, u32 keep)
   * A running Q6 without QHEE's other duties resets the SoC (blocked SID 0x1800 fetches, CMD-DB access
   * violation). Only start it when the DT provides both, so an older boot image just times out instead.
   */
@@ -119,7 +123,7 @@ diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_p
  	return false;
  }
  
-@@ -149,6 +149,171 @@
+@@ -151,6 +151,171 @@ static int nio_lpass_bring_up(struct device *dev, phys_addr_t boot)
  	return ret;
  }
  
@@ -291,8 +295,8 @@ diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_p
  #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
  
  #define MAX_ASSIGN_COUNT 3
-@@ -442,8 +607,19 @@
- 		goto release_pas_metadata;
+@@ -458,8 +623,19 @@ static int qcom_pas_start(struct rproc *rproc)
+ 		goto unmap_carveout;
  	}
  
 +	if (is_kernel_in_hyp_mode() && pas->pas_id == 12 &&
@@ -301,8 +305,8 @@ diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_p
 +		ret = nio_slpi_bring_up(pas->dev, pas->mem_phys);
 +		if (ret) {
 +			nio_slpi_tear_down(pas->dev);
-+			qcom_scm_pas_shutdown(pas->pas_id);
-+			goto release_pas_metadata;
++			qcom_pas_shutdown(pas->pas_id);
++			goto unmap_carveout;
 +		}
 +	}
 +
@@ -312,27 +316,27 @@ diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_p
  		/* the image is loaded at mem_phys; mem_reloc is its link address (not relocated) */
  		ret = nio_lpass_bring_up(pas->dev, pas->mem_phys);
  		if (ret) {
-@@ -455,6 +631,8 @@
+@@ -471,6 +647,8 @@ static int qcom_pas_start(struct rproc *rproc)
  	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
  	if (ret == -ETIMEDOUT) {
  		dev_err(pas->dev, "start timed out\n");
 +		if (pas->pas_id == 12 && nio_slpi_running)
 +			nio_slpi_tear_down(pas->dev);
- 		qcom_scm_pas_shutdown(pas->pas_id);
- 		goto release_pas_metadata;
+ 		qcom_pas_shutdown(pas->pas_id);
+ 		goto unmap_carveout;
  	}
-@@ -516,6 +694,8 @@
+@@ -539,6 +717,8 @@ static int qcom_pas_stop(struct rproc *rproc)
  	if (ret == -ETIMEDOUT)
  		dev_err(pas->dev, "timed out on wait\n");
  
 +	if (pas->pas_id == 12 && nio_slpi_running)
 +		nio_slpi_tear_down(pas->dev);
- 	ret = qcom_scm_pas_shutdown(pas->pas_id);
+ 	ret = qcom_pas_shutdown(pas->pas_id);
  	if (ret && pas->decrypt_shutdown)
  		ret = qcom_pas_shutdown_poll_decrypt(pas);
-@@ -844,6 +1024,9 @@
+@@ -999,6 +1179,9 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 			rproc->has_iommu = false;
  	}
- 
  	rproc->auto_boot = desc->auto_boot;
 +	/* mothershipOS: a subsystem brought up without QHEE can be started by hand while it is being tested */
 +	if (of_property_read_bool(pdev->dev.of_node, "mothership,manual-boot"))

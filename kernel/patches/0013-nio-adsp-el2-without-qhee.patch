@@ -18,11 +18,12 @@ With Linux at EL2 there is no QHEE, so its three duties for the ADSP move here:
 
 Replaces the bring-up test patches (bounded image start, CMD-DB before SHM bridge, PIL client switch).
 
+---
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index 4e8335e7c..3b3a2fe4f 100644
+index 63244c3..2aada4e 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -1722,6 +1722,68 @@ EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh_available);
+@@ -1971,6 +1971,68 @@ EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh_available);
   * the SHM Bridge is enabled, the SCM is not yet fully set up and doesn't
   * accept global user calls. Don't try to use the __scm pointer here.
   */
@@ -91,7 +92,7 @@ index 4e8335e7c..3b3a2fe4f 100644
  int qcom_scm_shm_bridge_enable(struct device *scm_dev)
  {
  	int ret;
-@@ -1734,6 +1796,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev)
+@@ -1983,6 +2045,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev)
  
  	struct qcom_scm_res res;
  
@@ -101,33 +102,33 @@ index 4e8335e7c..3b3a2fe4f 100644
  					  QCOM_SCM_MP_SHM_BRIDGE_ENABLE))
  		return -EOPNOTSUPP;
 diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-index f7cb7de80..51a8d1a37 100644
+index 795e8ec..37546c5 100644
 --- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
 +++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
-@@ -394,6 +394,8 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+@@ -425,6 +425,8 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
  	{ .compatible = "qcom,sm6375-mdss" },
  	{ .compatible = "qcom,sm8150-mdss" },
  	{ .compatible = "qcom,sm8250-mdss" },
 +	/* mothershipOS: EL2 without QHEE, the LPASS Q6 (SID 0x1800) fetches through this SMMU */
 +	{ .compatible = "qcom,sm8250-adsp-pas" },
+ 	{ .compatible = "qcom,sm8450-mdss" },
  	{ .compatible = "qcom,x1e80100-mdss" },
  	{ }
- };
 diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
-index 8c59eac9b..841f9fd6c 100644
+index a005546..c9a6405 100644
 --- a/drivers/remoteproc/qcom_q6v5_pas.c
 +++ b/drivers/remoteproc/qcom_q6v5_pas.c
-@@ -11,6 +11,9 @@
+@@ -11,7 +11,9 @@
  #include <linux/delay.h>
  #include <linux/firmware.h>
  #include <linux/interrupt.h>
 +#include <linux/io.h>
-+#include <linux/iommu.h>
+ #include <linux/iommu.h>
 +#include <linux/iopoll.h>
  #include <linux/kernel.h>
  #include <linux/module.h>
  #include <linux/of.h>
-@@ -31,6 +34,121 @@
+@@ -34,6 +36,121 @@
  #include "qcom_q6v5.h"
  #include "remoteproc_internal.h"
  
@@ -249,8 +250,8 @@ index 8c59eac9b..841f9fd6c 100644
  #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
  
  #define MAX_ASSIGN_COUNT 3
-@@ -324,6 +442,16 @@ static int qcom_pas_start(struct rproc *rproc)
- 		goto release_pas_metadata;
+@@ -341,6 +458,16 @@ static int qcom_pas_start(struct rproc *rproc)
+ 		goto unmap_carveout;
  	}
  
 +	if (is_kernel_in_hyp_mode() && pas->pas_id == 1 &&
@@ -258,11 +259,29 @@ index 8c59eac9b..841f9fd6c 100644
 +		/* the image is loaded at mem_phys; mem_reloc is its link address (not relocated) */
 +		ret = nio_lpass_bring_up(pas->dev, pas->mem_phys);
 +		if (ret) {
-+			qcom_scm_pas_shutdown(pas->pas_id);
-+			goto release_pas_metadata;
++			qcom_pas_shutdown(pas->pas_id);
++			goto unmap_carveout;
 +		}
 +	}
 +
  	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
  	if (ret == -ETIMEDOUT) {
  		dev_err(pas->dev, "start timed out\n");
+@@ -860,6 +987,17 @@ static int qcom_pas_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	rproc->has_iommu = of_property_present(pdev->dev.of_node, "iommus");
++	/*
++	 * mothershipOS: EL2 without QHEE, an identity default domain (arm-smmu-qcom's client list) is meant to stay:
++	 * the Q6 also reaches SMEM and CMD-DB through it. has_iommu would replace it by a domain with the carveout only
++	 * (the Q6's next fetch outside resets the SoC) and ask TZ for a resource table.
++	 */
++	if (rproc->has_iommu && is_kernel_in_hyp_mode()) {
++		struct iommu_domain *domain = iommu_get_domain_for_dev(&pdev->dev);
++
++		if (domain && domain->type == IOMMU_DOMAIN_IDENTITY)
++			rproc->has_iommu = false;
++	}
+ 	rproc->auto_boot = desc->auto_boot;
+ 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+ 

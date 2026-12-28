@@ -9,7 +9,7 @@ freq 507000000", then "HW can't support this load") and the core stayed at 240 M
 
 ---
 diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
-index a60af81c1..b65136129 100644
+index e88e66b..61a7224 100644
 --- a/drivers/media/platform/qcom/venus/pm_helpers.c
 +++ b/drivers/media/platform/qcom/venus/pm_helpers.c
 @@ -8,6 +8,7 @@
@@ -20,7 +20,7 @@ index a60af81c1..b65136129 100644
  #include <linux/pm_domain.h>
  #include <linux/pm_opp.h>
  #include <linux/pm_runtime.h>
-@@ -990,7 +991,15 @@ static int core_get_v4(struct venus_core *core)
+@@ -1126,7 +1127,15 @@ static int core_get_v4(struct venus_core *core)
  	if (legacy_binding)
  		return 0;
  

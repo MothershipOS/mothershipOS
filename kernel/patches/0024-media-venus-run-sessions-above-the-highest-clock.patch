@@ -10,10 +10,10 @@ core at its highest clock (load_scale_v4 clamps there); real overload only slows
 
 ---
 diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
-index b65136129..2e13174bf 100644
+index 61a7224..ebb29c7 100644
 --- a/drivers/media/platform/qcom/venus/pm_helpers.c
 +++ b/drivers/media/platform/qcom/venus/pm_helpers.c
-@@ -688,8 +688,15 @@ static int decide_core(struct venus_inst *inst)
+@@ -824,8 +824,15 @@ static int decide_core(struct venus_inst *inst)
  		cu.video_core_enable_mask = min_lp_coreid;
  		move_core_to_power_save_mode(core, min_lp_coreid);
  	} else {

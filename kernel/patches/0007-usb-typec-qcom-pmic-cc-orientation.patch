@@ -1,7 +1,8 @@
 mothershipOS: forward PM8150B hw Type-C CC orientation to the QMP combo PHY orientation switch (no TCPM).
 
+---
 diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
-index 2f80c2792..5e4ae2aa6 100644
+index 2f80c27..5e4ae2a 100644
 --- a/drivers/usb/typec/Kconfig
 +++ b/drivers/usb/typec/Kconfig
 @@ -77,6 +77,14 @@ config TYPEC_RT1719
@@ -20,7 +21,7 @@ index 2f80c2792..5e4ae2aa6 100644
  	tristate "TI HD3SS3220 Type-C DRP Port controller driver"
  	depends on I2C
 diff --git a/drivers/usb/typec/Makefile b/drivers/usb/typec/Makefile
-index 7a368fea6..c8aa3c35e 100644
+index 8a6a1c6..321e127 100644
 --- a/drivers/usb/typec/Makefile
 +++ b/drivers/usb/typec/Makefile
 @@ -7,6 +7,7 @@ obj-$(CONFIG_TYPEC_TCPM)	+= tcpm/
@@ -33,7 +34,7 @@ index 7a368fea6..c8aa3c35e 100644
  obj-$(CONFIG_TYPEC_RT1719)	+= rt1719.o
 diff --git a/drivers/usb/typec/qcom-pmic-cc-orientation.c b/drivers/usb/typec/qcom-pmic-cc-orientation.c
 new file mode 100644
-index 000000000..083982f54
+index 0000000..083982f
 --- /dev/null
 +++ b/drivers/usb/typec/qcom-pmic-cc-orientation.c
 @@ -0,0 +1,127 @@

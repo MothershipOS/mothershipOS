@@ -5,14 +5,15 @@ USB charger + battery power supplies for the Motorola nio (SM8250): APSD/Type-C 
 stock Motorola temperature zones, charge limit (charge_control_*_threshold), inhibit-charge and
 force-discharge (USB input suspend; USB data remains independently controlled),
 fuel gauge readings incl. battery temperature from FG SRAM over DMA.
+
 ---
 diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
-index dca4be23e..d90108d9c 100644
+index b89ef40..cfadb01 100644
 --- a/drivers/power/supply/Kconfig
 +++ b/drivers/power/supply/Kconfig
-@@ -1078,6 +1078,15 @@ config BATTERY_UG3105
- 	  device is off or suspended, the functionality of this driver is
- 	  limited to reporting capacity only.
+@@ -1172,6 +1172,15 @@ config BATTERY_CHARGER_SURFACE_RT
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called surface-rt-ec.
  
 +config CHARGER_QCOM_PM8150B
 +	tristate "Qualcomm PM8150B SMB5 charger and FG gen4 fuel gauge"
@@ -27,18 +28,20 @@ index dca4be23e..d90108d9c 100644
  	tristate "Qualcomm PMI8998 PMIC charger driver"
  	depends on MFD_SPMI_PMIC
 diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
-index 99a820d38..549c84cb8 100644
+index f3c0d10..e92b77a 100644
 --- a/drivers/power/supply/Makefile
 +++ b/drivers/power/supply/Makefile
-@@ -124,4 +124,5 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
- obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+@@ -132,6 +132,7 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
  obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
  obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
 +obj-$(CONFIG_CHARGER_QCOM_PM8150B)	+= qcom_pm8150b_charger.o
  obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
 diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
 new file mode 100644
-index 000000000..4a845b0ab
+index 0000000..88ead98
 --- /dev/null
 +++ b/drivers/power/supply/qcom_pm8150b_charger.c
 @@ -0,0 +1,1050 @@
@@ -557,7 +560,7 @@ index 000000000..4a845b0ab
 +
 +static void pm8150b_kick(struct pm8150b_chg *c, unsigned int ms)
 +{
-+	mod_delayed_work(system_wq, &c->work, msecs_to_jiffies(ms));
++	mod_delayed_work(system_percpu_wq, &c->work, msecs_to_jiffies(ms));
 +}
 +
 +/* ------------------------------------------------------------------ status helpers */

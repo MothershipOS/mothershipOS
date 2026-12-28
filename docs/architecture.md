@@ -19,7 +19,7 @@ small rootfs bits) differs. The kernel source and patches ([kernel/](../kernel/R
   resource sliders beyond the CPU/RAM caps; call audio.
 
 ## Boot chain (nio)
-`PBL → XBL → TZ → [hyp partition = u-boot, EL2] → Linux 6.18 at EL2 (KVM VHE)`.
+`PBL → XBL → TZ → [hyp partition = u-boot, EL2] → Linux 7.3 at EL2 (KVM VHE)`.
 QHEE (Qualcomm's hypervisor) and ABL/UEFI are not in the path. u-boot loads a FIT (kernel + DTB + initramfs) from
 boot_b; the initramfs (`mship-init`) switches to a persistent Ubuntu 26.04 root (`mship-root`), with data on
 `mship-data` (/var/lib/mothership). Details: the port's
@@ -32,7 +32,7 @@ the stock chain (LPASS bring-up, SMMU identity mappings, CMD-DB/SMEM sharing)
 
 | Layer | What |
 |---|---|
-| Host kernel | Linux 6.18 LTS + `kernel/patches`, built per phone with its options, at EL2 |
+| Host kernel | Linux 7.3 LTS + `kernel/patches`, built per phone with its options, at EL2 |
 | Host userspace | Ubuntu 26.04; `sway-mship` (sway with `lease_output`, `host/sway`); the touch UI `mship-shell`; `mothershipd` (root: VMs, hardware handover, power, settings). The shell has two places: Home (the VMs, each with a page for its hardware, performance, memory and update; the store) and Phone (the host) and the device services (`crates/`, installed by `mship-system install`) |
 | VMM | crosvm for every VM (mothershipOS's build with virglrenderer and minigbm, `host/gpu`); Cuttlefish's prebuilt crosvm only for PixelOS's gfxstream fallback |
 | GPU | virtio-gpu DRM native context (the guest's Mesa freedreno/turnip on the host's msm driver) + cross-domain buffer allocation ([mship.gpu](contracts/mship.gpu-1.md)) |

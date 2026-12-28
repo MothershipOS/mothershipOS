@@ -6,10 +6,11 @@ the whole resume was held up (the power key seemed not to wake the phone). Retry
 every 100 ms for up to 10 s instead of failing the resume.
 
 ---
-diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
---- a/net/qrtr/mhi.c	2026-11-23 17:04:29.898220942 +0100
-+++ b/net/qrtr/mhi.c	2026-11-23 17:07:11.775767220 +0100
-@@ -15,8 +15,13 @@
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index e9a4bb9..dad7e3f 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -14,8 +14,13 @@ struct qrtr_mhi_dev {
  	struct qrtr_endpoint ep;
  	struct mhi_device *mhi_dev;
  	struct device *dev;
@@ -23,7 +24,7 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
  /* From MHI to QRTR */
  static void qcom_mhi_qrtr_dl_callback(struct mhi_device *mhi_dev,
  				      struct mhi_result *mhi_res)
-@@ -120,6 +125,7 @@
+@@ -119,6 +124,7 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
  	qdev->mhi_dev = mhi_dev;
  	qdev->dev = &mhi_dev->dev;
  	qdev->ep.xmit = qcom_mhi_qrtr_send;
@@ -31,7 +32,7 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
  
  	dev_set_drvdata(&mhi_dev->dev, qdev);
  
-@@ -152,6 +158,7 @@
+@@ -151,6 +157,7 @@ static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
  {
  	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
  
@@ -39,7 +40,7 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
  	qrtr_endpoint_unregister(&qdev->ep);
  	mhi_unprepare_from_transfer(mhi_dev);
  	dev_set_drvdata(&mhi_dev->dev, NULL);
-@@ -166,8 +173,11 @@
+@@ -165,8 +172,11 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
  static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
  {
  	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
@@ -51,7 +52,7 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
  	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
  	/*
  	 * If the device is in suspend state, then no need for the
-@@ -181,6 +191,34 @@
+@@ -180,6 +190,35 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
  	return 0;
  }
  
@@ -74,6 +75,7 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
 +	if (!rc)
 +		rc = qcom_mhi_qrtr_queue_dl_buffers(qdev->mhi_dev);
 +	if (!rc) {
++		qrtr_endpoint_hello(&qdev->ep);
 +		dev_info(qdev->dev, "channels prepared after resume (%u retries)\n", qdev->prepare_tries);
 +		return;
 +	}
@@ -86,18 +88,16 @@ diff -Nru a/net/qrtr/mhi.c b/net/qrtr/mhi.c
  static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
  {
  	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-@@ -198,8 +236,12 @@
+@@ -198,8 +237,10 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
  
  	rc = mhi_prepare_for_transfer(mhi_dev);
  	if (rc) {
 -		dev_err(dev, "failed to prepare for autoqueue transfer %d\n", rc);
 -		return rc;
-+		struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
-+
 +		/* the device is still booting: prepare later, don't fail the resume */
 +		qdev->prepare_tries = 0;
 +		schedule_delayed_work(&qdev->prepare_work, msecs_to_jiffies(100));
 +		return 0;
  	}
  
- 	return qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+ 	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);

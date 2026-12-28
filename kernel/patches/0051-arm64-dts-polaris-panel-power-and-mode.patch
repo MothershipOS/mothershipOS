@@ -9,10 +9,10 @@ polaris: the panel as the stock kernel drives it.
 
 ---
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
-index 1c50a05..e82405b 100644
+index a782023..6073536 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
-@@ -400,8 +400,8 @@ zap-shader {
+@@ -406,8 +406,8 @@ &gpu_zap_shader {
  };
  
  &ibb {
@@ -23,7 +23,7 @@ index 1c50a05..e82405b 100644
  	regulator-over-current-protection;
  	regulator-pull-down;
  	regulator-soft-start;
-@@ -454,8 +454,8 @@ rmi4-f12@12 {
+@@ -459,8 +459,8 @@ rmi4-f12@12 {
  };
  
  &lab {
@@ -34,7 +34,7 @@ index 1c50a05..e82405b 100644
  	regulator-soft-start;
  	regulator-pull-down;
  };
-@@ -481,7 +481,7 @@ display_panel: panel@0 {
+@@ -486,7 +486,7 @@ display_panel: panel@0 {
  		vddneg-supply = <&ibb>;
  
  		pinctrl-names = "default", "sleep";
@@ -43,7 +43,7 @@ index 1c50a05..e82405b 100644
  		pinctrl-1 = <&sde_dsi_suspend>;
  
  		port {
-@@ -513,7 +513,6 @@ &pmi8998_wled {
+@@ -520,7 +520,6 @@ &pmi8998_wled {
  	qcom,ovp-millivolt = <19600>;
  	qcom,switching-freq = <600>;
  	qcom,num-strings = <4>;
@@ -51,7 +51,7 @@ index 1c50a05..e82405b 100644
  
  	status = "okay";
  };
-@@ -613,6 +612,14 @@ sde_dsi_suspend: sde-dsi-suspend-state {
+@@ -620,6 +619,14 @@ sde_dsi_suspend: sde-dsi-suspend-state {
  		drive-strength = <2>;
  		bias-pull-down;
  	};
