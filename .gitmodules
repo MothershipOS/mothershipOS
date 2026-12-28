@@ -1,0 +1,6 @@
+[submodule "devices/nio"]
+	path = devices/nio
+	url = ../motorola_nio.git
+[submodule "devices/polaris"]
+	path = devices/polaris
+	url = ../xiaomi_polaris.git

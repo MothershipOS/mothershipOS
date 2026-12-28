@@ -1,0 +1,155 @@
+mothershipOS (nio): the LPASS LPI pin controller takes its clocks only around register accesses. They are the LPASS
+hardware votes (core = LPASS_HW_MACRO, audio = LPASS_HW_DCODEC), enabled at probe and held for good: with them the
+ADSP kept the LPASS core powered and never slept, and the SoC never reached system sleep (the last holder after the
+macros, patch 0042). Runtime PM with a 100 ms autosuspend; the SM8250 variant uses the new pm ops.
+
+---
+diff -Nru a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c	2026-11-23 19:13:07.373646451 +0100
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c	2026-11-23 19:13:10.849595188 +0100
+@@ -10,6 +10,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/seq_file.h>
+ 
+ #include <linux/pinctrl/pinconf-generic.h>
+@@ -41,14 +42,19 @@
+ static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
+ 			 unsigned int addr)
+ {
+-	u32 pin_offset;
++	u32 pin_offset, val;
+ 
+ 	if (state->data->flags & LPI_FLAG_USE_PREDEFINED_PIN_OFFSET)
+ 		pin_offset = state->data->groups[pin].pin_offset;
+ 	else
+ 		pin_offset = LPI_TLMM_REG_OFFSET * pin;
+ 
+-	return ioread32(state->tlmm_base + pin_offset + addr);
++	if (pm_runtime_resume_and_get(state->dev) < 0)
++		return 0;
++	val = ioread32(state->tlmm_base + pin_offset + addr);
++	pm_runtime_put_autosuspend(state->dev);
++
++	return val;
+ }
+ 
+ static int lpi_gpio_write(struct lpi_pinctrl *state, unsigned int pin,
+@@ -61,7 +67,10 @@
+ 	else
+ 		pin_offset = LPI_TLMM_REG_OFFSET * pin;
+ 
++	if (pm_runtime_resume_and_get(state->dev) < 0)
++		return -EIO;
+ 	iowrite32(val, state->tlmm_base + pin_offset + addr);
++	pm_runtime_put_autosuspend(state->dev);
+ 
+ 	return 0;
+ }
+@@ -223,6 +232,8 @@
+ 	else
+ 		reg = pctrl->slew_base + LPI_SLEW_RATE_CTL_REG;
+ 
++	if (pm_runtime_resume_and_get(pctrl->dev) < 0)
++		return -EIO;
+ 	mutex_lock(&pctrl->lock);
+ 
+ 	sval = ioread32(reg);
+@@ -231,6 +242,7 @@
+ 	iowrite32(sval, reg);
+ 
+ 	mutex_unlock(&pctrl->lock);
++	pm_runtime_put_autosuspend(pctrl->dev);
+ 
+ 	return 0;
+ }
+@@ -519,6 +531,16 @@
+ 
+ 	mutex_init(&pctrl->lock);
+ 
++	/*
++	 * The clocks are the LPASS hardware votes (core, audio): held, the
++	 * ADSP keeps the LPASS core powered and never sleeps, so the SoC
++	 * never reaches system sleep. Take them only around register accesses.
++	 */
++	pm_runtime_set_autosuspend_delay(dev, 100);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++
+ 	pctrl->ctrl = devm_pinctrl_register(dev, &pctrl->desc, pctrl);
+ 	if (IS_ERR(pctrl->ctrl)) {
+ 		ret = PTR_ERR(pctrl->ctrl);
+@@ -536,9 +558,12 @@
+ 		goto err_pinctrl;
+ 	}
+ 
++	pm_runtime_mark_last_busy(dev);
+ 	return 0;
+ 
+ err_pinctrl:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
+ 	mutex_destroy(&pctrl->lock);
+ 	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+ 
+@@ -551,6 +576,10 @@
+ 	struct lpi_pinctrl *pctrl = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	/* clocks on (runtime suspend drops them), so the disable below balances */
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
+ 	mutex_destroy(&pctrl->lock);
+ 	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+ 
+@@ -559,5 +588,25 @@
+ }
+ EXPORT_SYMBOL_GPL(lpi_pinctrl_remove);
+ 
++static int lpi_pinctrl_runtime_suspend(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
++	return 0;
++}
++
++static int lpi_pinctrl_runtime_resume(struct device *dev)
++{
++	struct lpi_pinctrl *pctrl = dev_get_drvdata(dev);
++
++	return clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
++}
++
++const struct dev_pm_ops lpi_pinctrl_pm_ops = {
++	RUNTIME_PM_OPS(lpi_pinctrl_runtime_suspend, lpi_pinctrl_runtime_resume, NULL)
++};
++EXPORT_SYMBOL_GPL(lpi_pinctrl_pm_ops);
++
+ MODULE_DESCRIPTION("QTI LPI GPIO pin control driver");
+ MODULE_LICENSE("GPL");
+diff -Nru a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h	2026-11-23 19:13:09.376618761 +0100
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.h	2026-11-23 19:13:10.849645823 +0100
+@@ -107,5 +107,6 @@
+ 
+ int lpi_pinctrl_probe(struct platform_device *pdev);
+ void lpi_pinctrl_remove(struct platform_device *pdev);
++extern const struct dev_pm_ops lpi_pinctrl_pm_ops;
+ 
+ #endif /*__PINCTRL_LPASS_LPI_H__*/
+diff -Nru a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c
+--- a/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c	2026-11-23 19:13:10.834598608 +0100
++++ b/drivers/pinctrl/qcom/pinctrl-sm8250-lpass-lpi.c	2026-11-23 19:13:10.849696318 +0100
+@@ -138,6 +138,7 @@
+ 	.driver = {
+ 		   .name = "qcom-sm8250-lpass-lpi-pinctrl",
+ 		   .of_match_table = lpi_pinctrl_of_match,
++		   .pm = pm_ptr(&lpi_pinctrl_pm_ops),
+ 	},
+ 	.probe = lpi_pinctrl_probe,
+ 	.remove = lpi_pinctrl_remove,

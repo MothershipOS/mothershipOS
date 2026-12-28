@@ -1,0 +1,19 @@
+usb: typec: nb7vpq904m: save the client data used by remove
+
+The remove callback obtains its state with i2c_get_clientdata(), but probe
+never sets it. Unbinding the nio's QUP SE15 I2C controller during fingerprint
+bring-up therefore faults in nb7vpq904m_remove at NULL + 0x28 and prevents
+clean shutdown. Save the allocated state before registering the interfaces.
+
+---
+diff --git a/drivers/usb/typec/mux/nb7vpq904m.c b/drivers/usb/typec/mux/nb7vpq904m.c
+--- a/drivers/usb/typec/mux/nb7vpq904m.c
++++ b/drivers/usb/typec/mux/nb7vpq904m.c
+@@ -396,6 +396,7 @@ static int nb7vpq904m_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	nb7->client = client;
++	i2c_set_clientdata(client, nb7);
+ 
+ 	nb7->regmap = devm_regmap_init_i2c(client, &nb7_regmap);
+ 	if (IS_ERR(nb7->regmap)) {

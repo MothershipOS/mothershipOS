@@ -19,7 +19,7 @@ holds it, the host has no mobile data.
   - Voice audio: calls are signalled, but the speech path needs the host kernel's voice stack: the vocoder runs on
     the SM8250's ADSP and the SDX55 exchanges speech frames with it over PCIe (a shared mailbox, `voice_mhi`),
     steered over an ADSP-to-SDX55 IPC link (MHI satellite channels). None of that exists in mainline; plan in
-    `motorola_nio/docs/voice.md`.
+    `devices/nio/docs/voice.md`.
   - A slot on `efi-virt-arm64` (its guests, ModemManager, need a transport).
 
 ## Guest view
@@ -92,6 +92,6 @@ holds it, the host has no mobile data.
 - `at.rs`: transport (vsock guests, the modem's WWAN AT port).
 
 Control socket `/run/mothership/modem.sock` (`attach <vm>`, `detach <vm> [reason]`, `status` with the network
-summary), mothershipd group `cellular` (lent while the VM runs). Kernel side: `motorola_nio/kernel/patches/0025`-
+summary), mothershipd group `cellular` (lent while the VM runs). Kernel side: `kernel/patches/0025`-
 `0027` (MHI for a flashless SDX55, the Sahara image and EFS server), policy routing in the host config. Bring-up
-notes: `motorola_nio/firmware/nio-sdx55m/README.md`.
+notes: `devices/nio/firmware/nio-sdx55m/README.md`.

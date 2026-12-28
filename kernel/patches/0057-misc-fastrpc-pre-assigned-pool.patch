@@ -1,0 +1,17 @@
+misc: fastrpc: use a pool that was shared before Linux took EL2
+
+On polaris the first boot stage shares the sensor DSP's FastRPC pool while the stock hypervisor still approves it;
+after the hand-over the call fails. mothership,pre-assigned in the fastrpc node skips it.
+
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2366,7 +2366,8 @@
+ 		u64 src_perms;
+ 
+ 		err = of_reserved_mem_region_to_resource(rdev->of_node, 0, &res);
+-		if (!err) {
++		/* mothership,pre-assigned: shared with the DSP before Linux took EL2; the call fails now */
++		if (!err && !of_property_read_bool(rdev->of_node, "mothership,pre-assigned")) {
+ 			src_perms = BIT(QCOM_SCM_VMID_HLOS);
+ 
+ 			err = qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,

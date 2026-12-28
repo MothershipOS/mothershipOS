@@ -4,7 +4,7 @@ The guest-side driver that binds crosvm's `--v4l2-proxy` device and re-exposes t
 decoder as a V4L2 decoder *inside* a guest: built into the Linux guests' kernel (`CONFIG_MSHIP_VIRTIO_MEDIA`, in
 `drivers/mothership`, see `../Kconfig`; the Ubuntu VM's `cargo xtask guest-kernel`), a module (`virtio-media.ko`)
 for PixelOS's GKI kernel (the PixelOS VM's `cargo xtask gki-module`). The VMs build it from this source. It is the generic
-device-brokering bridge for hardware video decode and the cameras (`motorola_nio/docs/video.md`,
+device-brokering bridge for hardware video decode and the cameras (`devices/nio/docs/video.md`,
 `docs/contracts/mship.camera-1.md`).
 
 ## Source

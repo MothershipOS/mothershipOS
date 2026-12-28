@@ -1,0 +1,306 @@
+input: pm8941-pwrkey: report the key's settled level, not its edges. A worn power key bounces and loses contact. The
+driver took every edge at face value: a bounce's release without a press was reported as one more press and release
+("simulated press"), edges within the debounce time after a release were dropped with whatever they said, and a lost
+release interrupt left the key down until the next press. Now an interrupt only starts a 20 ms settle time; then the
+PMIC's real-time level is read and reported if it changed. While the key is down the level is read every 250 ms (2 s
+once it has been down for 15 s), and on resume, so a missed release is found. A key that is down at probe (held to
+switch the phone on, or stuck) is not a press.
+
+With the device tree's mothership,no-long-press-reset the PMIC's own reset on a held power key (6.5 s on polaris) is
+off while Linux runs, so a stuck key doesn't reset the phone; power + volume down held (12.3 s) still does.
+
+---
+--- a/drivers/input/misc/pm8941-pwrkey.c
++++ b/drivers/input/misc/pm8941-pwrkey.c
+@@ -5,18 +5,20 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/devm-helpers.h>
+ #include <linux/errno.h>
+ #include <linux/input.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+-#include <linux/ktime.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
++#include <linux/workqueue.h>
+ 
+ #define PON_REV2			0x01
+ 
+@@ -36,6 +38,9 @@
+ #define  PON_GEN3_RESIN_N_SET		BIT(6)
+ #define  PON_GEN3_KPDPWR_N_SET		BIT(7)
+ 
++#define PON_KPDPWR_S2_CNTL2		0x43
++#define  PON_S2_RESET_ENABLE		BIT(7)
++
+ #define PON_PS_HOLD_RST_CTL		0x5a
+ #define PON_PS_HOLD_RST_CTL2		0x5b
+ #define  PON_PS_HOLD_ENABLE		BIT(7)
+@@ -54,6 +59,13 @@
+ #define  PON_DBC_SHIFT_GEN1		6
+ #define  PON_DBC_SHIFT_GEN2		14
+ 
++/* The level must hold this long after the last edge (on top of the PMIC's own debounce) */
++#define PWRKEY_SETTLE_MS		20
++/* While down: read the level anyway, in case the release's interrupt is lost */
++#define PWRKEY_POLL_MS			250
++#define PWRKEY_STUCK_POLL_MS		2000
++#define PWRKEY_STUCK_MS			15000
++
+ struct pm8941_data {
+ 	unsigned int	pull_up_bit;
+ 	unsigned int	status_bit;
+@@ -78,9 +90,11 @@
+ 	struct notifier_block reboot_notifier;
+ 
+ 	u32 code;
+-	u32 sw_debounce_time_us;
+-	ktime_t sw_debounce_end_time;
+-	bool last_status;
++	struct delayed_work work;
++	bool down;
++	bool stuck;
++	bool long_press_reset_off;
++	unsigned long down_since;
+ 	const struct pm8941_data *data;
+ };
+ 
+@@ -93,6 +107,12 @@
+ 	unsigned int reset_type;
+ 	int error;
+ 
++	/* leave it as the bootloader set it */
++	if (pwrkey->long_press_reset_off)
++		regmap_set_bits(pwrkey->regmap,
++				pwrkey->baseaddr + PON_KPDPWR_S2_CNTL2,
++				PON_S2_RESET_ENABLE);
++
+ 	/* PMICs with revision 0 have the enable bit in same register as ctrl */
+ 	if (pwrkey->revision == 0)
+ 		enable_reg = PON_PS_HOLD_RST_CTL;
+@@ -146,78 +166,58 @@
+ 	return NOTIFY_DONE;
+ }
+ 
+-static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
++/*
++ * The key's state is always the PMIC's real-time level once it is quiet, never
++ * inferred from the edges: a bounce is not a press, and a lost interrupt is
++ * made up for by the next read.
++ */
++static void pm8941_pwrkey_work(struct work_struct *work)
+ {
+-	struct pm8941_pwrkey *pwrkey = _data;
++	struct pm8941_pwrkey *pwrkey = container_of(to_delayed_work(work),
++						    struct pm8941_pwrkey, work);
+ 	unsigned int sts;
+-	int err;
++	bool down;
+ 
+-	if (pwrkey->sw_debounce_time_us) {
+-		if (ktime_before(ktime_get(), pwrkey->sw_debounce_end_time)) {
+-			dev_dbg(pwrkey->dev,
+-				"ignoring key event received before debounce end %lld us\n",
+-				ktime_to_us(pwrkey->sw_debounce_end_time));
+-			return IRQ_HANDLED;
+-		}
+-	}
+-
+-	err = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts);
+-	if (err)
+-		return IRQ_HANDLED;
+-
+-	sts &= pwrkey->data->status_bit;
+-
+-	if (pwrkey->sw_debounce_time_us && !sts)
+-		pwrkey->sw_debounce_end_time = ktime_add_us(ktime_get(),
+-						pwrkey->sw_debounce_time_us);
++	if (regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &sts))
++		down = pwrkey->down;	/* ask again if it was down */
++	else
++		down = sts & pwrkey->data->status_bit;
+ 
+-	/*
+-	 * Simulate a press event in case a release event occurred without a
+-	 * corresponding press event.
+-	 */
+-	if (!pwrkey->last_status && !sts) {
+-		input_report_key(pwrkey->input, pwrkey->code, 1);
++	if (down != pwrkey->down) {
++		pwrkey->down = down;
++		pwrkey->down_since = jiffies;
++		if (pwrkey->stuck && !down)
++			dev_info(pwrkey->dev, "key released\n");
++		pwrkey->stuck = false;
++		input_report_key(pwrkey->input, pwrkey->code, down);
+ 		input_sync(pwrkey->input);
++	} else if (down && !pwrkey->stuck &&
++		   time_after(jiffies, pwrkey->down_since +
++				       msecs_to_jiffies(PWRKEY_STUCK_MS))) {
++		pwrkey->stuck = true;
++		dev_warn(pwrkey->dev, "key down for %d s: stuck?\n",
++			 PWRKEY_STUCK_MS / 1000);
+ 	}
+-	pwrkey->last_status = sts;
+ 
+-	input_report_key(pwrkey->input, pwrkey->code, sts);
+-	input_sync(pwrkey->input);
+-
+-	return IRQ_HANDLED;
++	/* does not shorten a settle time an interrupt has just started */
++	if (down)
++		queue_delayed_work(system_wq, &pwrkey->work,
++				   msecs_to_jiffies(pwrkey->stuck ?
++						    PWRKEY_STUCK_POLL_MS :
++						    PWRKEY_POLL_MS));
+ }
+ 
+-static int pm8941_pwrkey_sw_debounce_init(struct pm8941_pwrkey *pwrkey)
++static irqreturn_t pm8941_pwrkey_irq(int irq, void *_data)
+ {
+-	unsigned int val, addr, mask;
+-	int error;
+-
+-	if (pwrkey->data->has_pon_pbs && !pwrkey->pon_pbs_baseaddr) {
+-		dev_err(pwrkey->dev,
+-			"PON_PBS address missing, can't read HW debounce time\n");
+-		return 0;
+-	}
+-
+-	if (pwrkey->pon_pbs_baseaddr)
+-		addr = pwrkey->pon_pbs_baseaddr + PON_DBC_CTL;
+-	else
+-		addr = pwrkey->baseaddr + PON_DBC_CTL;
+-	error = regmap_read(pwrkey->regmap, addr, &val);
+-	if (error)
+-		return error;
+-
+-	if (pwrkey->subtype >= PON_SUBTYPE_GEN2_PRIMARY)
+-		mask = 0xf;
+-	else
+-		mask = 0x7;
+-
+-	pwrkey->sw_debounce_time_us =
+-		2 * USEC_PER_SEC / (1 << (mask - (val & mask)));
++	struct pm8941_pwrkey *pwrkey = _data;
+ 
+-	dev_dbg(pwrkey->dev, "SW debounce time = %u us\n",
+-		pwrkey->sw_debounce_time_us);
++	/* stay awake until the press is reported */
++	if (device_may_wakeup(pwrkey->dev))
++		pm_wakeup_event(pwrkey->dev, PWRKEY_SETTLE_MS + 100);
++	mod_delayed_work(system_wq, &pwrkey->work,
++			 msecs_to_jiffies(PWRKEY_SETTLE_MS));
+ 
+-	return 0;
++	return IRQ_HANDLED;
+ }
+ 
+ static int pm8941_pwrkey_suspend(struct device *dev)
+@@ -236,6 +236,7 @@
+ 
+ 	if (device_may_wakeup(dev))
+ 		disable_irq_wake(pwrkey->irq);
++	mod_delayed_work(system_wq, &pwrkey->work, 0);
+ 
+ 	return 0;
+ }
+@@ -251,6 +252,7 @@
+ 	struct device_node *regmap_node;
+ 	const __be32 *addr;
+ 	u32 req_delay, mask, delay_shift;
++	unsigned int val;
+ 	int error;
+ 
+ 	if (of_property_read_u32(pdev->dev.of_node, "debounce", &req_delay))
+@@ -361,10 +363,6 @@
+ 		}
+ 	}
+ 
+-	error = pm8941_pwrkey_sw_debounce_init(pwrkey);
+-	if (error)
+-		return error;
+-
+ 	if (pwrkey->data->pull_up_bit) {
+ 		error = regmap_update_bits(pwrkey->regmap,
+ 					   pwrkey->baseaddr + PON_PULL_CTL,
+@@ -377,6 +375,23 @@
+ 		}
+ 	}
+ 
++	error = devm_delayed_work_autocancel(&pdev->dev, &pwrkey->work,
++					     pm8941_pwrkey_work);
++	if (error)
++		return error;
++
++	/*
++	 * Down already (held to switch the phone on, or stuck): not a press.
++	 * input_report_key() drops the release that follows.
++	 */
++	error = regmap_read(pwrkey->regmap, pwrkey->baseaddr + PON_RT_STS, &val);
++	if (error)
++		return error;
++	pwrkey->down = val & pwrkey->data->status_bit;
++	pwrkey->down_since = jiffies;
++	if (pwrkey->down)
++		dev_info(&pdev->dev, "key down at start: ignored until released\n");
++
+ 	error = devm_request_threaded_irq(&pdev->dev, pwrkey->irq,
+ 					  NULL, pm8941_pwrkey_irq,
+ 					  IRQF_ONESHOT,
+@@ -403,11 +418,36 @@
+ 		}
+ 	}
+ 
++	/*
++	 * The PMIC resets the phone when the power key alone is held (for the
++	 * bootloader's S1 + S2 time): a stuck key would do that over and over.
++	 * Power + volume down (RESIN) has a reset of its own, which stays.
++	 */
++	if (pwrkey->data->supports_ps_hold_poff_config &&
++	    of_property_read_bool(pdev->dev.of_node,
++				  "mothership,no-long-press-reset")) {
++		error = regmap_read(pwrkey->regmap,
++				    pwrkey->baseaddr + PON_KPDPWR_S2_CNTL2,
++				    &val);
++		if (!error && (val & PON_S2_RESET_ENABLE)) {
++			error = regmap_clear_bits(pwrkey->regmap,
++						  pwrkey->baseaddr +
++						  PON_KPDPWR_S2_CNTL2,
++						  PON_S2_RESET_ENABLE);
++			pwrkey->long_press_reset_off = !error;
++		}
++		if (error)
++			dev_err(&pdev->dev,
++				"failed to turn the long press reset off: %d\n",
++				error);
++	}
++
+ 	wakeup = pwrkey->data->wakeup_source_default ||
+ 		of_property_read_bool(pdev->dev.of_node, "wakeup-source");
+ 
+ 	platform_set_drvdata(pdev, pwrkey);
+ 	device_init_wakeup(&pdev->dev, wakeup);
++	mod_delayed_work(system_wq, &pwrkey->work, 0);
+ 
+ 	return 0;
+ }
+@@ -418,6 +458,10 @@
+ 
+ 	if (pwrkey->data->supports_ps_hold_poff_config)
+ 		unregister_reboot_notifier(&pwrkey->reboot_notifier);
++	if (pwrkey->long_press_reset_off)
++		regmap_set_bits(pwrkey->regmap,
++				pwrkey->baseaddr + PON_KPDPWR_S2_CNTL2,
++				PON_S2_RESET_ENABLE);
+ }
+ 
+ static const struct pm8941_data pwrkey_data = {

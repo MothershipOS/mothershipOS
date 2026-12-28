@@ -1,11 +1,13 @@
-//! The phone's boot: the host kernel, its initramfs and the boot image (the port's: `MSHIP_PORT`, default
-//! motorola_nio; the names come from its port.json, docs/ports.md). Paths below are the port's.
+//! The phone's boot: the host kernel, its initramfs and the boot image, for the device `MSHIP_PORT` names (default nio;
+//! the names come from its port.json, docs/ports.md). kernel/ is mothershipOS's, the same for every device; boot/ and
+//! kernel/dts are the device's.
 //!
 //! - `host-kernel`: the pinned LTS source (kernel/sources.lock.json) with kernel/patches, the
-//!   arm64 defconfig trimmed to Qualcomm plus the port's fragment (port.json kernel.fragment, every request checked),
+//!   arm64 defconfig trimmed to Qualcomm plus kernel/configs/common.config and the device's own options (port.json
+//!   kernel.fragment); every request is checked,
 //!   built in the toolchain of the running kernel (xtask/docker/host-kernel: Ubuntu 24.04, gcc 13.3, so existing
 //!   modules stay valid): target/host-kernel/build/arch/arm64/boot/Image and the modules (target/host-kernel/modroot,
-//!   zstd-compressed, with the EXTERNAL_MODULES in extra/)
+//!   zstd-compressed, with port.json kernel.modules in extra/)
 //! - `initramfs`: /init = mship-init (static), busybox for the RAM host's shells, early firmware
 //!   (boot/initramfs.json) and the kernel's modules: target/boot/initramfs.cpio.gz. The modules travel
 //!   with the kernel in the FIT; mship-init mounts them on the root's /usr/lib/modules/<release> (nothing on the
@@ -32,7 +34,7 @@ use crate::util::*;
 const KBUILD_IMAGE: &str = "mothership-host-kbuild:24.04";
 
 fn host_source() -> Result<serde_json::Value> {
-    let lock: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(port().join("kernel/sources.lock.json"))?)?;
+    let lock: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(kernel_dir().join("sources.lock.json"))?)?;
     Ok(lock["linux"].clone())
 }
 
@@ -74,6 +76,15 @@ fn config_set(text: &str, changes: &[(String, Option<String>)]) -> String {
     lines.join("\n") + "\n"
 }
 
+/// The options the device's fragment sets otherwise than the shared one.
+fn contradictions(common: &str, device: &str) -> Vec<String> {
+    let shared: std::collections::BTreeMap<_, _> = config_entries(common).into_iter().collect();
+    let say = |v: &Option<String>| v.clone().unwrap_or_else(|| "not set".into());
+    config_entries(device).iter()
+        .filter_map(|(k, v)| shared.get(k).filter(|c| *c != v).map(|c| format!("{k}: {} for the device, {} for all", say(v), say(c))))
+        .collect()
+}
+
 /// Every request of the fragment holds in the .config ("is not set" holds when the symbol has no value).
 fn check_fragment(config: &str, fragment: &str) -> Result<()> {
     let actual: BTreeSet<&str> = config.lines().collect();
@@ -96,10 +107,12 @@ pub struct Kernel {
     pub dtbs: PathBuf,
 }
 
-/// The external (not in-tree) modules built with the kernel, by name: each `<name>.c` (headers `<name>*.h`) in
-/// motorola_nio/kernel/drivers. Only these: a file there is not built just because it exists (work in progress
-/// lives in kernel/wip). Our own drivers belong in the kernel as patches (kernel/patches, Kconfig, config fragment).
-const EXTERNAL_MODULES: &[&str] = &[];
+/// The modules built outside the kernel tree for this device: port.json kernel.modules, each `<name>.c` in kernel/drivers.
+/// Only these: a file there is not built just because it exists. Drivers normally belong in the kernel as patches.
+fn external_modules() -> Result<Vec<String>> {
+    let Some(v) = port_conf()?.pointer("/kernel/modules").cloned() else { return Ok(vec![]) };
+    serde_json::from_value(v).context("port.json: kernel.modules is a list of names")
+}
 
 /// The boot logo (patch 0036, CONFIG_LOGO_MOTHERSHIP_CLUT224): the port's boot/splash.png as the plain PPM the
 /// kernel's pnmtologo takes (at most 224 colors; the background black, as the panel around it). Written only when it
@@ -136,7 +149,7 @@ pub fn host_kernel() -> Result<Kernel> {
     let work = port_target().join("host-kernel");
     std::fs::create_dir_all(&work)?;
     let build_host = format!("KBUILD_BUILD_HOST={}", port_str("kernel/build_host").unwrap_or_else(|_| "mothership-build".into()));
-    let tree = kernel_tree(&work, &host_source()?, &port().join("kernel/patches"))?;
+    let tree = kernel_tree(&work, &host_source()?, &kernel_dir().join("patches"))?;
     boot_logo(&port().join("boot/splash.png"), &tree.join("drivers/video/logo/logo_mothership_clut224.ppm"))?;
     docker(&["build", "-q", "-t", KBUILD_IMAGE, &root().join("xtask/docker/host-kernel").to_string_lossy()])?;
     let user = format!("{}:{}", unsafe { libc::getuid() }, unsafe { libc::getgid() });
@@ -154,7 +167,7 @@ pub fn host_kernel() -> Result<Kernel> {
     };
     let out = work.join("build");
     std::fs::create_dir_all(&out)?;
-    // configure: arm64 defconfig, other SoC families off (generic arm64 kept), no debug info, the port's fragment
+    // configure: arm64 defconfig, other SoC families off (generic arm64 kept), no debug info, then the shared options and the device's
     kmake(&["defconfig"])?;
     let platforms = std::fs::read_to_string(tree.join("arch/arm64/Kconfig.platforms"))?;
     let mut changes: Vec<(String, Option<String>)> = platforms
@@ -164,8 +177,12 @@ pub fn host_kernel() -> Result<Kernel> {
         .map(|s| (format!("CONFIG_ARCH_{s}"), None))
         .collect();
     changes.extend([("CONFIG_DEBUG_INFO".into(), None), ("CONFIG_DEBUG_INFO_BTF".into(), None), ("CONFIG_DEBUG_INFO_NONE".into(), Some("y".into()))]);
-    let fragment_path = port().join(port_str("kernel/fragment")?);
-    let fragment = std::fs::read_to_string(&fragment_path).with_context(|| fragment_path.display().to_string())?;
+    let read = |p: PathBuf| std::fs::read_to_string(&p).with_context(|| p.display().to_string());
+    let common = read(kernel_dir().join("configs/common.config"))?;
+    let device = read(port().join(port_str("kernel/fragment")?))?;
+    let bad = contradictions(&common, &device);
+    ensure!(bad.is_empty(), "the device's kernel options contradict kernel/configs/common.config:\n{}", bad.join("\n"));
+    let fragment = common + "\n" + &device;
     changes.extend(config_entries(&fragment));
     let config = out.join(".config");
     std::fs::write(&config, config_set(&std::fs::read_to_string(&config)?, &changes))?;
@@ -181,32 +198,28 @@ pub fn host_kernel() -> Result<Kernel> {
     let modroot = work.join("modroot");
     let _ = std::fs::remove_dir_all(&modroot);
     kmake(&["INSTALL_MOD_PATH=/k/modroot", "INSTALL_MOD_STRIP=1", "modules_install"])?;
-    // the external modules (EXTERNAL_MODULES, from motorola_nio/kernel/drivers), one module each, into extra/
+    // the device's modules outside the tree (port.json kernel.modules, from kernel/drivers), one module each, into extra/
     let ext = work.join("ext");
     let _ = std::fs::remove_dir_all(&ext);
-    if !EXTERNAL_MODULES.is_empty() {
+    let external = external_modules()?;
+    if !external.is_empty() {
         std::fs::create_dir_all(&ext)?;
         let mut kbuild = String::new();
-        let drivers = port().join("kernel/drivers");
-        for m in EXTERNAL_MODULES {
-            for e in std::fs::read_dir(&drivers)?.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(m) && (name.ends_with(".c") || name.ends_with(".h")) {
-                    std::fs::copy(e.path(), ext.join(&name))?;
-                }
-            }
-            ensure!(ext.join(format!("{m}.c")).exists(), "{m}.c: not in {}", drivers.display());
+        let drivers = kernel_dir().join("drivers");
+        for m in &external {
+            let src = drivers.join(format!("{m}.c"));
+            std::fs::copy(&src, ext.join(format!("{m}.c"))).with_context(|| src.display().to_string())?;
             kbuild += &format!("obj-m += {m}.o\n");
-    }
-    std::fs::write(ext.join("Kbuild"), kbuild)?;
-    kmake(&["M=/k/ext", "-j", &jobs(), "modules"])?;
-    kmake(&["M=/k/ext", "INSTALL_MOD_PATH=/k/modroot", "INSTALL_MOD_DIR=extra", "INSTALL_MOD_STRIP=1", "modules_install"])?;
+        }
+        std::fs::write(ext.join("Kbuild"), kbuild)?;
+        kmake(&["M=/k/ext", "-j", &jobs(), "modules"])?;
+        kmake(&["M=/k/ext", "INSTALL_MOD_PATH=/k/modroot", "INSTALL_MOD_DIR=extra", "INSTALL_MOD_STRIP=1", "modules_install"])?;
     }
     let image = out.join("arch/arm64/boot/Image");
     let manifest = serde_json::json!({
         "linux": host_source()?,
-        "patches": patches(&port().join("kernel/patches"))?.iter()
-            .map(|p| Ok(serde_json::json!({"path": p.strip_prefix(root().parent().unwrap())?.to_string_lossy(), "sha256": sha256(p)?})))
+        "patches": patches(&kernel_dir().join("patches"))?.iter()
+            .map(|p| Ok(serde_json::json!({"path": p.strip_prefix(root())?.to_string_lossy(), "sha256": sha256(p)?})))
             .collect::<Result<Vec<_>>>()?,
         "image_sha256": sha256(&image)?,
         "config_sha256": sha256(&config)?,
@@ -337,9 +350,7 @@ pub fn initramfs(modroot: &Path) -> Result<PathBuf> {
         let data = match (f["url"].as_str(), f["local"].as_str()) {
             (Some(url), _) => std::fs::read(fetch(url, sum, &work.join("firmware").join(path))?)?,
             (None, Some(local)) => {
-                // initramfs.json `local` paths are repo-prefixed (e.g. motorola_nio/firmware/…),
-                // relative to the directory that holds mothershipOS and the port side by side
-                let p = root().parent().unwrap().join(local);
+                let p = port().join(local);
                 let d = std::fs::read(&p).with_context(|| format!("{}: the phone's firmware (the port's firmware/, not in git)", p.display()))?;
                 ensure!(sha256_hex(&d) == sum, "{}: SHA-256 differs from initramfs.json", p.display());
                 d
@@ -525,7 +536,7 @@ pub fn bootimg_v0(kernel: &[u8], ramdisk: &[u8], l: &BootImgLayout) -> Result<Ve
 
 /// The firmware the port pins for the root filesystem (port.json `firmware`: a manifest of {path, url, sha256}),
 /// fetched once and checked: (path in the root, local file). Ports without one: none (the nio's firmware is placed
-/// on the phone by hand, motorola_nio/firmware).
+/// on the phone by hand, devices/nio/firmware).
 pub fn port_firmware() -> Result<Vec<(String, PathBuf)>> {
     let Ok(rel) = port_str("firmware") else { return Ok(vec![]) };
     let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(port().join(&rel))?)?;
@@ -586,7 +597,7 @@ pub fn abl_dtb(args: &[String]) -> Result<PathBuf> {
     let diagnostic = args.iter().any(|a| a == "--diagnostic");
     let dtbo = args.iter().position(|a| a == "--dtbo").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let work = port_target().join("host-kernel");
-    let tree = kernel_tree(&work, &host_source()?, &port().join("kernel/patches"))?;
+    let tree = kernel_tree(&work, &host_source()?, &kernel_dir().join("patches"))?;
     let base = port_str("abl_dtb/variant").context("this port has no ABL-path board DTB")?;
     let variant = if diagnostic { format!("{base}-diagnostic") } else { base.clone() };
     let out = port_target().join(if diagnostic { "abl-dtb-diagnostic" } else { "abl-dtb" });
@@ -685,6 +696,25 @@ pub fn abl_dtb(args: &[String]) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_cannot_contradict_the_shared_options() {
+        let common = "CONFIG_KVM=y\n# CONFIG_DEBUG_INFO is not set\nCONFIG_F2FS_FS=m\n";
+        assert!(contradictions(common, "CONFIG_KVM=y\nCONFIG_TYPEC=y\n").is_empty());
+        assert_eq!(contradictions(common, "CONFIG_F2FS_FS=y\nCONFIG_DEBUG_INFO=y\n# CONFIG_KVM is not set\n").len(), 3);
+    }
+
+    /// The devices' options, as they stand
+    #[test]
+    fn the_devices_options_fit_the_shared_ones() {
+        let common = std::fs::read_to_string(kernel_dir().join("configs/common.config")).unwrap();
+        for d in std::fs::read_dir(root().join("devices")).unwrap().flatten() {
+            let Ok(port) = std::fs::read_to_string(d.path().join("port.json")) else { continue };
+            let port: serde_json::Value = serde_json::from_str(&port).unwrap();
+            let device = std::fs::read_to_string(d.path().join(port["kernel"]["fragment"].as_str().unwrap())).unwrap();
+            assert_eq!(contradictions(&common, &device), Vec::<String>::new(), "{}", d.path().display());
+        }
+    }
 
     #[test]
     fn bd_address_goes_in_lsb_first() {

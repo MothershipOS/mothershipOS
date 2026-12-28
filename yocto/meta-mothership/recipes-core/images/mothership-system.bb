@@ -1,0 +1,22 @@
+SUMMARY = "The system partition: mothershipOS and everything it runs, read-only, the same on every phone"
+LICENSE = "MIT"
+inherit image
+
+IMAGE_INSTALL = "base-files base-passwd netbase systemd systemd-serialgetty systemd-networkd systemd-extra-utils systemd-udev-rules udev udev-hwdb \
+    dbus polkit os-release less nano iputils-ping mothershipos"
+IMAGE_FEATURES = "read-only-rootfs"
+IMAGE_FSTYPES = "erofs-lz4hc tar.zst"
+# nothing is installed that wasn't asked for: what is missing shows in the check (mothership-images), not on the phone
+NO_RECOMMENDATIONS = "1"
+SYSTEMD_DEFAULT_TARGET = "graphical.target"
+# a phone's kernel and modules are in its boot image
+PACKAGE_EXCLUDE = "kernel-image-* kernel-module-*"
+
+system_layout() {
+	# where data and the boot image's kernel modules are mounted
+	install -d ${IMAGE_ROOTFS}/data ${IMAGE_ROOTFS}/persist ${IMAGE_ROOTFS}${nonarch_libdir}/modules ${IMAGE_ROOTFS}${nonarch_libdir}/firmware
+	echo mothership > ${IMAGE_ROOTFS}${sysconfdir}/hostname
+	# made on the phone at its first start (kept on data)
+	: > ${IMAGE_ROOTFS}${sysconfdir}/machine-id
+}
+ROOTFS_POSTPROCESS_COMMAND += "system_layout"

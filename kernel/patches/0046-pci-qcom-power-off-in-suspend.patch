@@ -1,0 +1,99 @@
+mothershipOS (nio): qcom PCIe controllers marked "mothership,power-off-in-suspend" are powered off in suspend when
+their endpoints are all in D3 and none is armed to wake the system. The driver kept a controller with a link up fully powered (clocks, PHY, GDSC), so XO
+and CX stayed on and the SoC never reached system sleep. ath11k powers its firmware down for suspend (non-WoW), so
+its controller can go with it: stop the link and deinit the host as for an empty slot; resume brings the link up as
+at boot (dw_pcie_resume_noirq), PERST having reset the endpoint, whose state the PCI core restores. If the link
+doesn't come back the controller stays powered (config accesses then read all ones instead of faulting).
+
+---
+diff -Nru a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c	2026-11-23 21:00:36.428229346 +0100
++++ b/drivers/pci/controller/dwc/pcie-qcom.c	2026-11-23 21:07:23.813031267 +0100
+@@ -278,6 +278,9 @@
+ 	struct list_head ports;
+ 	bool suspended;
+ 	bool use_pm_opp;
++	/* mothershipOS: DT "mothership,power-off-in-suspend" and the state it left */
++	bool power_off_in_suspend;
++	bool powered_off;
+ };
+ 
+ #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
+@@ -1819,6 +1822,8 @@
+ 	pp = &pci->pp;
+ 
+ 	pcie->pci = pci;
++	pcie->power_off_in_suspend = of_property_read_bool(dev->of_node,
++							   "mothership,power-off-in-suspend");
+ 
+ 	pcie->cfg = pcie_cfg;
+ 
+@@ -1929,6 +1934,19 @@
+ 	return ret;
+ }
+ 
++static int qcom_pcie_dev_awake(struct pci_dev *pdev, void *data)
++{
++	/*
++	 * Bridges (the root port) follow their children. An endpoint armed to
++	 * wake the system (e.g. ath11k WoWLAN, which keeps a VM's Wi-Fi
++	 * association through the suspend) needs its link.
++	 */
++	if (!pci_is_bridge(pdev) &&
++	    (pdev->current_state < PCI_D3hot || device_may_wakeup(&pdev->dev)))
++		*(bool *)data = true;
++	return 0;
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+@@ -1970,6 +1988,24 @@
+ 	if (!dw_pcie_link_up(pcie->pci)) {
+ 		qcom_pcie_host_deinit(&pcie->pci->pp);
+ 		pcie->suspended = true;
++	} else if (pcie->power_off_in_suspend && pcie->pci->pp.bridge) {
++		bool awake = false;
++
++		/*
++		 * mothershipOS: a controller whose endpoint's driver gives up
++		 * its device in suspend (ath11k powers its firmware down) is
++		 * powered off with it: kept on, its clocks held XO and CX up
++		 * and the SoC never reached system sleep. Resume brings the
++		 * link up as at boot; PERST resets the endpoint, whose state
++		 * the PCI core restores.
++		 */
++		pci_walk_bus(pcie->pci->pp.bridge->bus, qcom_pcie_dev_awake, &awake);
++		if (!awake) {
++			dw_pcie_stop_link(pcie->pci);
++			qcom_pcie_host_deinit(&pcie->pci->pp);
++			pcie->suspended = true;
++			pcie->powered_off = true;
++		}
+ 	}
+ 
+ 	/*
+@@ -2006,7 +2042,22 @@
+ 		}
+ 	}
+ 
+-	if (pcie->suspended) {
++	if (pcie->suspended && pcie->powered_off) {
++		/* host init, RC setup, link training (dw_pcie_resume_noirq) */
++		pcie->pci->suspended = true;
++		pcie->powered_off = false;
++		ret = dw_pcie_resume_noirq(pcie->pci);
++		if (ret) {
++			/*
++			 * The failure path powered the controller off again: a
++			 * config access to the endpoint would then fault. Keep it
++			 * powered with the link down (accesses read all ones).
++			 */
++			dev_err(dev, "link not back after the suspend power-off: %d\n", ret);
++			qcom_pcie_host_init(&pcie->pci->pp);
++		}
++		pcie->suspended = false;
++	} else if (pcie->suspended) {
+ 		ret = qcom_pcie_host_init(&pcie->pci->pp);
+ 		if (ret)
+ 			return ret;

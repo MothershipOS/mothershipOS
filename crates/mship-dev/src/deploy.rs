@@ -33,7 +33,7 @@ fn serve(data: Vec<u8>) -> Result<u16> {
 pub fn default_image() -> std::path::PathBuf {
     let name = crate::port_json("port.json")["boot"]["image"].as_str().unwrap_or("boot.img").to_string();
     let target = crate::repo().join("mothershipOS/target");
-    let dir = if crate::port_name() == "motorola_nio" { target } else { target.join(crate::port_name()) };
+    let dir = if crate::port_name() == "nio" { target } else { target.join(crate::port_name()) };
     dir.join("boot").join(name)
 }
 

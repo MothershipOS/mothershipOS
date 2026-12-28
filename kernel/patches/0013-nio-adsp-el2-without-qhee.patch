@@ -1,0 +1,268 @@
+From: mothershipOS
+Subject: [PATCH] nio: boot the ADSP at EL2 without QHEE (LPASS bring-up, SID 0x1800, CMD-DB share)
+
+On stock nio, QHEE intercepts the ADSP PAS auth_and_reset (pil_auth_reset_api_ns) and runs
+PILSubsys_memAssign -> TZ auth -> PILSubsys_bringUp. TZ alone only authenticates; the hypervisor
+clocks the LPASS Q6 and releases it (QHEE hyp-code: lpass_bring_up = ClockSetup(0) + RST_EVB +
+ClockEnable(0), recovered by disassembly + unicorn MMIO trace, see motorola_nio/docs/audio.md).
+With Linux at EL2 there is no QHEE, so its three duties for the ADSP move here:
+
+- qcom_q6v5_pas: QHEE's LPASS bring-up after auth_and_reset (pas_id 1, EL2 only, and only when the
+  DT provides the identity SMMU domain and the CMD-DB share; otherwise the Q6 would reset the SoC
+  at every boot). Boot vector = mem_phys (the image is not relocatable; mem_reloc is its link
+  address 0x89500000, which crashes the SoC).
+- arm-smmu-qcom: identity domain for qcom,sm8250-adsp-pas (the Q6 fetches as apps SMMU SID 0x1800,
+  previously a QHEE stage-2 context; a blocked unmatched stream resets the SoC).
+- qcom_scm: CMD-DB shared read-only with the ADSP before SHM bridge enforcement
+  (mothership,el2-cmdb-share-adsp), as QHEE does at boot.
+
+Replaces the bring-up test patches (bounded image start, CMD-DB before SHM bridge, PIL client switch).
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 4e8335e7c..3b3a2fe4f 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -1722,6 +1722,68 @@ EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh_available);
+  * the SHM Bridge is enabled, the SCM is not yet fully set up and doesn't
+  * accept global user calls. Don't try to use the __scm pointer here.
+  */
++/*
++ * EL2 without QHEE (nio): QHEE shares CMD-DB read-only with the ADSP at boot; the ADSP reads its resource
++ * addresses there and an access violation resets the SoC. Done here, before SHM bridge enforcement starts (the SCM
++ * is not fully set up yet: a raw hyp_assign SMC), when the DT asks for it (mothership,el2-cmdb-share-adsp;
++ * qcom_q6v5_pas only starts the ADSP at EL2 with it).
++ */
++#define QCOM_SCM_EL2_VMID_ADSP		6
++#define QCOM_SCM_EL2_ASSIGN_FID		0xc2000c16	/* SIP, MP_ASSIGN */
++#define QCOM_SCM_EL2_ASSIGN_ARGINFO	0x1117
++
++static void qcom_scm_el2_share_cmd_db(struct device *dev)
++{
++	struct arm_smccc_res result;
++	struct device_node *node;
++	__le64 *region, *extra;
++	__le32 *src, *dest;
++	struct resource cmd;
++	dma_addr_t pa;
++	void *buf;
++	int ret;
++
++	if (!is_kernel_in_hyp_mode() || !of_property_read_bool(dev->of_node, "mothership,el2-cmdb-share-adsp"))
++		return;
++	node = of_find_compatible_node(NULL, NULL, "qcom,cmd-db");
++	if (!node) {
++		dev_err(dev, "CMD-DB share: no cmd-db node\n");
++		return;
++	}
++	ret = of_address_to_resource(node, 0, &cmd);
++	of_node_put(node);
++	if (ret || cmd.start != 0x80860000 || resource_size(&cmd) != 0x20000) {
++		dev_err(dev, "CMD-DB share: unexpected bounds\n");
++		return;
++	}
++	buf = dma_alloc_coherent(dev, PAGE_SIZE, &pa, GFP_KERNEL);
++	if (!buf)
++		return;
++	/* source VMIDs, the region, destination VMID/permission pairs, the descriptor list */
++	src = buf;
++	region = buf + 64;
++	dest = buf + 128;
++	extra = buf + 192;
++	src[0] = cpu_to_le32(QCOM_SCM_VMID_HLOS);
++	region[0] = cpu_to_le64(cmd.start);
++	region[1] = cpu_to_le64(resource_size(&cmd));
++	dest[0] = cpu_to_le32(QCOM_SCM_VMID_HLOS);
++	dest[1] = cpu_to_le32(QCOM_SCM_PERM_READ);
++	dest[6] = cpu_to_le32(QCOM_SCM_EL2_VMID_ADSP);
++	dest[7] = cpu_to_le32(QCOM_SCM_PERM_READ);
++	extra[0] = cpu_to_le64(4);
++	extra[1] = cpu_to_le64(pa + 128);
++	extra[2] = cpu_to_le64(48);
++	wmb();
++	arm_smccc_smc(QCOM_SCM_EL2_ASSIGN_FID, QCOM_SCM_EL2_ASSIGN_ARGINFO, pa + 64, 16, pa, pa + 192, 0,
++		      QCOM_SCM_VMID_HLOS, &result);
++	if (result.a0 || result.a1)
++		dev_err(dev, "CMD-DB share with the ADSP failed (%#lx %#lx)\n", result.a0, result.a1);
++	else
++		dev_info(dev, "CMD-DB shared read-only with the ADSP\n");
++	dma_free_coherent(dev, PAGE_SIZE, buf, pa);
++}
++
+ int qcom_scm_shm_bridge_enable(struct device *scm_dev)
+ {
+ 	int ret;
+@@ -1734,6 +1796,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev)
+ 
+ 	struct qcom_scm_res res;
+ 
++	qcom_scm_el2_share_cmd_db(scm_dev);
++
+ 	if (!__qcom_scm_is_call_available(scm_dev, QCOM_SCM_SVC_MP,
+ 					  QCOM_SCM_MP_SHM_BRIDGE_ENABLE))
+ 		return -EOPNOTSUPP;
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index f7cb7de80..51a8d1a37 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -394,6 +394,8 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+ 	{ .compatible = "qcom,sm6375-mdss" },
+ 	{ .compatible = "qcom,sm8150-mdss" },
+ 	{ .compatible = "qcom,sm8250-mdss" },
++	/* mothershipOS: EL2 without QHEE, the LPASS Q6 (SID 0x1800) fetches through this SMMU */
++	{ .compatible = "qcom,sm8250-adsp-pas" },
+ 	{ .compatible = "qcom,x1e80100-mdss" },
+ 	{ }
+ };
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 8c59eac9b..841f9fd6c 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -11,6 +11,9 @@
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iommu.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -31,6 +34,121 @@
+ #include "qcom_q6v5.h"
+ #include "remoteproc_internal.h"
+ 
++#include <asm/virt.h>
++
++/*
++ * mothershipOS: with Linux at EL2 there is no QHEE. On stock nio, QHEE handles the ADSP
++ * auth_and_reset call (pil_auth_reset_api_ns) as memAssign -> TZ auth -> PILSubsys_bringUp, and
++ * bringUp is what actually clocks and starts the LPASS Q6: TZ alone authenticates but leaves the
++ * core stopped. Port of QHEE's LPASS bringUp (ClockSetup(0), boot vector, ClockEnable(0)).
++ * QHEE's other duties are in the DT: CMD-DB/SMEM sharing (qcom_scm) and SID 0x1800 (apps SMMU).
++ */
++#define NIO_Q6SS		0x03000000	/* QDSP6SS */
++#define NIO_LPASS_AON		0x03380000
++#define NIO_LPASS_CORE		0x03c00000
++#define NIO_LPASS_MEM		0x03555000
++#define NIO_LPASS_EFUSE		0x0355b000
++
++static void nio_rmw(void __iomem *r, u32 keep, u32 set)
++{
++	writel((readl(r) & keep) | set, r);
++}
++
++/* CBCR: enable unless under HW control, then wait for CLK_OFF (bit 31) to clear */
++static int nio_cbcr_on(void __iomem *r, u32 keep)
++{
++	u32 v;
++
++	nio_rmw(r, keep, BIT(0));
++	if (readl(r) & BIT(1))
++		return 0;
++	return readl_poll_timeout_atomic(r, v, !(v & BIT(31)), 1, 500);
++}
++
++/*
++ * A running Q6 without QHEE's other duties resets the SoC (blocked SID 0x1800 fetches, CMD-DB access
++ * violation). Only start it when the DT provides both, so an older boot image just times out instead.
++ */
++static bool nio_lpass_prerequisites(struct device *dev)
++{
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++	struct device_node *scm = of_find_node_by_path("/firmware/scm");
++	bool cmdb = scm && of_property_read_bool(scm, "mothership,el2-cmdb-share-adsp");
++
++	of_node_put(scm);
++	if (domain && domain->type == IOMMU_DOMAIN_IDENTITY && cmdb)
++		return true;
++	dev_warn(dev, "nio lpass: not starting Q6 (identity SMMU %d, CMD-DB share %d)\n",
++		 domain && domain->type == IOMMU_DOMAIN_IDENTITY, cmdb);
++	return false;
++}
++
++static int nio_lpass_bring_up(struct device *dev, phys_addr_t boot)
++{
++	void __iomem *q6ss, *aon, *core, *mem, *efuse;
++	u32 saved, v;
++	int ret = -ENOMEM;
++
++	q6ss = ioremap(NIO_Q6SS, 0x1000);
++	aon = ioremap(NIO_LPASS_AON, 0xb000);
++	core = ioremap(NIO_LPASS_CORE, 0x9000);
++	mem = ioremap(NIO_LPASS_MEM, 0x1000);
++	efuse = ioremap(NIO_LPASS_EFUSE, 0x10);
++	if (!q6ss || !aon || !core || !mem || !efuse)
++		goto out;
++
++	/* QHEE ClockSetup(LPASS) */
++	nio_rmw(core + 0x8000, 0x80000001, 0);
++	ret = nio_cbcr_on(aon + 0x901c, 0x80000006);
++	if (!ret)
++		ret = nio_cbcr_on(aon + 0x9020, 0x80000006);
++	if (ret) { dev_err(dev, "nio lpass: AON clocks: %d\n", ret); goto out; }
++	saved = readl(q6ss + 0x18);
++	nio_rmw(aon + 0x3090, 0xf8ffffff, 0xf000);
++	nio_rmw(core + 0x4000, 0x80000000, BIT(0));
++	readl(core + 0x4000);
++	ret = readl_poll_timeout_atomic(core + 0x4000, v, !(v & BIT(31)), 1, 500);
++	if (!ret)
++		ret = nio_cbcr_on(aon + 0x901c, 0x80000006);
++	if (!ret)
++		ret = nio_cbcr_on(aon + 0x9020, 0x80000006);
++	if (ret) { dev_err(dev, "nio lpass: core clock: %d\n", ret); goto out; }
++	nio_rmw(q6ss + 0x38, 0x80000000, BIT(0));	/* XO_CBCR */
++	nio_rmw(q6ss + 0x3c, 0x80000000, BIT(0));	/* SLEEP_CBCR */
++	nio_rmw(q6ss + 0x20, 0x80000000, BIT(0));	/* CORE_CBCR */
++	writel(saved & 0xffff0002, q6ss + 0x18);
++	if (saved & 0xffff0002) {
++		nio_rmw(aon + 0xa00c, 0x80007ff4, BIT(0));
++		nio_rmw(aon + 0xa014, 0x80000004, BIT(0));
++	}
++	nio_rmw(mem + 0x14, 0x3, 0x4);
++	nio_rmw(mem + 0x18, 0x3, 0x4);
++	nio_rmw(mem + 0x20, 0x3, 0x4);
++	if (readl_poll_timeout_atomic(mem + 0x20, v, v & BIT(0), 1, 1000))
++		dev_dbg(dev, "nio lpass: memory power status %#x\n", v);
++	nio_rmw(core + 0x8000, 0x80000001, BIT(1));
++
++	/* boot vector: RST_EVB[27:4] = boot[31:8], then select it in the LPASS efuse override */
++	nio_rmw(q6ss + 0x10, (u32)~GENMASK(27, 4), ((u32)boot >> 8) << 4);
++	nio_rmw(efuse, (u32)~BIT(0), 0);
++	dsb(sy);
++
++	/* QHEE ClockEnable(LPASS): CORE_START, BOOT_CMD, wait for BOOT_STATUS */
++	readl(q6ss + 0x400);
++	writel(1, q6ss + 0x400);
++	writel(1, q6ss + 0x404);
++	ret = readl_poll_timeout(q6ss + 0x408, v, v & BIT(0), 5, 1000000);
++	dev_info(dev, "nio lpass: boot %pa evb=%#x status=%#x saved18=%#x ret=%d\n",
++		 &boot, readl(q6ss + 0x10), v, saved, ret);
++out:
++	if (efuse) iounmap(efuse);
++	if (mem) iounmap(mem);
++	if (core) iounmap(core);
++	if (aon) iounmap(aon);
++	if (q6ss) iounmap(q6ss);
++	return ret;
++}
++
+ #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
+ 
+ #define MAX_ASSIGN_COUNT 3
+@@ -324,6 +442,16 @@ static int qcom_pas_start(struct rproc *rproc)
+ 		goto release_pas_metadata;
+ 	}
+ 
++	if (is_kernel_in_hyp_mode() && pas->pas_id == 1 &&
++	    nio_lpass_prerequisites(pas->dev)) {
++		/* the image is loaded at mem_phys; mem_reloc is its link address (not relocated) */
++		ret = nio_lpass_bring_up(pas->dev, pas->mem_phys);
++		if (ret) {
++			qcom_scm_pas_shutdown(pas->pas_id);
++			goto release_pas_metadata;
++		}
++	}
++
+ 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
+ 	if (ret == -ETIMEDOUT) {
+ 		dev_err(pas->dev, "start timed out\n");

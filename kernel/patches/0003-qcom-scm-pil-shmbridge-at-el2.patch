@@ -1,0 +1,178 @@
+diff -ruN a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 226265b31..f605bbe0c 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -35,6 +35,46 @@
+ #include "qcom_scm.h"
+ #include "qcom_tzmem.h"
+ 
++#include <asm/virt.h>
++
++/*
++ * mothershipOS: with Linux running at EL2 there is no Qualcomm hypervisor (QHEE) to create SHM
++ * bridges for PIL metadata on our behalf, so allocate it from the SHM-bridge-backed tzmem pool.
++ */
++static bool qcom_scm_pil_own_shmbridge(void)
++{
++	return is_kernel_in_hyp_mode();
++}
++
++/* SHM bridges we created for PAS image regions (one per pas_id), see qcom_scm_pas_el2_bridge() */
++#define QCOM_SCM_PAS_MAX_ID 64
++static u64 qcom_scm_pas_bridge[QCOM_SCM_PAS_MAX_ID];
++
++/**
++ * qcom_scm_pas_el2_bridge() - share a PAS image region with TZ when Linux runs at EL2
++ * @pas_id: peripheral authentication service id
++ * @addr: physical start of the loaded image
++ * @size: size of the loaded image
++ *
++ * Without QHEE nobody else creates the SHM bridge TZ needs to read the image during
++ * auth_and_reset. No-op when not at EL2. Returns 0 or a negative errno.
++ */
++int qcom_scm_pas_el2_bridge(u32 pas_id, phys_addr_t addr, size_t size)
++{
++	int ret;
++
++	if (!qcom_scm_pil_own_shmbridge() || pas_id >= QCOM_SCM_PAS_MAX_ID)
++		return 0;
++	if (qcom_scm_pas_bridge[pas_id]) {
++		qcom_tzmem_shm_bridge_delete(qcom_scm_pas_bridge[pas_id]);
++		qcom_scm_pas_bridge[pas_id] = 0;
++	}
++	ret = qcom_tzmem_shm_bridge_create(addr, PAGE_ALIGN(size), &qcom_scm_pas_bridge[pas_id]);
++	pr_info("qcom_scm: pas %u: SHM bridge %pa+%#zx -> %d\n", pas_id, &addr, size, ret);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_pas_el2_bridge);
++
+ static u32 download_mode;
+ 
+ #define GIC_SPI_BASE        32
+@@ -632,7 +672,7 @@ int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
+ 		.args[0] = pas_id,
+ 		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+-	struct qcom_scm_res res;
++	struct qcom_scm_res res = {};
+ 
+ 	/*
+ 	 * During the scm call memory protection will be enabled for the meta
+@@ -646,10 +686,17 @@ int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
+ 	 * If we pass a buffer that is already part of an SHM Bridge to this
+ 	 * call, it will fail.
+ 	 */
+-	mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
+-				       GFP_KERNEL);
+-	if (!mdata_buf)
+-		return -ENOMEM;
++	if (qcom_scm_pil_own_shmbridge()) {
++		mdata_buf = qcom_tzmem_alloc(__scm->mempool, size, GFP_KERNEL);
++		if (!mdata_buf)
++			return -ENOMEM;
++		mdata_phys = qcom_tzmem_to_phys(mdata_buf);
++	} else {
++		mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
++					       GFP_KERNEL);
++		if (!mdata_buf)
++			return -ENOMEM;
++	}
+ 
+ 	memcpy(mdata_buf, metadata, size);
+ 
+@@ -670,8 +717,14 @@ int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
+ 	qcom_scm_clk_disable();
+ 
+ out:
++	if (ret || res.result[0])
++		dev_err(__scm->dev, "pas_init_image(%u) ret=%d tz_result=%#llx mdata=%pa own_shmbridge=%d\n",
++			pas_id, ret, (u64)res.result[0], &mdata_phys, qcom_scm_pil_own_shmbridge());
+ 	if (ret < 0 || !ctx) {
+-		dma_free_coherent(__scm->dev, size, mdata_buf, mdata_phys);
++		if (qcom_scm_pil_own_shmbridge())
++			qcom_tzmem_free(mdata_buf);
++		else
++			dma_free_coherent(__scm->dev, size, mdata_buf, mdata_phys);
+ 	} else if (ctx) {
+ 		ctx->ptr = mdata_buf;
+ 		ctx->phys = mdata_phys;
+@@ -691,7 +744,10 @@ void qcom_scm_pas_metadata_release(struct qcom_scm_pas_metadata *ctx)
+ 	if (!ctx->ptr)
+ 		return;
+ 
+-	dma_free_coherent(__scm->dev, ctx->size, ctx->ptr, ctx->phys);
++	if (qcom_scm_pil_own_shmbridge())
++		qcom_tzmem_free(ctx->ptr);
++	else
++		dma_free_coherent(__scm->dev, ctx->size, ctx->ptr, ctx->phys);
+ 
+ 	ctx->ptr = NULL;
+ 	ctx->phys = 0;
+@@ -757,7 +813,7 @@ int qcom_scm_pas_auth_and_reset(u32 pas_id)
+ 		.args[0] = pas_id,
+ 		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+-	struct qcom_scm_res res;
++	struct qcom_scm_res res = {};
+ 
+ 	ret = qcom_scm_clk_enable();
+ 	if (ret)
+@@ -773,6 +829,8 @@ int qcom_scm_pas_auth_and_reset(u32 pas_id)
+ disable_clk:
+ 	qcom_scm_clk_disable();
+ 
++	if (ret || res.result[0])
++		dev_err(__scm->dev, "pas_auth_and_reset(%u) ret=%d tz_result=%#llx\n", pas_id, ret, (u64)res.result[0]);
+ 	return ret ? : res.result[0];
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_pas_auth_and_reset);
+@@ -804,6 +862,10 @@ int qcom_scm_pas_shutdown(u32 pas_id)
+ 		goto disable_clk;
+ 
+ 	ret = qcom_scm_call(__scm->dev, &desc, &res);
++	if (pas_id < QCOM_SCM_PAS_MAX_ID && qcom_scm_pas_bridge[pas_id]) {
++		qcom_tzmem_shm_bridge_delete(qcom_scm_pas_bridge[pas_id]);
++		qcom_scm_pas_bridge[pas_id] = 0;
++	}
+ 	qcom_scm_bw_disable();
+ 
+ disable_clk:
+diff --git a/drivers/firmware/qcom/qcom_tzmem.c b/drivers/firmware/qcom/qcom_tzmem.c
+index b867b9d81..8c81226eb 100644
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -103,6 +103,7 @@ static int qcom_tzmem_init(void)
+ 
+ 	if (!ret)
+ 		qcom_tzmem_using_shm_bridge = true;
++	dev_info(qcom_tzmem_dev, "SHM Bridge enable: %d\n", ret);
+ 
+ 	return ret;
+ 
+diff --git a/drivers/soc/qcom/mdt_loader.c b/drivers/soc/qcom/mdt_loader.c
+index a5c80d4fc..338f47cae 100644
+--- a/drivers/soc/qcom/mdt_loader.c
++++ b/drivers/soc/qcom/mdt_loader.c
+@@ -284,6 +284,9 @@ int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
+ 
+ 	ret = qcom_scm_pas_init_image(pas_id, metadata, metadata_len, ctx);
+ 	kfree(metadata);
++	if (!ret)
++		ret = qcom_scm_pas_el2_bridge(pas_id, relocate ? mem_phys : min_addr,
++					      max_addr - min_addr);
+ 	if (ret) {
+ 		/* Invalid firmware metadata */
+ 		dev_err(dev, "error %d initializing firmware %s\n", ret, fw_name);
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 5045f8fe8..4c656d693 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -91,6 +91,7 @@ int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
+ void qcom_scm_pas_metadata_release(struct qcom_scm_pas_metadata *ctx);
+ int qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size);
+ int qcom_scm_pas_auth_and_reset(u32 pas_id);
++int qcom_scm_pas_el2_bridge(u32 pas_id, phys_addr_t addr, size_t size);
+ int qcom_scm_pas_shutdown(u32 pas_id);
+ bool qcom_scm_pas_supported(u32 pas_id);
+ 

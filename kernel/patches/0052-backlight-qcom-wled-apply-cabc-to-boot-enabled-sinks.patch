@@ -1,0 +1,20 @@
+backlight: qcom-wled: apply the CABC setting when the bootloader left the sinks enabled. wled4_setup() keeps the
+bootloader's sink configuration as it is when the enabled sinks already match, including its CABC bits. Xiaomi's
+ABL on the Mi MIX 2S leaves CABC on: the sinks then follow a panel PWM the mainline panel driver doesn't give,
+the strings stay dark and the boost runs into over-voltage. The device tree's qcom,cabc now decides in both cases.
+
+---
+diff -Nru a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+--- a/drivers/video/backlight/qcom-wled.c
++++ b/drivers/video/backlight/qcom-wled.c
+@@ -1007,6 +1007,10 @@
+ 	}
+ 
+ 	if (sink_cfg == sink_en) {
++		rc = wled4_cabc_config(wled, wled->cfg.cabc);
++		if (rc < 0)
++			return rc;
++
+ 		rc = wled_auto_detection_at_init(wled);
+ 		return rc;
+ 	}

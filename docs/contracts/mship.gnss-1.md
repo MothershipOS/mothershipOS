@@ -80,4 +80,4 @@ whose manifest has a `mship.gnss` slot, relayed by `mship-launch` to crosvm's co
 `/run/mothership/gnss/host.sock` (same protocol). Control socket `/run/mothership/gnss.sock` (`attach <vm>`,
 `detach <vm> [reason]`, `status`) used by mothershipd (group `location`, lent while the VM runs). PixelOS: the HAL
 `android.hardware.gnss-service.mship` (pixelOS_17_VM `device/mothership/mothership_vm/gnss`). Test client for the
-framework's GNSS status and NMEA listeners: `motorola_nio/archive/prototypes/modem/GpsTest.java`.
+framework's GNSS status and NMEA listeners: `devices/nio/archive/prototypes/modem/GpsTest.java`.

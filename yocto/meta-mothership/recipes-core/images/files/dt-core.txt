@@ -1,0 +1,42 @@
+# Device tree nodes the kernel handles without a driver of their own (compatible, * for any): buses it walks,
+# CPUs and what is set up before drivers exist, and descriptions other drivers read.
+simple-bus
+simple-mfd
+arm,armv8*
+arm,cortex-*
+arm,gic-v3
+arm,gic-v3-its
+arm,psci-*
+arm,idle-state
+domain-idle-state
+qcom,kryo*
+cache
+fixed-clock
+fixed-factor-clock
+operating-points-v2*
+shared-dma-pool
+ramoops
+qcom,cmd-db
+qcom,smem
+
+# built-in or modular drivers whose match table gives no alias: they count only while their option is on
+qcom,adreno                     CONFIG_DRM_MSM
+qcom,adreno-gmu                 CONFIG_DRM_MSM
+qcom,pcie-sm8250                CONFIG_PCIE_QCOM
+qcom,fastrpc-compute-cb         CONFIG_QCOM_FASTRPC
+qcom,sdm845-tbu                 CONFIG_ARM_SMMU_QCOM
+arm,armv7-timer-mem             CONFIG_ARM_ARCH_TIMER
+# matched by the bus's own ID, not by compatible: SoundWire, SLIMbus, PCI, AMBA
+sdw20217010d00                  CONFIG_SND_SOC_WCD938X_SDW
+slim217,250                     CONFIG_MFD_WCD934X
+qcom,ext-sdx55m                 CONFIG_MHI_BUS_PCI_GENERIC
+arm,coresight-dynamic-funnel    CONFIG_CORESIGHT_LINKS_AND_SINKS
+arm,coresight-dynamic-replicator CONFIG_CORESIGHT_LINKS_AND_SINKS
+arm,coresight-tmc               CONFIG_CORESIGHT_LINK_AND_SINK_TMC
+arm,coresight-stm               CONFIG_CORESIGHT_STM
+# descriptions other drivers read
+qcom,sm8250-tcsr
+qcom,sdm845-tcsr
+usb-c-connector
+simple-battery
+qcom,pil-reloc-info

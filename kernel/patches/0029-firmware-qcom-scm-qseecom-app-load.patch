@@ -1,0 +1,235 @@
+firmware: qcom: scm: load QSEE apps and cmnlib at runtime
+
+The mainline QSEECOM glue can look up and message a Trusted Application, but
+only one the bootloader already loaded (uefisecapp). Some hardware is driven by
+an app that the vendor's Android HAL loads at runtime from /vendor firmware --
+on the nio the fingerprint sensor (FPC fpctzfingerprint, with cmnlib/cmnlib64).
+
+Add three exported calls mirroring the downstream qseecom driver and Android's
+loader: qcom_scm_qseecom_app_load(), qcom_scm_qseecom_load_cmnlib() and
+qcom_scm_qseecom_app_unload(). They hand TZ a physically-contiguous,
+SHM-bridge-registered copy of the (vendor-signed) image; TZ authenticates it as
+always -- nothing here weakens that. In-kernel drivers use them to reach an app
+the bootloader did not preload.
+
+Allowlist "motorola,nio" so the QSEECOM interface probes on it.
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+---
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index 3b3a2fe4f..7d49a19ff 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -272,6 +272,7 @@ struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void)
+ 
+ 	return __scm->mempool;
+ }
++EXPORT_SYMBOL_GPL(qcom_scm_get_tzmem_pool);
+ 
+ static enum qcom_scm_convention __get_convention(void)
+ {
+@@ -2163,11 +2164,155 @@ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ }
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+ 
++/*
++ * QSEE application-management commands (owner QSEE_OS, service APP_MGR). Unlike
++ * app_send/app_get_id, these load a (vendor-signed) application and its shared
++ * support library into the secure world at runtime, the way the downstream
++ * qseecom driver and Android's HAL daemon do. TZ authenticates every image; we
++ * only hand it the bytes and a physically-contiguous, SHM-bridge-registered
++ * buffer. Used by in-kernel drivers (e.g. the fingerprint TEE client) that must
++ * talk to an app the bootloader did not preload.
++ */
++#define QSEECOM_TZ_CMD_APPMGR_APP_START		0x01
++#define QSEECOM_TZ_CMD_APPMGR_APP_SHUTDOWN	0x02
++#define QSEECOM_TZ_CMD_APPMGR_LOAD_SERVICES	0x07
++
++static int __qcom_scm_qseecom_image(u32 cmd, const void *img,
++				    size_t mdt_len, size_t img_len,
++				    struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {};
++	dma_addr_t img_dma;
++	void *img_buf;
++	u64 bridge = 0;
++	int status;
++
++	if (!img_len || mdt_len > img_len)
++		return -EINVAL;
++
++	/* contiguous, so TZ can parse the ELF; the SHM bridge needs a page-aligned
++	 * size (as the PIL loader does), so allocate and bridge the rounded length */
++	size_t alloc_len = PAGE_ALIGN(img_len);
++
++	img_buf = dma_alloc_coherent(__scm->dev, alloc_len, &img_dma, GFP_KERNEL);
++	if (!img_buf)
++		return -ENOMEM;
++	memcpy(img_buf, img, img_len);
++
++	status = qcom_tzmem_shm_bridge_create(img_dma, alloc_len, &bridge);
++	if (status == -EOPNOTSUPP)
++		bridge = 0;
++	else if (status)
++		goto out_free;
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = cmd;
++	desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_VAL, QCOM_SCM_VAL);
++	desc.args[0] = mdt_len;
++	desc.args[1] = img_len;
++	desc.args[2] = img_dma;
++
++	status = qcom_scm_qseecom_call(&desc, res);
++
++	if (bridge)
++		qcom_tzmem_shm_bridge_delete(bridge);
++out_free:
++	dma_free_coherent(__scm->dev, alloc_len, img_buf, img_dma);
++	return status;
++}
++
++/**
++ * qcom_scm_qseecom_app_load() - Load a QSEE application into the secure world.
++ * @img:     The assembled application image (concatenated .mdt + .bNN segments).
++ * @mdt_len: Length of the leading .mdt (metadata) part.
++ * @img_len: Total length of @img.
++ * @app_id:  Returns the loaded application's ID.
++ *
++ * TZ authenticates the image against its signing chain; a tampered or
++ * unsigned image is rejected. Load the app's cmnlib (see
++ * qcom_scm_qseecom_load_cmnlib()) before the first app that needs it.
++ *
++ * Return: Zero on success, negative on failure.
++ */
++int qcom_scm_qseecom_app_load(const void *img, size_t mdt_len, size_t img_len,
++			      u32 *app_id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	int status;
++
++	status = __qcom_scm_qseecom_image(QSEECOM_TZ_CMD_APPMGR_APP_START,
++					  img, mdt_len, img_len, &res);
++	if (status)
++		return status;
++
++	if (res.result != QSEECOM_RESULT_SUCCESS)
++		return -EIO;
++	if (res.resp_type != QSEECOM_SCM_RES_APP_ID)
++		return -EINVAL;
++
++	*app_id = res.data;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_load);
++
++/**
++ * qcom_scm_qseecom_load_cmnlib() - Load a QSEE shared support library.
++ * @img:     The assembled library image (.mdt + .bNN segments).
++ * @mdt_len: Length of the leading .mdt part.
++ * @img_len: Total length of @img.
++ *
++ * Loads a services image (e.g. cmnlib / cmnlib64) shared by QSEE apps. Must be
++ * done once, before loading an app that links against it.
++ *
++ * Return: Zero on success, negative on failure.
++ */
++int qcom_scm_qseecom_load_cmnlib(const void *img, size_t mdt_len, size_t img_len)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	int status;
++
++	status = __qcom_scm_qseecom_image(QSEECOM_TZ_CMD_APPMGR_LOAD_SERVICES,
++					  img, mdt_len, img_len, &res);
++	if (status)
++		return status;
++
++	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_load_cmnlib);
++
++/**
++ * qcom_scm_qseecom_app_unload() - Shut down a loaded QSEE application.
++ * @app_id: ID of the application to unload.
++ *
++ * Return: Zero on success, negative on failure.
++ */
++int qcom_scm_qseecom_app_unload(u32 app_id)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_scm_desc desc = {};
++	int status;
++
++	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
++	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
++	desc.cmd = QSEECOM_TZ_CMD_APPMGR_APP_SHUTDOWN;
++	desc.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL);
++	desc.args[0] = app_id;
++
++	status = qcom_scm_qseecom_call(&desc, &res);
++	if (status)
++		return status;
++
++	return res.result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_unload);
++
+ /*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+  + any potential issues with this, only allow validated machines for now.
+  */
+ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
++	{ .compatible = "motorola,nio" },
+ 	{ .compatible = "asus,vivobook-s15" },
+ 	{ .compatible = "asus,zenbook-a14-ux3407qa" },
+ 	{ .compatible = "asus,zenbook-a14-ux3407ra" },
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 4c656d693..97666ba95 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -168,11 +168,20 @@ int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
+ 			       u64 ns_vmids, u64 *handle);
+ int qcom_scm_shm_bridge_delete(u64 handle);
+ 
++struct qcom_tzmem_pool;
++/* SHM-bridge-backed pool for TZ-visible buffers; see qcom_tzmem_alloc(). */
++struct qcom_tzmem_pool *qcom_scm_get_tzmem_pool(void);
++
+ #ifdef CONFIG_QCOM_QSEECOM
+ 
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_load(const void *img, size_t mdt_len,
++			      size_t img_len, u32 *app_id);
++int qcom_scm_qseecom_load_cmnlib(const void *img, size_t mdt_len,
++				 size_t img_len);
++int qcom_scm_qseecom_app_unload(u32 app_id);
+ 
+ #else /* CONFIG_QCOM_QSEECOM */
+ 
+@@ -188,6 +197,23 @@ static inline int qcom_scm_qseecom_app_send(u32 app_id,
+ 	return -EINVAL;
+ }
+ 
++static inline int qcom_scm_qseecom_app_load(const void *img, size_t mdt_len,
++					    size_t img_len, u32 *app_id)
++{
++	return -EINVAL;
++}
++
++static inline int qcom_scm_qseecom_load_cmnlib(const void *img,
++					       size_t mdt_len, size_t img_len)
++{
++	return -EINVAL;
++}
++
++static inline int qcom_scm_qseecom_app_unload(u32 app_id)
++{
++	return -EINVAL;
++}
++
+ #endif /* CONFIG_QCOM_QSEECOM */
+ 
+ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,

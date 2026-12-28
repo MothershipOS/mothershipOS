@@ -6,7 +6,7 @@
 //! - `check`: clippy (warnings are errors) and the tests
 //! - `gpu`: the phone's VMM (host/gpu): crosvm, virglrenderer, minigbm, pinned and patched, for /opt/mship-gpu
 //! - `host-kernel`, `initramfs`, `boot-image`, `abl-dtb`: the phone's boot (the port's: `MSHIP_PORT`, default
-//!   motorola_nio; see boot.rs and docs/ports.md)
+//!   nio; see boot.rs and docs/ports.md)
 //! - `port-firmware`: the firmware the port pins for the root (port.json firmware), fetched and checked
 //! - `sway`, `vhost-sound`: sway-mship with its wlroots, the VMs' sound backend (host/sway, host/vm-sound)
 //! - `dist`: build every program for the phone and pack the release, target/dist/mothershipos-<release>.tar: a root

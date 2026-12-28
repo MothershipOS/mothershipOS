@@ -1,6 +1,6 @@
 //! `edl`: Qualcomm EDL (05c6:9008): Sahara loads the phone's Firehose programmer, Firehose then reads, hashes and
 //! writes UFS sectors (4 KiB). Over raw USB (usbdevfs: the qcserial tty layer races and flushes the Sahara HELLO), or
-//! over a serial port (`--port /dev/ttyUSBn`). Which partition lives where is the port's (e.g. motorola_nio/unbrick).
+//! over a serial port (`--port /dev/ttyUSBn`). Which partition lives where is the port's (e.g. devices/nio/unbrick).
 //!
 //! - `--program LUN START NUM IMG [--expect SHA256]`: write an image (at most NUM sectors), then its digest;
 //!   `--expect` refuses an image with another SHA-256; without `--commit` it only says what it would write

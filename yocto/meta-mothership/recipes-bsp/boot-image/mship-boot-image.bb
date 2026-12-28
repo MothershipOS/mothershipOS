@@ -1,0 +1,110 @@
+SUMMARY = "The phone's boot image: kernel, device tree and an initramfs of mship-init, busybox, early firmware and the kernel's modules"
+LICENSE = "MIT & GPL-2.0-only"
+LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
+
+inherit deploy nopackages mothership-port
+
+DEPENDS = "mship-init mship-busybox dtc-native u-boot-tools-native"
+do_compile[depends] += "virtual/kernel:do_deploy"
+S = "${UNPACKDIR}"
+
+python () {
+    import json
+    port = d.getVar('PORT_DIR')
+    if not port:
+        raise bb.parse.SkipRecipe("MACHINE has no mothershipOS port")
+    uris = []
+    for f in port_json(d, 'boot/initramfs.json')['firmware']:
+        name = f['path'].replace('/', '_')
+        if 'url' in f:
+            uris.append("%s;name=%s;subdir=fw;downloadfilename=%s-%s;unpack=0" % (f['url'], name, f['sha256'][:12], name))
+            d.setVarFlag('SRC_URI', name + '.sha256sum', f['sha256'])
+        else:           # the phone's own, not in git
+            uris.append("file://%s;subdir=fw" % port_file(d, f['local']))
+    boot = port_json(d)['boot']
+    if boot['format'] == 'fit':
+        uris += ["file://%s;subdir=boot" % port_file(d, boot[k]) for k in ('its', 'dts')]
+        uris += ["file://%s;subdir=boot" % port_file(d, f) for f in (d.getVar('PORT_BOOT_INCLUDES') or '').split()]
+        if os.path.exists(port + '/boot/bd-address'):
+            uris.append("file://%s;subdir=boot" % port_file(d, 'boot/bd-address'))
+    d.setVar('SRC_URI', ' '.join(uris))
+}
+# what the board DTS /include/s, for the FIT (the port's layer names them)
+PORT_BOOT_INCLUDES ?= ""
+
+do_compile[cleandirs] = "${B}/root ${B}/fit"
+B = "${WORKDIR}/build"
+python do_compile() {
+    import gzip, hashlib, json, re, shutil, subprocess, tarfile
+    b, u, port = d.getVar('B'), d.getVar('UNPACKDIR'), d.getVar('PORT_DIR')
+    stage, deploy = d.getVar('STAGING_DIR_HOST'), d.getVar('DEPLOY_DIR_IMAGE')
+    boot, root = port_json(d)['boot'], b + '/root'
+    for x in ('bin', 'dev', 'proc', 'sys', 'tmp', 'usr/bin', 'lib/modules'):
+        os.makedirs(root + '/' + x, exist_ok=True)
+    shutil.copy(stage + '/usr/lib/mothership/mship-init', root + '/init')
+    shutil.copy(stage + '/usr/lib/mothership/busybox', root + '/bin/busybox')
+    os.chmod(root + '/init', 0o755)
+    os.chmod(root + '/bin/busybox', 0o755)
+    os.symlink('busybox', root + '/bin/sh')
+    for f in port_json(d, 'boot/initramfs.json')['firmware']:
+        name = f['path'].replace('/', '_')
+        src = u + '/fw/%s-%s' % (f['sha256'][:12], name) if 'url' in f else u + '/fw' + port + '/' + f['local']
+        with open(src, 'rb') as i:
+            data = i.read()
+        if hashlib.sha256(data).hexdigest() != f['sha256']:
+            bb.fatal("%s: not the file boot/initramfs.json pins (SHA-256 differs)" % f['path'])
+        os.makedirs(os.path.dirname(root + '/' + f['path']), exist_ok=True)
+        with open(root + '/' + f['path'], 'wb') as o:
+            o.write(data)
+    with tarfile.open(deploy + '/modules-%s.tgz' % d.getVar('MACHINE')) as t:
+        t.extractall(root, members=[m for m in t if not m.issym()], filter='data')
+    releases = os.listdir(root + '/lib/modules')
+    if len(releases) != 1:
+        bb.fatal("one kernel release expected in the module archive, found %s" % releases)
+    initramfs = gzip.compress(mothership.bootimage.cpio(root, [('dev/console', 0o020600, (5, 1))]), 9, mtime=0)
+    with open(b + '/initramfs.cpio.gz', 'wb') as f:
+        f.write(initramfs)
+    out = b + '/' + boot['image']
+    if boot['format'] == 'fit':
+        fit, src = b + '/fit', u + '/boot' + port + '/boot'
+        for f in os.listdir(src):
+            shutil.copy(src + '/' + f, fit)
+        shutil.copy(deploy + '/Image', fit + '/Image')
+        shutil.copy(b + '/initramfs.cpio.gz', fit)
+        dts = fit + '/' + os.path.basename(boot['dts'])
+        # the phone's own Bluetooth address (boot/bd-address, not in git), least significant byte first
+        hole = 'local-bd-address = [00 00 00 00 00 00];'
+        with open(dts) as f:
+            text = f.read()
+        if os.path.exists(fit + '/bd-address'):
+            with open(fit + '/bd-address') as f:
+                addr = f.read().strip()
+            if not re.fullmatch(r'([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', addr):
+                bb.fatal("boot/bd-address: not an address like 00:11:22:33:44:55")
+            if hole not in text:
+                bb.fatal("the board DTS has no `%s`" % hole)
+            text = text.replace(hole, 'local-bd-address = [%s];' % ' '.join(reversed(addr.lower().split(':'))))
+            with open(dts, 'w') as f:
+                f.write(text)
+        else:
+            bb.warn("no boot/bd-address in the port: Bluetooth gets no address of its own")
+        subprocess.check_call(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-o', boot['dtb'], os.path.basename(dts)], cwd=fit)
+        shutil.copy(fit + '/' + boot['dtb'], b + '/board.dtb')
+        subprocess.check_call(['mkimage', '-q', '-f', os.path.basename(boot['its']), out], cwd=fit)
+    elif boot['format'] == 'android':
+        shutil.copy(deploy + '/' + os.path.basename(boot['dtb']), b + '/board.dtb')
+        with open(deploy + '/Image', 'rb') as i, open(b + '/board.dtb', 'rb') as t:
+            kernel = gzip.compress(i.read(), 9, mtime=0) + t.read()
+        with open(out, 'wb') as f:
+            f.write(mothership.bootimage.android_v0(kernel, initramfs, boot))
+    else:
+        bb.fatal("port.json boot.format %r: fit or android" % boot['format'])
+    mothership.bootimage.check_size(out, int(boot['max_size']))
+}
+do_install[noexec] = "1"
+do_deploy() {
+	install -m 0644 ${B}/${@port_get(d, 'boot/image')} ${DEPLOYDIR}/
+	install -m 0644 ${B}/board.dtb ${DEPLOYDIR}/mothership-board-${MACHINE}.dtb
+	tar -C ${B}/root -czf ${DEPLOYDIR}/mothership-initramfs-${MACHINE}.tar.gz .
+}
+addtask deploy after do_compile before do_build

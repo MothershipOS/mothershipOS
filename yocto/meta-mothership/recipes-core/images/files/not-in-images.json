@@ -1,0 +1,4 @@
+{
+  "apt-get": "the images are complete: nothing is installed on the phone",
+  "dpkg-query": "the images are complete: nothing is installed on the phone"
+}

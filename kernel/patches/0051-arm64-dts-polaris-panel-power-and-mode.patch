@@ -1,0 +1,68 @@
+polaris: the panel as the stock kernel drives it.
+- GPIO 52 high (the stock display node's qcom,panel-mode-gpio): the JDI NT35596S's interface-mode select.
+  Left low (pulled down), the panel ignores every DSI packet: no reply to reads, nothing shown.
+- LAB/IBB at 5.5 V, the stock qpnp-labibb "init-lcd-voltage" (the panel driver sets no voltage: the rails would
+  sit at the 4.6 V minimum).
+- WLED without CABC. With qcom,cabc the WLED sinks follow the panel's CABC PWM; with the NT35596S driver the
+  panel gives none, the strings stay off and the boost runs into over-voltage (wled_ovp_irq storm). Without CABC
+  the WLED sets the brightness itself (patch 0052 makes the setting apply over the bootloader's).
+
+---
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+index 1c50a05..e82405b 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
+@@ -400,8 +400,8 @@ zap-shader {
+ };
+ 
+ &ibb {
+-	regulator-min-microvolt = <4600000>;
+-	regulator-max-microvolt = <6000000>;
++	regulator-min-microvolt = <5500000>;
++	regulator-max-microvolt = <5500000>;
+ 	regulator-over-current-protection;
+ 	regulator-pull-down;
+ 	regulator-soft-start;
+@@ -454,8 +454,8 @@ rmi4-f12@12 {
+ };
+ 
+ &lab {
+-	regulator-min-microvolt = <4600000>;
+-	regulator-max-microvolt = <6000000>;
++	regulator-min-microvolt = <5500000>;
++	regulator-max-microvolt = <5500000>;
+ 	regulator-soft-start;
+ 	regulator-pull-down;
+ };
+@@ -481,7 +481,7 @@ display_panel: panel@0 {
+ 		vddneg-supply = <&ibb>;
+ 
+ 		pinctrl-names = "default", "sleep";
+-		pinctrl-0 = <&sde_dsi_active>;
++		pinctrl-0 = <&sde_dsi_active>, <&panel_mode_sel>;
+ 		pinctrl-1 = <&sde_dsi_suspend>;
+ 
+ 		port {
+@@ -513,7 +513,6 @@ &pmi8998_wled {
+ 	qcom,ovp-millivolt = <19600>;
+ 	qcom,switching-freq = <600>;
+ 	qcom,num-strings = <4>;
+-	qcom,cabc;
+ 
+ 	status = "okay";
+ };
+@@ -613,6 +612,14 @@ sde_dsi_suspend: sde-dsi-suspend-state {
+ 		drive-strength = <2>;
+ 		bias-pull-down;
+ 	};
++
++	panel_mode_sel: panel-mode-sel-state {
++		pins = "gpio52";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++		output-high;
++	};
+ };
+ 
+ &uart6 {

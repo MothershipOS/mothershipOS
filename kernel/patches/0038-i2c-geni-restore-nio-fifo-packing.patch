@@ -1,0 +1,29 @@
+i2c: geni: restore nio FIFO packing before each transfer
+
+The Motorola nio fingerprint sensor requires the secure QUP firmware
+loader. On a running nio PAS 19 changes SE15's RX packing vector from
+0x7f8fe to 0x7f807. Two-byte amplifier reads then give a bogus chip ID
+(0x0800 instead of 0x1852). Reapplying the I2C packing restores the
+amplifier and speaker playback with the fingerprint sensor initialized.
+
+Opt the affected serial engine in from the nio DT. Reapply the standard
+I2C packing once per transfer, while the adapter is locked and powered.
+GPI DMA controllers are unaffected.
+
+---
+diff --git a/drivers/i2c/busses/i2c-qcom-geni.c b/drivers/i2c/busses/i2c-qcom-geni.c
+--- a/drivers/i2c/busses/i2c-qcom-geni.c
++++ b/drivers/i2c/busses/i2c-qcom-geni.c
+@@ -710,6 +710,12 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
+ 
+ 	qcom_geni_i2c_conf(gi2c);
+ 
++	/* The secure QUP firmware loader can overwrite host FIFO packing. */
++	if (!gi2c->gpi_mode &&
++	    of_property_read_bool(gi2c->se.dev->of_node, "motorola,restore-fifo-packing"))
++		geni_se_config_packing(&gi2c->se, BITS_PER_BYTE, PACKING_BYTES_PW,
++				       true, true, true);
++
+ 	if (gi2c->gpi_mode)
+ 		ret = geni_i2c_gpi_xfer(gi2c, msgs, num);
+ 	else

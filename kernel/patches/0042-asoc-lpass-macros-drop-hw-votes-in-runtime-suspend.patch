@@ -1,0 +1,187 @@
+mothershipOS (nio): the LPASS RX/TX/VA macros drop their LPASS hardware votes in runtime suspend. They took the
+"macro" and "dcodec" vote clocks (q6afe LPASS_HW_MACRO/DCODEC) at probe and held them for good: the ADSP kept the
+LPASS core powered and never slept (qcom_stats adsp count stuck), so the SoC could not reach system sleep. Release
+them after the other clocks in runtime suspend and take them first in runtime resume (the register cache is already
+synced there); remove resumes the device first so its disables balance.
+
+---
+diff -Nru a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+--- a/sound/soc/codecs/lpass-rx-macro.c	2026-11-23 19:02:22.872954726 +0100
++++ b/sound/soc/codecs/lpass-rx-macro.c	2026-11-23 19:02:56.897433919 +0100
+@@ -3942,6 +3942,11 @@
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(&pdev->dev);
+ 
++	/* every clock on (runtime suspend drops them), so the disables below balance */
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++
+ 	clk_disable_unprepare(rx->mclk);
+ 	clk_disable_unprepare(rx->npl);
+ 	clk_disable_unprepare(rx->fsgen);
+@@ -3981,10 +3986,14 @@
+ 	clk_disable_unprepare(rx->npl);
+ 	clk_disable_unprepare(rx->mclk);
+ 
++	/* the LPASS hardware votes too: held, they keep the LPASS core and the ADSP awake (no SoC sleep) */
++	clk_disable_unprepare(rx->dcodec);
++	clk_disable_unprepare(rx->macro);
++
+ 	return 0;
+ }
+ 
+-static int rx_macro_runtime_resume(struct device *dev)
++static int rx_macro_runtime_resume_clks(struct device *dev)
+ {
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+@@ -4018,6 +4027,28 @@
+ 	return ret;
+ }
+ 
++static int rx_macro_runtime_resume(struct device *dev)
++{
++	struct rx_macro *rx = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(rx->macro);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(rx->dcodec);
++	if (ret)
++		goto err_dcodec;
++	ret = rx_macro_runtime_resume_clks(dev);
++	if (ret)
++		goto err_clks;
++	return 0;
++err_clks:
++	clk_disable_unprepare(rx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(rx->macro);
++	return ret;
++}
++
+ static const struct dev_pm_ops rx_macro_pm_ops = {
+ 	RUNTIME_PM_OPS(rx_macro_runtime_suspend, rx_macro_runtime_resume, NULL)
+ };
+diff -Nru a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+--- a/sound/soc/codecs/lpass-tx-macro.c	2026-11-23 19:02:21.017983258 +0100
++++ b/sound/soc/codecs/lpass-tx-macro.c	2026-11-23 19:02:56.897335862 +0100
+@@ -2390,6 +2390,11 @@
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
+ 
++	/* every clock on (runtime suspend drops them), so the disables below balance */
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++
+ 	clk_disable_unprepare(tx->macro);
+ 	clk_disable_unprepare(tx->dcodec);
+ 	clk_disable_unprepare(tx->mclk);
+@@ -2410,10 +2415,14 @@
+ 	clk_disable_unprepare(tx->npl);
+ 	clk_disable_unprepare(tx->mclk);
+ 
++	/* the LPASS hardware votes too: held, they keep the LPASS core and the ADSP awake (no SoC sleep) */
++	clk_disable_unprepare(tx->dcodec);
++	clk_disable_unprepare(tx->macro);
++
+ 	return 0;
+ }
+ 
+-static int tx_macro_runtime_resume(struct device *dev)
++static int tx_macro_runtime_resume_clks(struct device *dev)
+ {
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+@@ -2448,6 +2457,28 @@
+ 	return ret;
+ }
+ 
++static int tx_macro_runtime_resume(struct device *dev)
++{
++	struct tx_macro *tx = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(tx->macro);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(tx->dcodec);
++	if (ret)
++		goto err_dcodec;
++	ret = tx_macro_runtime_resume_clks(dev);
++	if (ret)
++		goto err_clks;
++	return 0;
++err_clks:
++	clk_disable_unprepare(tx->dcodec);
++err_dcodec:
++	clk_disable_unprepare(tx->macro);
++	return ret;
++}
++
+ static const struct dev_pm_ops tx_macro_pm_ops = {
+ 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
+ };
+diff -Nru a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+--- a/sound/soc/codecs/lpass-va-macro.c	2026-11-23 19:02:24.167934817 +0100
++++ b/sound/soc/codecs/lpass-va-macro.c	2026-11-23 19:02:56.898086933 +0100
+@@ -1670,6 +1670,11 @@
+ {
+ 	struct va_macro *va = dev_get_drvdata(&pdev->dev);
+ 
++	/* every clock on (runtime suspend drops them), so the disables below balance */
++	pm_runtime_get_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++
+ 	if (va->has_npl_clk)
+ 		clk_disable_unprepare(va->npl);
+ 
+@@ -1692,10 +1697,14 @@
+ 
+ 	clk_disable_unprepare(va->mclk);
+ 
++	/* the LPASS hardware votes too: held, they keep the LPASS core and the ADSP awake (no SoC sleep) */
++	clk_disable_unprepare(va->dcodec);
++	clk_disable_unprepare(va->macro);
++
+ 	return 0;
+ }
+ 
+-static int va_macro_runtime_resume(struct device *dev)
++static int va_macro_runtime_resume_clks(struct device *dev)
+ {
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret;
+@@ -1721,6 +1730,28 @@
+ 	return 0;
+ }
+ 
++static int va_macro_runtime_resume(struct device *dev)
++{
++	struct va_macro *va = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(va->macro);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(va->dcodec);
++	if (ret)
++		goto err_dcodec;
++	ret = va_macro_runtime_resume_clks(dev);
++	if (ret)
++		goto err_clks;
++	return 0;
++err_clks:
++	clk_disable_unprepare(va->dcodec);
++err_dcodec:
++	clk_disable_unprepare(va->macro);
++	return ret;
++}
++
+ 
+ static const struct dev_pm_ops va_macro_pm_ops = {
+ 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)

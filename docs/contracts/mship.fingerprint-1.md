@@ -13,7 +13,7 @@ while the VM runs (assigned in Settings › Hardware like the other devices): on
 enrol or match, and the host runs the sensor only on its behalf.
 
 The sensor and the templates live in the host's secure world (the vendor Trusted Application; see the port's notes,
-e.g. motorola_nio/docs/fingerprint.md). The guest never sees image data or templates: it asks the host to enrol,
+e.g. devices/nio/docs/fingerprint.md). The guest never sees image data or templates: it asks the host to enrol,
 match or remove and gets results and progress back. No sensor driver or vendor blob is in the VM image.
 
 ## Guest view

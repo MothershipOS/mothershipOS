@@ -75,4 +75,4 @@ monitor for inputs); writes the jack state for the headset holder; and makes the
 (`attach <vm> <handle>`, `detach <vm> [reason] <handle>`, `status`), mothershipd groups `speaker`, `earpiece`,
 `headset`, `microphone` (lent while the VM runs). Guest side (PixelOS): the stock AIDL audio HAL with its device list
 extended to these devices and PCMs, and Android's wired-accessory handling on input switches
-(`pixelOS_16_VM/docs/android-vm.md`). The nio's devices: `motorola_nio/docs/audio.md`.
+(`pixelOS_16_VM/docs/android-vm.md`). The nio's devices: `devices/nio/docs/audio.md`.

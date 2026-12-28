@@ -1,5 +1,5 @@
 //! mship-dev: the mothershipOS developer tools, run on the PC, for the port named by `MSHIP_PORT` (default
-//! motorola_nio).
+//! nio).
 //!
 //! The dev link (USB NCM: the PC is 10.42.0.1, the phone 10.42.0.2): `sh`, `proxy`, `deploy`.
 //! The diagnostic initramfs (USB ACM): `console`. Recovery: `edl`. The debug UART: `uart`. Backups to the NAS:
@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-/// The folder holding mothershipOS and the ports side by side: the ancestor of the working directory or of this
+/// The folder holding mothershipOS and the VM repositories side by side: the ancestor of the working directory or of this
 /// binary that has mothershipOS
 pub fn repo() -> PathBuf {
     let starts = [std::env::current_dir().ok(), std::env::current_exe().ok()];
@@ -30,14 +30,20 @@ pub fn repo() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."))
 }
 
-/// The port's repository name (`MSHIP_PORT`, default motorola_nio, as for `cargo xtask`).
+/// The device (its folder in mothershipOS/devices; `MSHIP_PORT`, default nio, as for `cargo xtask`; its repository's
+/// name works too).
 pub fn port_name() -> String {
-    std::env::var("MSHIP_PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "motorola_nio".into())
+    let name = std::env::var("MSHIP_PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "nio".into());
+    match name.as_str() {
+        "motorola_nio" => "nio".into(),
+        "xiaomi_polaris" => "polaris".into(),
+        _ => name,
+    }
 }
 
-/// The port's repository.
+/// The device's folder.
 pub fn port() -> PathBuf {
-    repo().join(port_name())
+    repo().join("mothershipOS/devices").join(port_name())
 }
 
 /// A JSON file of the port (port.json, rootfs/etc/mothership/device.json); null when absent.

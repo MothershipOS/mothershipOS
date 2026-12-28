@@ -3,9 +3,9 @@
 mothershipOS is **u-boot (as the hypervisor-partition image, EL2) → Linux host at EL2 (KVM/VHE) → guest VMs**.
 The host owns all physical hardware. Guests get generic virtual devices and **handles** to real hardware that
 mothershipOS lends and takes back live ([hardware-handles.md](hardware-handles.md)). The host userspace and the
-guest images are the same on every phone. Only the port (a repository of its own, e.g.
-[motorola_nio](https://github.com/MothershipOS/motorola_nio): kernel, boot chain, firmware, small rootfs bits)
-differs.
+guest images are the same on every phone. Only the port (a repository of its own, a submodule in `devices/`, e.g.
+[motorola_nio](https://github.com/MothershipOS/motorola_nio): kernel options, device tree, boot chain, firmware,
+small rootfs bits) differs. The kernel source and patches ([kernel/](../kernel/README.md)) are one for all phones.
 
 - **Works:** the boot chain below; PixelOS and the Ubuntu desktop running at the same time with the layers in the
   table (exceptions below and in the contracts); the handle registry (`mship handles`) and a VM's page › Hardware built
@@ -32,7 +32,7 @@ the stock chain (LPASS bring-up, SMMU identity mappings, CMD-DB/SMEM sharing)
 
 | Layer | What |
 |---|---|
-| Host kernel | Linux 6.18 LTS + the port's patches, at EL2 |
+| Host kernel | Linux 6.18 LTS + `kernel/patches`, built per phone with its options, at EL2 |
 | Host userspace | Ubuntu 26.04; `sway-mship` (sway with `lease_output`, `host/sway`); the touch UI `mship-shell`; `mothershipd` (root: VMs, hardware handover, power, settings). The shell has two places: Home (the VMs, each with a page for its hardware, performance, memory and update; the store) and Phone (the host) and the device services (`crates/`, installed by `mship-system install`) |
 | VMM | crosvm for every VM (mothershipOS's build with virglrenderer and minigbm, `host/gpu`); Cuttlefish's prebuilt crosvm only for PixelOS's gfxstream fallback |
 | GPU | virtio-gpu DRM native context (the guest's Mesa freedreno/turnip on the host's msm driver) + cross-domain buffer allocation ([mship.gpu](contracts/mship.gpu-1.md)) |

@@ -1,0 +1,27 @@
+# A recipe that reads the phone's port (PORT_DIR, set by the port's layer for its machine): port.json and what it names.
+PACKAGE_ARCH = "${MACHINE_ARCH}"
+
+def port_file(d, rel):
+    """A file of the port's repository; the recipe is parsed again when it changes"""
+    p = os.path.join(d.getVar('PORT_DIR') or '/nonexistent', rel)
+    bb.parse.mark_dependency(d, p)
+    return p
+
+def port_read(d, rel):
+    p = port_file(d, rel)
+    if not os.path.exists(p):
+        raise bb.parse.SkipRecipe("%s: not a mothershipOS port (no %s)" % (d.getVar('PORT_DIR'), rel))
+    with open(p) as f:
+        return f.read()
+
+def port_json(d, rel='port.json'):
+    import json
+    return json.loads(port_read(d, rel))
+
+def port_get(d, path):
+    v = port_json(d)
+    for k in path.split('/'):
+        if k not in v:
+            bb.fatal("%s/port.json: no %s" % (d.getVar('PORT_DIR'), path))
+        v = v[k]
+    return str(v)

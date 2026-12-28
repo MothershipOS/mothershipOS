@@ -12,7 +12,7 @@ plugged in later. The host keeps the USB controllers, the port's power and role,
   nor loses attachments. The group can be lent and taken back while the VM runs.
 - **Needs work:**
   - Unverified: devices on the nio's real USB-C port (dual role: TCPM, dwc3 role switch, VBUS out;
-    `motorola_nio/docs/usb.md`), including the monitor's or dock's keyboard and mouse the Ubuntu desktop VM takes
+    `devices/nio/docs/usb.md`), including the monitor's or dock's keyboard and mouse the Ubuntu desktop VM takes
     through this handle; the verified path uses dummy_hcd only.
   - Isochronous devices (webcams, USB audio) are untested through crosvm's passthrough.
   - The VM's crosvm control socket is created by the launcher, not allocated by a broker.

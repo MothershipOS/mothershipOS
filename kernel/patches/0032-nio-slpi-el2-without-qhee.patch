@@ -1,0 +1,342 @@
+From: mothershipOS
+Subject: [PATCH] nio: boot the SLPI at EL2 without QHEE (SSC bring-up, SIDs 0x540/0x56b, CMD-DB share)
+
+The sensor Q6 (SLPI, pas 12) is started by QHEE on stock nio, like the ADSP (patch 0013): TZ only
+authenticates it. QHEE's subsystem table entry 12 (bring_up 0x800512b4) runs ClockSetup(6) (GCC SSC
+clocks at 0x163000, SSC clocks and memories at 0x2b00000, Q6SS at 0x2400000), sets RST_EVB to the
+image, clears the SSC efuse override, calls RESTORE_SEC_CFG(0x1c, 0) and runs ClockEnable(6)
+(CORE_START, BOOT_CMD, BOOT_STATUS); its tear_down (0x800513a0) halts the Q6's AXI port and pulses the SSC resets
+before PAS shutdown. Recovered by disassembly + unicorn MMIO trace of the stock QHEE.
+
+- qcom_q6v5_pas: the SSC bring-up after auth_and_reset (pas_id 12, EL2 only, and only when the DT
+  provides the identity SMMU domain and the CMD-DB share). Boot vector = mem_phys. The tear-down runs before
+  every PAS shutdown of a started SLPI (stop, crash recovery, failed start): without it a restart resets the SoC.
+- arm-smmu-qcom: identity domain for qcom,sm8250-slpi-pas (QHEE's apps SMMU context for VMID 5 holds
+  SIDs 0x540 mask 0x20 and 0x56b).
+- qcom_scm: CMD-DB shared read-only with the SLPI too (mothership,el2-cmdb-share-slpi; QHEE shares it
+  with eight VMIDs, 5 among them), in the same assignment as the ADSP's.
+- mothership,manual-boot on a PAS node: no automatic start (a bring-up under test is started by hand).
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -1730,6 +1730,7 @@
+  * qcom_q6v5_pas only starts the ADSP at EL2 with it).
+  */
+ #define QCOM_SCM_EL2_VMID_ADSP		6
++#define QCOM_SCM_EL2_VMID_SLPI		5
+ #define QCOM_SCM_EL2_ASSIGN_FID		0xc2000c16	/* SIP, MP_ASSIGN */
+ #define QCOM_SCM_EL2_ASSIGN_ARGINFO	0x1117
+ 
+@@ -1742,9 +1743,11 @@
+ 	struct resource cmd;
+ 	dma_addr_t pa;
+ 	void *buf;
+-	int ret;
++	int ret, n = 1;
++	bool adsp = of_property_read_bool(dev->of_node, "mothership,el2-cmdb-share-adsp");
++	bool slpi = of_property_read_bool(dev->of_node, "mothership,el2-cmdb-share-slpi");
+ 
+-	if (!is_kernel_in_hyp_mode() || !of_property_read_bool(dev->of_node, "mothership,el2-cmdb-share-adsp"))
++	if (!is_kernel_in_hyp_mode() || !(adsp || slpi))
+ 		return;
+ 	node = of_find_compatible_node(NULL, NULL, "qcom,cmd-db");
+ 	if (!node) {
+@@ -1764,24 +1767,33 @@
+ 	src = buf;
+ 	region = buf + 64;
+ 	dest = buf + 128;
+-	extra = buf + 192;
++	extra = buf + 256;
+ 	src[0] = cpu_to_le32(QCOM_SCM_VMID_HLOS);
+ 	region[0] = cpu_to_le64(cmd.start);
+ 	region[1] = cpu_to_le64(resource_size(&cmd));
++	/* destination entries are 24 bytes: VMID, permission, context */
+ 	dest[0] = cpu_to_le32(QCOM_SCM_VMID_HLOS);
+ 	dest[1] = cpu_to_le32(QCOM_SCM_PERM_READ);
+-	dest[6] = cpu_to_le32(QCOM_SCM_EL2_VMID_ADSP);
+-	dest[7] = cpu_to_le32(QCOM_SCM_PERM_READ);
++	if (adsp) {
++		dest[6 * n] = cpu_to_le32(QCOM_SCM_EL2_VMID_ADSP);
++		dest[6 * n + 1] = cpu_to_le32(QCOM_SCM_PERM_READ);
++		n++;
++	}
++	if (slpi) {
++		dest[6 * n] = cpu_to_le32(QCOM_SCM_EL2_VMID_SLPI);
++		dest[6 * n + 1] = cpu_to_le32(QCOM_SCM_PERM_READ);
++		n++;
++	}
+ 	extra[0] = cpu_to_le64(4);
+ 	extra[1] = cpu_to_le64(pa + 128);
+-	extra[2] = cpu_to_le64(48);
++	extra[2] = cpu_to_le64(24 * n);
+ 	wmb();
+-	arm_smccc_smc(QCOM_SCM_EL2_ASSIGN_FID, QCOM_SCM_EL2_ASSIGN_ARGINFO, pa + 64, 16, pa, pa + 192, 0,
++	arm_smccc_smc(QCOM_SCM_EL2_ASSIGN_FID, QCOM_SCM_EL2_ASSIGN_ARGINFO, pa + 64, 16, pa, pa + 256, 0,
+ 		      QCOM_SCM_VMID_HLOS, &result);
+ 	if (result.a0 || result.a1)
+-		dev_err(dev, "CMD-DB share with the ADSP failed (%#lx %#lx)\n", result.a0, result.a1);
++		dev_err(dev, "CMD-DB share failed (%#lx %#lx)\n", result.a0, result.a1);
+ 	else
+-		dev_info(dev, "CMD-DB shared read-only with the ADSP\n");
++		dev_info(dev, "CMD-DB shared read-only with%s%s\n", adsp ? " the ADSP" : "", slpi ? " the SLPI" : "");
+ 	dma_free_coherent(dev, PAGE_SIZE, buf, pa);
+ }
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -396,6 +396,7 @@
+ 	{ .compatible = "qcom,sm8250-mdss" },
+ 	/* mothershipOS: EL2 without QHEE, the LPASS Q6 (SID 0x1800) fetches through this SMMU */
+ 	{ .compatible = "qcom,sm8250-adsp-pas" },
++	{ .compatible = "qcom,sm8250-slpi-pas" },
+ 	{ .compatible = "qcom,x1e80100-mdss" },
+ 	{ }
+ };
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -69,17 +69,17 @@
+  * A running Q6 without QHEE's other duties resets the SoC (blocked SID 0x1800 fetches, CMD-DB access
+  * violation). Only start it when the DT provides both, so an older boot image just times out instead.
+  */
+-static bool nio_lpass_prerequisites(struct device *dev)
++static bool nio_q6_prerequisites(struct device *dev, const char *cmdb_share)
+ {
+ 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+ 	struct device_node *scm = of_find_node_by_path("/firmware/scm");
+-	bool cmdb = scm && of_property_read_bool(scm, "mothership,el2-cmdb-share-adsp");
++	bool cmdb = scm && of_property_read_bool(scm, cmdb_share);
+ 
+ 	of_node_put(scm);
+ 	if (domain && domain->type == IOMMU_DOMAIN_IDENTITY && cmdb)
+ 		return true;
+-	dev_warn(dev, "nio lpass: not starting Q6 (identity SMMU %d, CMD-DB share %d)\n",
+-		 domain && domain->type == IOMMU_DOMAIN_IDENTITY, cmdb);
++	dev_warn(dev, "nio: not starting Q6 (identity SMMU %d, %s %d)\n",
++		 domain && domain->type == IOMMU_DOMAIN_IDENTITY, cmdb_share, cmdb);
+ 	return false;
+ }
+ 
+@@ -149,6 +149,171 @@
+ 	return ret;
+ }
+ 
++/*
++ * The SLPI (sensor Q6, pas 12): QHEE's subsystem entry 12 runs ClockSetup(6), sets the boot vector, clears the SSC
++ * efuse override, calls RESTORE_SEC_CFG(0x1c) and runs ClockEnable(6). Ported from an MMIO trace of the stock QHEE
++ * (bring_up 0x800512b4, ClockSetup 0x80063eb8 case 6, ClockEnable 0x80064b7c). Its Q6 fetches as SIDs 0x540/0x20
++ * and 0x56b (QHEE's apps SMMU context for VMID 5) and reads CMD-DB (shared with VMID 5 like the ADSP's).
++ */
++#define NIO_SSC_Q6SS		0x02400000
++#define NIO_SSC			0x02b00000
++#define NIO_GCC_SSC		0x00163000
++#define NIO_SSC_SEQ0		0x0c240000
++#define NIO_SSC_SEQ1		0x0c2d1000
++#define NIO_SSC_SEC_CFG_ID	0x1c
++
++static bool nio_slpi_clock_setup_done;
++/* the Q6 was released by nio_slpi_bring_up: it must be torn down before TZ shuts the subsystem down */
++static bool nio_slpi_running;
++
++/*
++ * QHEE's tear_down for entry 12 (0x800513a0 -> 0x80064d20 case 6), run before PAS shutdown: halt the Q6's AXI port
++ * (TCSR), then pulse the SSC resets. Without it a restart (crash recovery) of the SLPI resets the SoC.
++ */
++static void nio_slpi_tear_down(struct device *dev)
++{
++	void __iomem *halt, *gcc, *seq0, *seq1, *pdc;
++	u32 v;
++	int ret;
++
++	halt = ioremap(0x01f66000, 0x10);
++	gcc = ioremap(NIO_GCC_SSC, 0x100);
++	seq0 = ioremap(NIO_SSC_SEQ0, 0x10);
++	seq1 = ioremap(NIO_SSC_SEQ1, 0x4);
++	pdc = ioremap(0x0b5e1000, 0x4);
++	if (!halt || !gcc || !seq0 || !seq1 || !pdc)
++		goto out;
++
++	writel(1, halt);				/* AXI halt request */
++	ret = readl_poll_timeout(halt + 0x4, v, v & BIT(0), 5, 1000000);
++	if (!ret)
++		readl(halt + 0x8);
++	nio_rmw(seq0 + 0x8, ~0u, BIT(31));
++	nio_rmw(pdc, 0xfff, 0x8);
++	readl(gcc + 0x20);
++	writel(1, gcc + 0x20);
++	dsb(sy);
++	udelay(200);
++	writel(0, halt);
++	nio_rmw(pdc, 0xff7, 0);
++	nio_rmw(pdc, 0xfff, 0x8);
++	writel(1, seq1);
++	udelay(200);
++	mdelay(10);
++	nio_rmw(pdc, 0xff7, 0);
++	writel(0, seq1);
++	udelay(200);
++	readl(gcc + 0x20);
++	writel(0, gcc + 0x20);
++	dsb(sy);
++	udelay(200);
++	dev_info(dev, "nio slpi: torn down (halt ack %d)\n", !ret);
++out:
++	if (pdc) iounmap(pdc);
++	if (seq1) iounmap(seq1);
++	if (seq0) iounmap(seq0);
++	if (gcc) iounmap(gcc);
++	if (halt) iounmap(halt);
++	nio_slpi_running = false;
++}
++
++static int nio_slpi_bring_up(struct device *dev, phys_addr_t boot)
++{
++	void __iomem *q6ss, *ssc, *gcc, *seq0, *seq1;
++	u32 saved, v;
++	int ret = -ENOMEM;
++
++	q6ss = ioremap(NIO_SSC_Q6SS, 0x1000);
++	ssc = ioremap(NIO_SSC, 0x20000);
++	gcc = ioremap(NIO_GCC_SSC, 0x100);
++	seq0 = ioremap(NIO_SSC_SEQ0, 0x10);
++	seq1 = ioremap(NIO_SSC_SEQ1, 0x4);
++	if (!q6ss || !ssc || !gcc || !seq0 || !seq1)
++		goto out;
++
++	/* QHEE ClockSetup(SSC) */
++	ret = nio_cbcr_on(gcc + 0x8, 0x80107ff6);
++	if (!ret)
++		ret = nio_cbcr_on(gcc + 0x4, 0x80100004);
++	if (!ret)
++		ret = nio_cbcr_on(gcc + 0xc, 0x80100004);
++	if (!ret)
++		ret = nio_cbcr_on(gcc + 0x10, 0x80100004);
++	if (ret) { dev_err(dev, "nio slpi: GCC clocks: %d\n", ret); goto out; }
++	nio_rmw(gcc + 0x8, 0x80107ff5, 0);
++	ret = nio_cbcr_on(ssc + 0x19018, 0x80000006);
++	if (!ret)
++		ret = nio_cbcr_on(ssc + 0x1901c, 0x80000006);
++	if (ret) { dev_err(dev, "nio slpi: SSC clocks: %d\n", ret); goto out; }
++	dsb(sy);
++	saved = readl(q6ss + 0x18) & 0xffff0002;
++	writel(0x0018007d, seq0 + 0x8);
++	if (!nio_slpi_clock_setup_done) {
++		if (!saved) {
++			readl(gcc + 0x20);
++			writel(1, gcc + 0x20);
++			udelay(200);
++			readl(gcc + 0x20);
++			writel(0, gcc + 0x20);
++			udelay(200);
++		}
++		writel(1, seq1);
++		udelay(200);
++		writel(0, seq1);
++		udelay(200);
++	}
++	ret = nio_cbcr_on(ssc + 0x19018, 0x80000006);
++	if (!ret)
++		ret = nio_cbcr_on(ssc + 0x1901c, 0x80000006);
++	if (ret) { dev_err(dev, "nio slpi: SSC clocks again: %d\n", ret); goto out; }
++	nio_rmw(q6ss + 0x38, 0x80000000, BIT(0));	/* XO_CBCR */
++	nio_rmw(q6ss + 0x3c, 0x80000000, BIT(0));	/* SLEEP_CBCR */
++	nio_rmw(q6ss + 0x20, 0x80000000, BIT(0));	/* CORE_CBCR */
++	writel(saved, q6ss + 0x18);
++	dsb(sy);
++	udelay(10);
++	if (saved) {
++		nio_rmw(ssc + 0x1a004, 0x80007ff4, BIT(0));
++		nio_rmw(ssc + 0x1a00c, 0x80000004, BIT(0));
++	}
++	nio_rmw(ssc + 0x5014, 0x3, 0x4);
++	nio_rmw(ssc + 0x5018, 0x3, 0x4);
++	nio_rmw(ssc + 0x5020, 0x3, 0x4);
++	if (readl_poll_timeout_atomic(ssc + 0x5020, v, v & BIT(0), 1, 1000))
++		dev_dbg(dev, "nio slpi: memory power status %#x\n", v);
++	nio_rmw(q6ss + 0x1c, 0x2, 0);			/* out of reset */
++	nio_rmw(q6ss + 0x1c, 0x1, 0);
++	dsb(sy);
++	nio_rmw(ssc + 0x1f01c, 0x80000001, 0x4);
++	nio_rmw(ssc + 0x1f020, 0x80000003, 0x4);
++	readl(ssc + 0x1f000);
++	writel(0, ssc + 0x1f000);
++	nio_rmw(gcc + 0x8, 0x80107ff5, BIT(1));
++	nio_slpi_clock_setup_done = true;
++
++	/* boot vector: RST_EVB[27:4] = boot[31:8]; select it in the SSC efuse override */
++	nio_rmw(q6ss + 0x10, (u32)~GENMASK(27, 4), ((u32)boot >> 8) << 4);
++	nio_rmw(ssc + 0xb000, (u32)~BIT(0), 0);
++	dsb(sy);
++	ret = qcom_scm_restore_sec_cfg(NIO_SSC_SEC_CFG_ID, 0);
++	if (ret) { dev_err(dev, "nio slpi: restore sec cfg: %d\n", ret); goto out; }
++
++	/* QHEE ClockEnable(SSC): CORE_START, BOOT_CMD, wait for BOOT_STATUS */
++	readl(q6ss + 0x400);
++	writel(1, q6ss + 0x400);
++	writel(1, q6ss + 0x404);
++	ret = readl_poll_timeout(q6ss + 0x408, v, v & BIT(0), 5, 1000000);
++	dev_info(dev, "nio slpi: boot %pa evb=%#x status=%#x saved18=%#x ret=%d\n",
++		 &boot, readl(q6ss + 0x10), v, saved, ret);
++out:
++	if (seq1) iounmap(seq1);
++	if (seq0) iounmap(seq0);
++	if (gcc) iounmap(gcc);
++	if (ssc) iounmap(ssc);
++	if (q6ss) iounmap(q6ss);
++	return ret;
++}
++
+ #define QCOM_PAS_DECRYPT_SHUTDOWN_DELAY_MS	100
+ 
+ #define MAX_ASSIGN_COUNT 3
+@@ -442,8 +607,19 @@
+ 		goto release_pas_metadata;
+ 	}
+ 
++	if (is_kernel_in_hyp_mode() && pas->pas_id == 12 &&
++	    nio_q6_prerequisites(pas->dev, "mothership,el2-cmdb-share-slpi")) {
++		nio_slpi_running = true;
++		ret = nio_slpi_bring_up(pas->dev, pas->mem_phys);
++		if (ret) {
++			nio_slpi_tear_down(pas->dev);
++			qcom_scm_pas_shutdown(pas->pas_id);
++			goto release_pas_metadata;
++		}
++	}
++
+ 	if (is_kernel_in_hyp_mode() && pas->pas_id == 1 &&
+-	    nio_lpass_prerequisites(pas->dev)) {
++	    nio_q6_prerequisites(pas->dev, "mothership,el2-cmdb-share-adsp")) {
+ 		/* the image is loaded at mem_phys; mem_reloc is its link address (not relocated) */
+ 		ret = nio_lpass_bring_up(pas->dev, pas->mem_phys);
+ 		if (ret) {
+@@ -455,6 +631,8 @@
+ 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
+ 	if (ret == -ETIMEDOUT) {
+ 		dev_err(pas->dev, "start timed out\n");
++		if (pas->pas_id == 12 && nio_slpi_running)
++			nio_slpi_tear_down(pas->dev);
+ 		qcom_scm_pas_shutdown(pas->pas_id);
+ 		goto release_pas_metadata;
+ 	}
+@@ -516,6 +694,8 @@
+ 	if (ret == -ETIMEDOUT)
+ 		dev_err(pas->dev, "timed out on wait\n");
+ 
++	if (pas->pas_id == 12 && nio_slpi_running)
++		nio_slpi_tear_down(pas->dev);
+ 	ret = qcom_scm_pas_shutdown(pas->pas_id);
+ 	if (ret && pas->decrypt_shutdown)
+ 		ret = qcom_pas_shutdown_poll_decrypt(pas);
+@@ -844,6 +1024,9 @@
+ 	}
+ 
+ 	rproc->auto_boot = desc->auto_boot;
++	/* mothershipOS: a subsystem brought up without QHEE can be started by hand while it is being tested */
++	if (of_property_read_bool(pdev->dev.of_node, "mothership,manual-boot"))
++		rproc->auto_boot = false;
+ 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+ 
+ 	pas = rproc->priv;

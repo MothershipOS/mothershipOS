@@ -1,0 +1,38 @@
+mothershipOS (nio): sm8250 turns the MI2S bit clock off in shutdown. startup() enables the MI2S IBIT clock through
+the AFE and nothing disabled it: after the first speaker playback (TERTIARY_MI2S) the clock kept running in the
+DSP, the ADSP never slept again and the SoC could not reach system sleep (qcom_stats adsp count frozen; without a
+playback it kept counting). Disable it with a 0 Hz request in shutdown, as sdm845 does.
+
+---
+diff -Nru a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+--- a/sound/soc/qcom/sm8250.c	2026-11-23 19:37:49.505134813 +0100
++++ b/sound/soc/qcom/sm8250.c	2026-11-23 19:37:49.519362027 +0100
+@@ -129,6 +129,28 @@
+ 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+ 	struct sdw_stream_runtime *sruntime = qcom_snd_sdw_get_stream(substream);
+ 
++	/*
++	 * The MI2S bit clock startup() enabled in the DSP (sdm845 does the
++	 * same). Left running, the ADSP never slept after the first playback
++	 * and the SoC never reached system sleep.
++	 */
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
++				       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	case SECONDARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT,
++				       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	case TERTIARY_MI2S_RX:
++		snd_soc_dai_set_sysclk(cpu_dai, Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT,
++				       0, SNDRV_PCM_STREAM_PLAYBACK);
++		break;
++	default:
++		break;
++	}
++
+ 	data->sruntime[cpu_dai->id] = NULL;
+ 	sdw_release_stream(sruntime);
+ }

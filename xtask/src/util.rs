@@ -11,23 +11,34 @@ pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
-/// The port built when `MSHIP_PORT` names none.
-pub const DEFAULT_PORT: &str = "motorola_nio";
+/// The device built when `MSHIP_PORT` names none.
+pub const DEFAULT_PORT: &str = "nio";
 
-/// The phone port's repository name: `MSHIP_PORT` (e.g. `xiaomi_polaris`), else the nio.
+/// The device (its folder in devices/): `MSHIP_PORT` (e.g. `polaris`; its repository's name, `xiaomi_polaris`, works
+/// too), else the nio.
 pub fn port_name() -> String {
-    std::env::var("MSHIP_PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PORT.into())
+    let name = std::env::var("MSHIP_PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PORT.into());
+    match name.as_str() {
+        "motorola_nio" => "nio".into(),
+        "xiaomi_polaris" => "polaris".into(),
+        _ => name,
+    }
 }
 
-/// The phone port, next to mothershipOS (its own repository): kernel, device tree, boot chain, firmware, rootfs
+/// The device's folder (a submodule, its own repository): kernel options, device tree, boot chain, firmware, rootfs
 pub fn port() -> PathBuf {
-    root().parent().unwrap().join(port_name())
+    root().join("devices").join(port_name())
+}
+
+/// The kernel every device is built from: the pinned source, the patch series, the shared options
+pub fn kernel_dir() -> PathBuf {
+    root().join("kernel")
 }
 
 /// The port's description (`port.json`: the names of its kernel fragment, boot image and firmware; docs/ports.md).
 pub fn port_conf() -> Result<serde_json::Value> {
     let p = port().join("port.json");
-    let text = std::fs::read_to_string(&p).with_context(|| format!("{}: not a mothershipOS port (MSHIP_PORT={})", p.display(), port_name()))?;
+    let text = std::fs::read_to_string(&p).with_context(|| format!("{}: no such device, or its submodule isn't checked out: git submodule update --init (MSHIP_PORT={})", p.display(), port_name()))?;
     serde_json::from_str(&text).with_context(|| p.display().to_string())
 }
 

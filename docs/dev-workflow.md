@@ -1,7 +1,8 @@
 # Development workflow
 
-Cargo and `cargo xtask` run in `mothershipOS/`; the port (`../motorola_nio`) and the VMs (`../pixelOS_16_VM`,
-`../ubuntu_26.04_desktop_VM`) are found next to it. arm64 builds are cross-compiled on the PC or a build machine,
+Cargo and `cargo xtask` run in `mothershipOS/`; the port is its submodule in `devices/` (`devices/nio`;
+`git submodule update --init` fetches it), and the VMs (`../pixelOS_16_VM`, `../ubuntu_26.04_desktop_VM`) are found
+next to it. arm64 builds are cross-compiled on the PC or a build machine,
 never emulated.
 
 ## Tools
@@ -16,18 +17,18 @@ never emulated.
 - USB-NCM: phone `10.42.0.2`, PC `10.42.0.1` (NetworkManager profile `mothership-usb`). `ssh root@10.42.0.2`
   works (key auth). `telnetd` on :2323 serves `mship-dev sh`.
 - `mship-dev sh 'cmd' [timeout]` runs a shell command on the phone and mirrors it into the UART monitor log
-  (`motorola_nio/tools/uart/live.log`, override with `NSH_LIVE_LOG`). It mangles long multi-line commands and
+  (`devices/nio/tools/uart/live.log`, override with `NSH_LIVE_LOG`). It mangles long multi-line commands and
   heredocs: for anything longer, serve a script over HTTP from 10.42.0.1 and run it with `wget` on the phone.
 - The phone has no internet until Wi-Fi is up. `mship-dev proxy` is an HTTP/HTTPS proxy on 10.42.0.1:3128 for apt.
   Set the clock after boot (`date -u -s …`) before apt, unless `mship-timesync` has run.
 - `mship-dev uart` is the debug UART monitor, `mship-dev console` the diagnostic initramfs shell over USB ACM.
 
 ## Kernel, DT, initramfs (nio)
-- `cargo xtask host-kernel` builds the kernel and modules (the pinned LTS from
-  `motorola_nio/kernel/sources.lock.json` + `motorola_nio/kernel/patches`, config fragment `nio-host.config`),
-  `cargo xtask initramfs` the initramfs (mship-init, busybox, early firmware), `cargo xtask boot-image` (or `fit`)
-  the FIT (`motorola_nio/boot/nio-el2.its`: kernel + DTB + initramfs) in `target/boot/nio-el2.itb`. Other phones:
-  `MSHIP_PORT=<port>` ([ports](ports.md)).
+- `cargo xtask host-kernel` builds the kernel and modules (the pinned LTS from `kernel/sources.lock.json` +
+  `kernel/patches`, options `kernel/configs/common.config` + `devices/nio/kernel/configs/nio-host.config`;
+  [kernel/](../kernel/README.md)), `cargo xtask initramfs` the initramfs (mship-init, busybox, early firmware), `cargo xtask boot-image` (or `fit`)
+  the FIT (`devices/nio/boot/nio-el2.its`: kernel + DTB + initramfs) in `target/boot/nio-el2.itb`. Other phones:
+  `MSHIP_PORT=<device>` ([ports](ports.md)).
 - `mship-dev deploy [image]` writes it to the boot partition (device.json boot.partition: the nio's boot_b) from the running phone, verifies it and reboots
   (`--no-reboot` to skip that). On the phone itself: `mship-system boot-image <fit> [--reboot]`.
 - u-boot (hyp_b) is written over EDL: `mship-dev edl --program …` (the port's
@@ -49,7 +50,7 @@ tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/do
 - Slot A is untouched stock Android (fallback). Slot B is the development slot: writing **boot_b** (FIT) and
   **hyp_b** (u-boot) is a routine development step and needs no approval each time. Secure boot is not enforced
   on this unit. A FIT or u-boot that doesn't boot means EDL recovery: `mship-dev edl` with the recovery set in
-  `motorola_nio/unbrick/` (loader + stock hyp; known-good FIT `motorola_nio/boot/nio-el2-known-good.itb`).
+  `devices/nio/unbrick/` (loader + stock hyp; known-good FIT `devices/nio/boot/nio-el2-known-good.itb`).
 - Writing or wiping any other partition (slot A, modem/EFS, persist, userdata, GPT) needs explicit approval from
   the user. RAM boots and reboots are fine.
 - Back up before risky work: `mship-dev backup partition|chunked|firmware` (to a NAS: `--nas` or `MSHIP_NAS`);
@@ -57,7 +58,7 @@ tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/do
 - Never put FIT load addresses inside DT `no-map` reserved ranges (bus stall → watchdog).
 - Never read Q6/LPASS MMIO directly from userspace: it resets the SoC.
 - The speaker amp only leaves -36 dB on the protected route (Awinic SKT in the ADSP with V/I feedback); never
-  give it full gain on a path that can run without that protection (`motorola_nio/docs/audio.md`).
+  give it full gain on a path that can run without that protection (`devices/nio/docs/audio.md`).
 - An oops in a system-wq work item can wedge that CPU's pool (UFS I/O hangs). `echo 0 >
   /sys/devices/system/cpu/cpuN/online` with N from the oops unsticks it.
 

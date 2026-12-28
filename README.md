@@ -27,14 +27,14 @@ is supported once and runs every VM.
 ## Three kinds of repositories
 | Part | What it holds | Repositories |
 |---|---|---|
-| **mothershipOS** (this) | the host OS and the contracts: `crates/`, `host/`, `dist/`, `docs/` | `mothershipOS/` |
-| **Ports** | one phone each: kernel config and patches, device tree, boot chain, firmware manifests, its rootfs files, bring-up notes | `motorola_nio/` (Motorola nio), `xiaomi_polaris/` (Xiaomi Mi MIX 2S, prepared; [ports](docs/ports.md)) |
+| **mothershipOS** (this) | the host OS, the contracts and the one kernel source: `crates/`, `host/`, `dist/`, `kernel/`, `docs/` | `mothershipOS/` |
+| **Ports** | one phone each: its kernel options, device tree, boot chain, firmware manifests, its rootfs files, bring-up notes; submodules in `devices/` | `devices/nio/` (`motorola_nio`, Motorola nio), `devices/polaris/` (`xiaomi_polaris`, Xiaomi Mi MIX 2S, prepared; [ports](docs/ports.md)) |
 | **VMs** | one distributable guest each: its manifest, its build, its package; mothershipOS installs it on the phone ([VM packages](docs/vm-packages.md)) | `pixelOS_16_VM/`, `ubuntu_26.04_desktop_VM/` |
 
 mothershipOS builds no VM: `mship-system vm-install <repository | package>` installs one on the phone, building it
 there from its repository or unpacking a prebuilt package, e.g. from a [VM store](https://github.com/MothershipOS/vmstore).
-mothershipOS's build (`cargo xtask`) finds the port next
-to it.
+mothershipOS's build (`cargo xtask`) finds the ports in
+`devices/` (`git submodule update --init` fetches them).
 
 **A new phone** connects its hardware to the mothership: write a port that gives mothershipOS a Linux at EL2 with KVM
 and drivers for its hardware, and it can run every VM. **A new VM** uses the contracts and runs on every port.
@@ -86,11 +86,14 @@ project is a working reference. Prefer its contracts over device-specific shortc
 | `host/` | host pieces built from other projects: the GPU stack with crosvm and virtio-media patches (`gpu/`), sway's DRM lease patch (`sway/`), VM sound (`vm-sound/`) |
 | `dist/` | files installed on the host (systemd units, sway session, configs) |
 | `docs/` | design, contracts, platforms, compatibility, dev workflow |
+| `devices/` | the ports, one submodule per phone |
+| `kernel/` | the kernel source every phone is built from: pinned LTS, patches, shared options, out-of-tree modules ([kernel/README](kernel/README.md)) |
+| `yocto/` | complete read-only images from source ([yocto/README](yocto/README.md)) |
 | `guest/` | the guest side of the contracts, as source the VMs build in: guest drivers (`mship_wifi`, `virtio_media`, VA-API) ([guest/README](guest/README.md)) |
 | `tests/` | contract and manifest compatibility fixtures |
 
-Next to it: [`../motorola_nio/`](https://github.com/MothershipOS/motorola_nio/blob/main/README.md) (the Motorola nio port; reference tools in `archive/`:
-prototypes, QHEE analysis), and the VMs [`../pixelOS_16_VM/`](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/README.md) (Android 16)
+In it: [`devices/nio/`](https://github.com/MothershipOS/motorola_nio/blob/main/README.md) (the Motorola nio port; reference tools in `archive/`:
+prototypes, QHEE analysis). Next to it: the VMs [`../pixelOS_16_VM/`](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/README.md) (Android 16)
 and [`../ubuntu_26.04_desktop_VM/`](https://github.com/MothershipOS/ubuntu_26.04_desktop_VM/blob/main/README.md) (Ubuntu 26.04 desktop).
 
 Not tracked: kernel sources and build outputs, firmware blobs, boot images. Proprietary firmware is listed by
