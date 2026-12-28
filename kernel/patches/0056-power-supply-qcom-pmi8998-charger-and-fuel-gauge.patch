@@ -71,10 +71,10 @@ index e92b77a..2c9ee5f 100644
  obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 diff --git a/drivers/power/supply/qcom_pmi8998_battery.c b/drivers/power/supply/qcom_pmi8998_battery.c
 new file mode 100644
-index 0000000..2c25f06
+index 0000000..26d5ba1
 --- /dev/null
 +++ b/drivers/power/supply/qcom_pmi8998_battery.c
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,857 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm PMI8998 battery: SMB2 charger + FG gen3 fuel gauge (mothershipOS / Xiaomi polaris).
@@ -930,6 +930,7 @@ index 0000000..2c25f06
 +
 +MODULE_DESCRIPTION("Qualcomm PMI8998 charger and fuel gauge");
 +MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_CONSUMER");
 +MODULE_SOFTDEP("pre: qcom_spmi_rradc");
 diff --git a/drivers/power/supply/qcom_pmi8998_policy.h b/drivers/power/supply/qcom_pmi8998_policy.h
 new file mode 100644

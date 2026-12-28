@@ -41,10 +41,10 @@ index f3c0d10..e92b77a 100644
  obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
 diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
 new file mode 100644
-index 0000000..88ead98
+index 0000000..129307a
 --- /dev/null
 +++ b/drivers/power/supply/qcom_pm8150b_charger.c
-@@ -0,0 +1,1050 @@
+@@ -0,0 +1,1051 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm PM8150B SMB5 charger + FG gen4 fuel gauge (mothershipOS / Motorola nio).
@@ -1095,3 +1095,4 @@ index 0000000..88ead98
 +
 +MODULE_DESCRIPTION("Qualcomm PM8150B SMB5 charger and FG gen4 fuel gauge");
 +MODULE_LICENSE("GPL");
++MODULE_IMPORT_NS("IIO_CONSUMER");
