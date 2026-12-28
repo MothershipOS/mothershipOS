@@ -34,5 +34,6 @@ pub fn fade_in() -> Res<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    backlight::fade(backlight::saved(), 600).map_err(|e| format!("backlight: {e}"))
+    // the compositor stopped while the screen was off: its new session starts with it on
+    backlight::unblank_dark().and_then(|_| backlight::fade(backlight::saved(), 600)).map_err(|e| format!("backlight: {e}"))
 }

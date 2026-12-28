@@ -1,0 +1,16 @@
+[package]
+name = "mship-check"
+description = "mothershipOS self check: is everything there to install and run VMs and to give them hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mship-core.workspace = true
+mship-host = { path = "../mship-host" }
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+proc-macro2 = { version = "1", features = ["span-locations"] }

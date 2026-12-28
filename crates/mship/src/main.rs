@@ -1,8 +1,7 @@
 //! mship: the mothershipOS command line. Everything goes through mothershipd (root, or the session user mship);
 //! results are printed as JSON.
 //!
-//! Bound in the session: the power key runs `mship screen toggle`, and sway starts
-//! `mship idle` (swayidle with the screen timeout, Settings › Display).
+//! Run in the session: sway starts `mship idle` (swayidle with the screen timeout, Settings › Display).
 
 use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
@@ -23,6 +22,9 @@ struct Cli {
 enum Cmd {
     /// mothershipd's release and topics
     Hello,
+    /// self check: is everything there to install and run VMs and to give them hardware (JSON; exit code 1 when
+    /// something blocks)
+    Check,
     /// host status (Wi-Fi, CPU, battery, SSH)
     Status,
     /// VMs
@@ -150,10 +152,11 @@ fn run(cmd: Cmd) -> Result<Value, String> {
         }
         Cmd::Hello => Op::Hello,
         Cmd::Status => return host_status(),
+        Cmd::Check => return check().map(|r| serde_json::to_value(r).unwrap_or_default()),
         Cmd::Vm { cmd } => match cmd {
             VmCmd::List => Op::VmList,
             VmCmd::Start { vm } => Op::VmStart { vm },
-            VmCmd::Stop { vm } => Op::VmStop { vm },
+            VmCmd::Stop { vm } => return stop_vm(vm),
             VmCmd::Show { vm } => Op::VmShow { vm },
             VmCmd::Sleep { vm } => Op::VmSleep { vm },
             VmCmd::Wake { vm } => Op::VmWake { vm },
@@ -196,6 +199,42 @@ fn run(cmd: Cmd) -> Result<Value, String> {
     mship_core::client::call(op).map_err(|e| e.to_string())
 }
 
+/// Stop a VM, wait for it, and say how it ended: only a guest that shut itself down is a success.
+fn stop_vm(vm: String) -> Result<Value, String> {
+    let call = |op| mship_core::client::call(op).map_err(|e| e.to_string());
+    call(Op::VmStop { vm: vm.clone() })?;
+    let name = vm.trim_end_matches('/').rsplit('/').next().unwrap_or(&vm).to_string();
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let list: mship_core::api::VmList = serde_json::from_value(call(Op::VmList)?).map_err(|e| e.to_string())?;
+        let Some(v) = list.vms.into_iter().find(|v| v.vm == name) else { return Err(format!("{name}: no such VM")) };
+        if v.busy.is_some() {
+            continue;
+        }
+        return match v.last_stop.as_deref() {
+            Some("clean") => {
+                println!("{name}: shut down");
+                Ok(Value::Null)
+            }
+            Some("unplugged") => Err(format!("{name}: did not shut down, its plug was pulled (unsaved data is lost)")),
+            Some("killed") => Err(format!("{name}: did not shut down and was killed (unsaved data is lost)")),
+            _ => Err(format!("{name}: stop failed (journalctl -u mothershipd)")),
+        };
+    }
+    Err(format!("{name}: still stopping"))
+}
+
+/// mothershipd's self check (it is root: it sees everything); without mothershipd this process looks itself.
+fn check() -> Result<mship_core::check::Report, String> {
+    match mship_core::client::call(Op::CheckRun) {
+        Ok(v) => serde_json::from_value(v).map_err(|e| e.to_string()),
+        Err(e) => {
+            eprintln!("mship: mothershipd: {e}; checking without it");
+            Ok(mship_check::run())
+        }
+    }
+}
+
 /// The host topic's current data (the daemon pushes it on subscribe).
 fn host_status() -> Result<Value, String> {
     let err = |e: ClientError| e.to_string();
@@ -205,11 +244,14 @@ fn host_status() -> Result<Value, String> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse().cmd) {
+    let cmd = Cli::parse().cmd;
+    let checking = matches!(cmd, Cmd::Check);
+    match run(cmd) {
         Ok(Value::Null) => ExitCode::SUCCESS,
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
-            ExitCode::SUCCESS
+            let blocked = checking && v["items"].as_array().is_some_and(|i| i.iter().any(|i| i["blocks"] == true));
+            if blocked { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Err(e) => {
             eprintln!("mship: {e}");

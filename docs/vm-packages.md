@@ -41,7 +41,8 @@ A directory (or an archive of one) with:
   "id": "pixelos",
   "version": "16.0.0",
   "keep": ["disk.img"],
-  "install": "pixelos-install"
+  "install": "pixelos-install",
+  "host_programs": ["resize.f2fs"]
 }
 ```
 
@@ -52,13 +53,17 @@ A directory (or an archive of one) with:
 | `keep` | paths an update leaves as they are when the VM already has them: the user's disk, a used seed. Everything else the package has replaces the installed copy; files the package does not have (logs, runtime state) stay |
 | `install` | optional: a program in the package that finishes the install in the VM's directory: `<install> install` the first time, `<install> update` after an update (PixelOS: makes the disk from its images, or writes the new images into an installed disk keeping the user's data) |
 
+| `host_programs` | optional: the programs the build and the install step run on the phone, by name (coreutils and `sh` need no mention). They are looked for before anything is built or changed; one that is missing stops the install with its name and its Ubuntu package. The store's `info.txt` can carry the same list: the phone then says so before the download. Without it nothing is refused: what the phone lacks of the programs below is printed, and named again if the build or the install step fails |
+
 ## The repository's build
 A repository that can be built on the phone has an executable `mothership-build` at its root:
 `mothership-build <out dir>` makes the package in `<out dir>`. It runs in the clone, as the session user, with a
 small environment: `PATH`, `HOME`, `MSHIP_RELEASE` (the installing release), `MSHIP_VM_SSH_KEY` (the host's public
 key for ssh into VMs, to authorize in the guest), `MSHIP_UPDATE=1` when the VM is installed already (the build may
 then leave out what its package keeps) and every `MSHIP_*` setting of the caller (e.g. `MSHIP_VM_DISK`).
-It can count on a POSIX shell with coreutils, `tar` (gzip, xz), `curl` or `wget`, `git` and `python3`. What it
+Both steps can count on a POSIX shell with coreutils, `awk`, `grep`, `sed`, `tar` (gzip, xz), `curl`, `git`, `python3`,
+`resize.f2fs`, `e2fsck`, `resize2fs` and `debugfs` (`PROMISED` in `crates/mship-core/src/programs.rs`; the phone's self
+check covers them). What it
 needs from the network it downloads itself; what needs a PC (a kernel, packages) it takes from its own repository's
 releases.
 

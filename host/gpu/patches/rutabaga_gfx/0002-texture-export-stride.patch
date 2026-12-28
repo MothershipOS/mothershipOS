@@ -1,0 +1,43 @@
+Patch rutabaga_gfx 0.1.80 (crates.io copy): the true stride of an exported texture.
+
+A 2D resource (the guest's boot splash and console) is a GL texture of the host, exported as a dmabuf. Its stride was
+taken as width * bytes per pixel, but the driver pads the pitch: with a width that isn't aligned already (the Mi MIX 2S's
+1080 on the Adreno 630, a UBWC texture) the display's importer refuses the buffer (eglCreateImage fails). Take the
+stride and offset the export returns.
+
+--- a/src/virgl_renderer.rs	2026-12-28 15:27:10.686875820 +0100
++++ b/src/virgl_renderer.rs	2026-12-28 15:27:10.698278657 +0100
+@@ -657,11 +657,20 @@
+             if ret_info == 0 {
+                 // Successfully got info_ext, now try to get the FD.
+                 let mut fd = -1;
++                let mut stride = 0;
++                let mut offset = 0;
+ 
+                 // SAFETY: virglrenderer is initialized; tex_id is from valid resource.
+                 // fd is written by the call and remains owned by the caller.
+-                let ret_fd =
+-                    unsafe { virgl_renderer_get_fd_for_texture(info_ext.base.tex_id, &mut fd) };
++                // mothershipOS: with the exported image's own stride and offset (info's stride is width * bpp)
++                let ret_fd = unsafe {
++                    virgl_renderer_get_fd_for_texture2(
++                        info_ext.base.tex_id,
++                        &mut fd,
++                        &mut stride,
++                        &mut offset,
++                    )
++                };
+ 
+                 if ret_fd == 0 && fd >= 0 {
+                     // Successfully got DMABUF FD.
+@@ -681,8 +690,8 @@
+                         width: info_ext.base.width,
+                         height: info_ext.base.height,
+                         drm_fourcc: fourcc,
+-                        strides: [info_ext.base.stride, 0, 0, 0], // Assuming single plane
+-                        offsets: [0, 0, 0, 0],                    // Assuming single plane
++                        strides: [stride as u32, 0, 0, 0], // Assuming single plane
++                        offsets: [offset as u32, 0, 0, 0], // Assuming single plane
+                         modifier: info_ext.modifiers,
+                     });
+                 }

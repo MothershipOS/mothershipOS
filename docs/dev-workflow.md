@@ -11,7 +11,7 @@ never emulated.
 | `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `host-kernel`, `initramfs`, `fit`, `gpu`, `sway`, `vhost-sound`, `dist`, `abl-dtb`; `cargo xtask help` |
 | `mship-dev` | `crates/mship-dev` (PC) | `sh`, `proxy`, `console`, `deploy`, `edl`, `uart`, `backup`; `cargo run --release -p mship-dev -- --help` |
 | `mship-system` | `crates/mship-system` (phone, root) | `install <tar>`, `setup`, `boot-image <fit>`, `vm-install <repository \| package>`, and the system jobs its units run |
-| `mship` | `crates/mship` (phone) | mothershipd's command line: VMs, hardware handover, screen, power |
+| `mship` | `crates/mship` (phone) | mothershipd's command line: VMs, hardware handover, screen, power; `mship check`: the self check (JSON, exit code 1 when something blocks) |
 
 ## Link to the phone
 - USB-NCM: phone `10.42.0.2`, PC `10.42.0.1` (NetworkManager profile `mothership-usb`). `ssh root@10.42.0.2`
@@ -65,3 +65,12 @@ tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/do
 ## Commits
 Sources and docs only; build outputs, firmware blobs, boot images and device dumps stay local (`.gitignore`).
 Large or proprietary files never go into history. Before pushing, check what would be published for personal data.
+
+## Something new the phone must have
+
+A program, device node, file or folder the sources start using needs a check in `crates/mship-check/src/list.rs`: what
+the user can't do without it, and what gets it. Phone › Self check, a VM's page, the store and `mship check` show it
+before anything fails. `cargo xtask check` scans the crates, `dist/rootfs`, the ports in `devices/`, and the VM repositories
+next to this one, and fails naming whatever no check covers (`crates/mship-check/tests/guard.rs`; exceptions go there with
+their reason). It can't see names put together at run time, libraries loaded with dlopen, or what a downloaded VM
+package runs: a package says that itself (`host_programs`, [VM packages](vm-packages.md)).

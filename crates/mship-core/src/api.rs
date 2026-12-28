@@ -27,9 +27,10 @@ pub enum Topic {
     Host,
     Cpu,
     Handles,
+    Keys,
 }
 
-pub const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Cpu, Topic::Handles];
+pub const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Cpu, Topic::Handles, Topic::Keys];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]
@@ -55,6 +56,10 @@ pub enum Op {
     CpuGuard,
     #[serde(rename = "resources")]
     Resources,
+    /// the self check ([`crate::check::Report`]): is everything there to install and run VMs and give them hardware
+    /// (read-only, about a second)
+    #[serde(rename = "check.run")]
+    CheckRun,
 
     // VMs
     #[serde(rename = "vm.list")]
@@ -336,6 +341,10 @@ pub struct VmInfo {
     pub running: bool,
     /// "starting" | "stopping"
     pub busy: Option<String>,
+    /// how the last `vm.stop` ended, until it starts again: "clean" (the guest shut down) | "unplugged" (it didn't,
+    /// its power was cut) | "killed" | "failed" (it still runs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_stop: Option<String>,
     pub display_mode: Option<String>,
     pub output: String,
     pub workspace: u32,
@@ -362,6 +371,8 @@ pub struct StoreVm {
     pub size: u64,
     /// its icon, cached on the phone (a file the shell can read)
     pub icon: Option<String>,
+    /// the programs its install needs that the phone doesn't have, each with its fix (from the store's `host_programs`)
+    pub missing: Vec<String>,
 }
 
 /// `store.list`

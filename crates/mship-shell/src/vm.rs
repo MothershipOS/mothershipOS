@@ -158,7 +158,8 @@ fn hardware(s: &S, d: &str, rows: &Rows, open: &Rc<RefCell<HashSet<String>>>) {
     }
     let shared: Vec<&str> = list.handles.iter().map(|i| &i.handle).filter(|h| h.lend == Lend::EveryVm).map(|h| h.label.as_str()).collect();
     rows.group.set_description(Some(&esc(&format!(
-        "A VM gets its devices while it runs, the screen while it is shown; holding the assist key for 3 s brings the screen back.{}",
+        "A VM gets its devices while it runs, the screen while it is shown{}.{}",
+        mship_core::device::home_key_name().map(|k| format!("; holding the {k} for {} s brings the screen back", mship_core::device::home_hold_s())).unwrap_or_default(),
         if shared.is_empty() { String::new() } else { format!(" Every VM shares: {}.", shared.join(", ")) }
     ))));
 }
@@ -231,6 +232,10 @@ pub fn vm_page(s: &S, d: &str) -> adw::NavigationPage {
     let acts = gtk::Box::builder().spacing(6).valign(gtk::Align::Center).build();
     r_state.add_suffix(&acts);
 
+    // what the self check misses for this VM
+    let trouble = Rows::new(group("Needs attention", ""));
+    crate::selfcheck::notice(s, &trouble, Some(d));
+
     let hw = Rows::new(group("Hardware", ""));
     let open: Rc<RefCell<HashSet<String>>> = Rc::default();
 
@@ -248,7 +253,7 @@ pub fn vm_page(s: &S, d: &str) -> adw::NavigationPage {
     upd_rows.group.set_visible(false);
 
     let title = vm_name(d);
-    let p = page(&title, &[&g_now, &hw.group, &g_perf, &g_res, &upd_rows.group], None);
+    let p = page(&title, &[&g_now, &trouble.group, &hw.group, &g_perf, &g_res, &upd_rows.group], None);
 
     let refresh = {
         let (me, d, path, r_state, acts, hw, open) = (Rc::downgrade(s), d.to_string(), path.clone(), r_state.clone(), acts.clone(), hw.clone(), open.clone());

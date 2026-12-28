@@ -272,7 +272,7 @@ Each platform document lists exactly what the guest can rely on; each contract h
 ## 6. Broker (`mothershipd`)
 - Root service, socket `/run/mothership/mothershipd.sock` (root and group `mship`), one JSON object per line:
   requests `{"id", "op", …}`, replies `{"id", "ok", "result" | "error"}`, events `{"event", "data"}` to
-  subscribers (topics `power`, `vms`, `handover`, `handles`, `host`, `cpu`). Types: `crates/mship-core/src/api.rs`. CLI:
+  subscribers (topics `power`, `vms`, `handover`, `handles`, `host`, `cpu`, `keys`: the power key held). Types: `crates/mship-core/src/api.rs`. CLI:
   `mship` (`crates/mship`).
 - Ops by area: `vm.*` (list, start, stop, show, sleep, wake), `handover.*` (status, assign, give, take, release,
   screen), `handles.list`, `power.*` (`mship.power`), plus the host's own settings (Wi-Fi, Bluetooth, SSH, CPU, region, screen,

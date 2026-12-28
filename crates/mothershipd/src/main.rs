@@ -15,6 +15,7 @@ mod homekey;
 mod hub;
 mod pool;
 mod power;
+mod powerkey;
 mod screen;
 mod session;
 mod store;
@@ -152,6 +153,7 @@ impl Daemon {
         });
         self.power.start();
         homekey::start(self.handover.clone()); // holding the assist key: home
+        powerkey::start(self.handover.clone(), self.hub.clone());
         let me = self.clone();
         std::thread::Builder::new().name("host-status".into()).spawn(move || me.host_loop()).unwrap();
         println!("mothershipd {} running", mship_core::RELEASE);
@@ -183,6 +185,17 @@ impl Daemon {
     }
 }
 
+/// mothershipOS's own folders: a root made without them (or one folder removed) must not fail the user's next tap
+/// with "No such file or directory". Checked too (mship-check): this can fail, e.g. on a full disk.
+fn folders() {
+    for d in ["/var/lib/mothership/config", "/var/lib/mothership/vms", "/var/lib/mothership/build", "/var/cache/mothership/store"] {
+        if let Err(e) = std::fs::create_dir_all(d) {
+            println!("{d}: {e}");
+        }
+    }
+}
+
 fn main() {
+    folders();
     Daemon::new().run();
 }

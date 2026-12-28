@@ -84,11 +84,11 @@ An option of the port that contradicts `common.config` stops the build, as does 
   `qcom/sdm845-xiaomi-polaris.dtb`, appended to the gzip kernel), `base`, `kernel_offset`, `ramdisk_offset`,
   `tags_offset`, `page_size` (numbers or "0x..." strings), `cmdline`. Take them from the stock boot image.
 - `max_size`: the boot partition's size; a larger image fails the build.
+- `packages`: optional, for a port that makes its root itself: the file with its list of Ubuntu packages (a script or a
+  plain list, relative to the port). `cargo xtask check` compares it with the packages mothershipOS needs
+  (`HOST_PACKAGES`, crates/mship-core/src/programs.rs).
 - `abl_dtb` (the nio): `cargo xtask abl-dtb`'s board DTS and its captured board facts.
 
-### device.json (`/etc/mothership/device.json`, from the port's rootfs)
-
-| Key | Default | What |
 ## Adding a device
 
 1. Make the port repository with `port.json`, `kernel/configs/<device>-host.config`, `boot/initramfs.json`,
@@ -103,16 +103,20 @@ An option of the port that contradicts `common.config` stops the build, as does 
 
 Then follow the porting checklist below.
 
+### device.json (`/etc/mothership/device.json`, from the port's rootfs)
+
+| Key | Default | What |
 |---|---|---|
 | `panel.refresh_hz` | 60 | the panel's refresh rate (VMs render at it) |
 | `panel.dpi` | 400 | the panel's density (the display handle's caps, the VMs' display) |
 | `panel.scale` | 2 | the host session's scale |
 | `panel.top_inset` | 0 | px kept free over a camera cutout (the terminals' top gap) |
-| `home_key` | 217 (KEY_SEARCH) | the key code that, held 3 s, switches the screen between mothershipOS and the VM; a phone without a spare key: 0 (none) |
+| `home_key` | 217 (KEY_SEARCH) | the key code that, held 3 s, switches the screen between mothershipOS and the VM; a phone without a spare key: 0 (volume up and down held together for 1 s do it) |
 | `backlight` | the first `/sys/class/backlight` entry | the panel's backlight |
 | `boot.partition` | none | where `mship-system boot-image` / `mship-dev deploy` write the boot image (the nio: `boot_b`); absent: the phone boots its image another way |
 | `dp_audio` | none | DisplayPort audio for a VM on the external display: `card` (ALSA id), `device`, `mixer` (`amixer cset` routes) |
 | `modem.firmware` | `/lib/firmware/mothership/modem` | the files an external modem reads over TFTP (mship-modem) |
+| `hardware` | nothing said | what the phone has, for the self check: `wifi`, `bluetooth`, `cellular`, `audio`, `cameras`, `sensors`, `location`, `fingerprint`, `video`, `usb` (host mode), `display-ext`, `battery`, each `true` (missing is an error), or `false` or the reason in words ("sound isn't ported to this phone yet": shown as not on this phone, no error). A key left out: when nothing is found the check says it can't tell |
 | `video.decoder`, `video.encoder` | the V4L2 device named `*-decoder` / `*-encoder` | the hardware codec for VMs |
 
 ## What mothershipOS finds on the hardware
@@ -144,7 +148,7 @@ Each device service reads its file from `/etc/mothership/`; without one it serve
 |---|---|---|
 | `audio.json` | mship-audio | the PipeWire nodes of speaker, earpiece, headphones, mics |
 | `camera.json` | mship-camera | per camera (DT path): its lights and ranger |
-| `sensors.json` | mship-sensors | the sensor DSP (Qualcomm SEE): remoteproc, fastrpc device, its partitions, registry overrides |
+| `sensors.json` | mship-sensors | the sensor DSP (Qualcomm SEE): remoteproc, fastrpc device, its partitions, registry overrides, `prestarted` (Linux cannot start or stop the DSP; the port ships `mship-sensor-files.service`) |
 | `gnss.json` | mship-gnss | the GNSS engine |
 | `wifi-bridge.json` | mship-wifi-bridge | band interfaces (default `mshw2g`/`mshw5g` on the host station's radio) |
 | `bt-bridge.json`, `usb.json`, `modem.json` | mship-bt-bridge, mship-usb, mship-modem | their controllers |
@@ -164,7 +168,7 @@ What it takes, with each port's state. Commands from mothershipOS unless noted.
 | 7. First boot | RAM boot or a spare slot; the dev link comes up (USB NCM 10.42.0.2, telnet 2323); `mship-init` stays in the RAM host without `mship-root` | done | done: RAM host, panel with logo and console |
 | 8. EL2 | a way to start Linux at EL2 (replace the hypervisor where secure boot isn't enforced, Secure Launch on Windows devices); `mship-dev edl --info` shows which | u-boot in hyp_b | closed: secure boot enforced (Xiaomi key fused) |
 | 9. Persistent root | a partition named `mship-root` (ext4), data on `mship-data`; `mship-system install <release>` | done | open: which partition |
-| 10. device.json | the keys above | done | done (no home key: no spare button) |
+| 10. device.json | the keys above | done | done (no spare button: both volume keys) |
 | 11. Device services | their configs; UCM and WirePlumber for audio; the DSPs' firmware | done | audio, sensors, cameras not in the board DT |
 | 12. Workarounds | as scripts + units in the port's rootfs, never in mothershipOS | power key re-arm | none yet |
 | 13. Docs | README state table, a doc per subsystem | done | done |

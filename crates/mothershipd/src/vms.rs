@@ -27,6 +27,7 @@ const STARTING: Duration = Duration::from_secs(20);
 
 pub struct Vms {
     busy: Mutex<BTreeMap<String, String>>,
+    last_stop: Mutex<BTreeMap<String, String>>,
     state: Mutex<VmList>,
     power: Arc<Power>,
     handover: Arc<Handover>,
@@ -37,11 +38,12 @@ pub struct Vms {
 impl Vms {
     pub fn new(power: Arc<Power>, handover: Arc<Handover>, pool: Arc<Pool>,
                publish: impl Fn(&VmList) + Send + Sync + 'static) -> Arc<Self> {
-        Arc::new(Self { busy: Mutex::default(), state: Mutex::default(), power, handover, pool, publish: Box::new(publish) })
+        Arc::new(Self { busy: Mutex::default(), last_stop: Mutex::default(), state: Mutex::default(), power, handover, pool, publish: Box::new(publish) })
     }
 
     fn scan(&self) -> VmList {
         let busy = self.busy.lock().unwrap().clone();
+        let last_stop = self.last_stop.lock().unwrap().clone();
         let vms = vm::names()
             .into_iter()
             .map(|name| {
@@ -54,8 +56,10 @@ impl Vms {
                     manifest: conf.is_some(),
                     running: vm::running(&d),
                     busy: busy.get(&name).cloned(),
+                    last_stop: last_stop.get(&name).cloned(),
                     display_mode: c["display_mode"].as_str().map(String::from),
-                    output: c["output"].as_str().unwrap_or("panel").into(),
+                    // the display it is on now, from the display handles it holds ("" = none)
+                    output: device::vm_output(&d).unwrap_or_default(),
                     workspace: c["workspace"].as_u64().unwrap_or(2) as u32,
                     memory_mb: c["resources"]["memory_mb"].as_u64(),
                     vm: name,
@@ -128,9 +132,10 @@ impl Vms {
         // in its own cgroup: the pool weighs its CPU share
         if let Err(e) = session::spawn_in(&[&launcher], &[("MSHIP_VM_DIR", &dir)], Some(&log), self.pool.cgroup(name).as_deref()) {
             self.set_busy(name, None); // the tick takes its network down
-            return Err(e.into());
+            return fail(format!("{name}: {}", mship_core::programs::failed(&launcher, &e)));
         }
         println!("{name}: starting ({launcher})");
+        self.last_stop.lock().unwrap().remove(name);
         let me = self.clone();
         let name = name.to_string();
         std::thread::spawn(move || {
@@ -150,14 +155,26 @@ impl Vms {
         let name = name.to_string();
         std::thread::spawn(move || {
             me.power.thaw(&name, "stop"); // a sleeping VM cannot shut down (no-op if awake)
-            match vm::stop(&d) {
-                Ok(s) => println!("{name}: stopped{}", if s.killed { " (killed)" } else { "" }),
-                Err(e) => println!("{name}: stop failed: {e}"),
-            }
+            me.end(&name, &d);
             me.handover.release(&d);
             me.set_busy(&name, None);
         });
         Ok(())
+    }
+
+    /// Stop it and record how it ended (VmInfo::last_stop).
+    fn end(&self, name: &str, d: &Path) {
+        let how = match vm::stop(d) {
+            Ok(s) => {
+                println!("{name}: {s}");
+                s.id()
+            }
+            Err(e) => {
+                println!("{name}: stop failed: {e}");
+                "failed"
+            }
+        };
+        self.last_stop.lock().unwrap().insert(name.into(), how.into());
     }
 
     /// Stop every running VM and wait for them (power off / reboot).
@@ -165,7 +182,7 @@ impl Vms {
         for d in vm::running_dirs() {
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
             self.power.thaw(&name, "power off");
-            let _ = vm::stop(&d);
+            self.end(&name, &d);
         }
     }
 
@@ -174,15 +191,18 @@ impl Vms {
         let d = vm::vm_dir(name)?;
         let conf = load_value(d.join("vm.json"));
         let c = conf.clone().unwrap_or_default();
-        if conf.is_some() && !device::is_panel(c["output"].as_str().unwrap_or("panel")) {
-            // its screen is another display (External display in a VM's page › Hardware): the panel stays as it is
-            return Ok(ShowResult { message: Some(format!("{} is on the external display", c["name"].as_str().unwrap_or(name))) });
+        // assigned the external display and not the panel (a VM's page › Hardware): it shows there, the panel stays
+        let assoc = self.handover.assoc();
+        let mine = |item: &str| assoc.get(item).is_some_and(|o| o == name);
+        if conf.is_some() && !mine("display") && mine("display-ext") {
+            self.handover.give(&d, None);
+            let msg = if device::external_output().is_some() { "is on the external display" } else { "shows once a monitor is connected" };
+            return Ok(ShowResult { message: Some(format!("{} {msg}", c["name"].as_str().unwrap_or(name))) });
         }
         if c["display_mode"].as_str() == Some("window") {
             // a window in the host's compositor, on its workspace (sway config: 3 = the external display if any)
             let ws = c["workspace"].as_u64().unwrap_or(2).to_string();
-            let ext = device::output("external");
-            if ws == "3" && session::outputs().is_some_and(|o| o.contains(&ext)) {
+            if ws == "3" && device::external_output().is_some_and(|ext| session::outputs().is_some_and(|o| o.contains(&ext))) {
                 session::sway(&["workspace", "number", &ws]); // the panel stays with whoever has it
                 return Ok(ShowResult::default());
             }

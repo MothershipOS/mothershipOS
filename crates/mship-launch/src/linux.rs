@@ -1,31 +1,28 @@
-//! A Linux VM under crosvm (platform efi-virt-arm64): its own kernel, on the screen its manifest names.
+//! A Linux VM under crosvm (platform efi-virt-arm64): its own kernel, on the display its handles name.
 //!
-//! - vm.json "output": "external" (default, or a connector name like "DP-1") = the external display, as below;
-//!   "panel" = the phone's panel: one display
-//!   at the panel's size and density shown through a DRM lease while the VM holds the display, touch and buttons
-//!   through mship-inputd while lent (a phone OS: Sailfish OS, postmarketOS); the buttons are a buttons device
-//!   (power, volume, wake), not a keyboard
+//! - display: the one the VM's display handles name (mship_core::device::vm_output, a VM's page › Hardware): the
+//!   external display (USB-C DisplayPort, display-ext) while it holds that and a monitor is connected, else the
+//!   panel (display). virtio-gpu starts without a display; the guest gets one at that display's mode (the monitor's
+//!   preferred mode, or the panel's size and density) through `crosvm gpu add-displays` (the virtio-gpu display
+//!   event, as a real hotplug), and a new one when the target changes (a handle given or taken, a monitor plugged or
+//!   unplugged). crosvm draws into the VM's presenter, which leases that display (it follows the same handles).
+//! - touch and the phone's buttons (power, volume, wake: a buttons device, not a keyboard) through mship-inputd,
+//!   reaching the VM while it holds the panel; keyboard and mouse: a monitor's / dock's USB devices (hardware item
+//!   usb, crosvm xHCI via crosvm.sock)
 //! - kernel parameters: root=/dev/vda1 (unless boot.params names root=) rootfstype=ext4 rootwait console=hvc0
 //!   <boot.params, default "ro quiet splash">
 //! - network: one card (mship_core::vmnet), online while the VM holds the shared internet (mship-net)
-//!
 //! - GPU: virtio-gpu DRM native context (the guest's Mesa freedreno drives the host Adreno through our
 //!   virglrenderer's msm renderer, as PixelOS), cross-domain for buffer allocation; virgl too, for the 2D buffers of
 //!   the boot splash and console
 //! - boot: the VM's own kernel (vm.json boot.kernel, from its package; the Ubuntu VM's has every driver built in,
 //!   mothershipOS's guest drivers too; no modules, no initrd), straight onto the disk's first partition
-//! - display: the external display (USB-C DP alt mode, hardware item display-ext), hot-plugged like on a real
-//!   machine: virtio-gpu starts without a display; when a monitor is connected the guest gets one at the monitor's
-//!   preferred mode (`crosvm gpu add-displays`, the virtio-gpu display event), and loses it when it is unplugged.
-//!   crosvm draws into the VM's presenter (MSHIP_VM_OUTPUT=DP-1), which shows it on DP-1 through a DRM lease while
-//!   the VM holds display-ext
-//! - keyboard and mouse: the monitor's / a dock's USB devices (hardware item usb, crosvm xHCI via crosvm.sock)
 //! - sound: virtio-snd from vhost-device-sound (ALSA), played on the external display's audio (DisplayPort over
-//!   USB-C: the card's MultiMedia2 routed to DISPLAY_PORT_RX)
+//!   USB-C: the card's MultiMedia2 routed to DISPLAY_PORT_RX); none on the panel yet
 //! - battery: the phone's battery and charging state (mship.battery, read only): crosvm's goldfish battery, fed by
 //!   mship-battery; the guest kernel's goldfish_battery driver makes it the power_supply devices `battery` and `ac`
 //!   that UPower and GNOME read, as on hardware
-//! - network: tap ubtap0 (mship-vm-net: always NATed, the guest is 192.168.98.2); console: serial.log (hvc0)
+//! - console: serial.log (hvc0)
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -59,11 +56,11 @@ ctl.!default {{ type hw; card {card} }}
 "))
 }
 
-fn drm_dp(file: &str) -> Option<String> {
+/// A connector's sysfs file (e.g. "DP-1", "modes").
+fn connector_file(conn: &str, file: &str) -> Option<String> {
     std::fs::read_dir("/sys/class/drm").ok()?.flatten().find_map(|e| {
         let n = e.file_name().to_string_lossy().into_owned();
-        let ext = mship_core::device::output("external");
-        if n.starts_with("card") && n.ends_with(&format!("-{ext}")) { std::fs::read_to_string(e.path().join(file)).ok() } else { None }
+        if n.starts_with("card") && n.ends_with(&format!("-{conn}")) { std::fs::read_to_string(e.path().join(file)).ok() } else { None }
     })
 }
 
@@ -75,6 +72,10 @@ fn hold_dp(vm: &Arc<Vm>, audio: &Path) -> Arc<Mutex<Option<u32>>> {
     let (me, cur2, home) = (vm.clone(), cur.clone(), audio.to_path_buf());
     std::thread::spawn(move || {
         while !me.stop.load(Ordering::Relaxed) {
+            if mship_core::device::external_output().is_none() {
+                std::thread::sleep(Duration::from_secs(2)); // no monitor: no DisplayPort audio to hold
+                continue;
+            }
             let log = std::fs::OpenOptions::new().append(true).create(true).open(me.path("sound.log"));
             let mut c = Command::new("aplay");
             c.args(["-q", "-D", "mship_dp_mix", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000", "/dev/zero"])
@@ -95,74 +96,76 @@ fn hold_dp(vm: &Arc<Vm>, audio: &Path) -> Arc<Mutex<Option<u32>>> {
     cur
 }
 
-/// The monitor's preferred mode ("WxH", the first of the connector's modes), when one is connected.
-fn monitor() -> Option<String> {
-    if !drm_dp("status").is_some_and(|s| s.starts_with("connected")) {
-        return None;
-    }
-    drm_dp("modes").and_then(|m| m.lines().next().map(String::from)).filter(|m| m.contains('x'))
-}
-
 fn gpu(vm: &Vm, args: &[String]) -> bool {
     let sock = vm.dir.join("crosvm.sock");
     Command::new(CROSVM).arg("gpu").args(args).arg(&sock).env("LD_LIBRARY_PATH", GPU_LIBS)
         .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
-/// The guest's display follows the monitor: connected -> a display at its preferred mode, unplugged -> none, another
-/// monitor -> the old display out, one at the new mode in (virtio-gpu tells the guest, which reconfigures as on a
-/// real hotplug). Kernel uevents wake it (the connector's hotplug), a slow tick catches anything missed. While this VM
-/// holds display-ext, DP-1 is offered to its presenter again whenever the monitor is connected and not leased.
-fn follow_monitor(vm: &Arc<Vm>, vm_pid: u32) {
+/// The guest display a target needs: (mode "W,H", dpi). The external display at its monitor's preferred mode, the
+/// panel at its size and density.
+fn display_for(target: &str) -> Option<(String, u32)> {
+    if target == mship_core::device::panel_output() {
+        let p = crate::panel();
+        return Some((format!("{},{}", p.width, p.height), p.dpi));
+    }
+    let mode = connector_file(target, "modes")?.lines().next()?.to_string();
+    let (w, h) = mode.split_once('x')?;
+    Some((format!("{w},{h}"), 160))
+}
+
+/// The guest's display follows the VM's display handles: the display they name gets a guest display at its mode
+/// (virtio-gpu tells the guest, which reconfigures as on a real hotplug); another target -> the old one out, a new one
+/// in. With no target (the VM not shown) the guest keeps its display. Kernel uevents (a monitor's hotplug) and a
+/// tick (the handles) wake it. While the VM holds display-ext, the external display is offered to its presenter
+/// again whenever a monitor is connected and not leased.
+fn follow_display(vm: &Arc<Vm>, vm_pid: u32) {
     let me = vm.clone();
     std::thread::spawn(move || {
         let ue = uevents().ok();
-        let mut shown: Option<String> = None;
+        let mut shown: Option<(String, u32)> = None;
         while signal(vm_pid, 0) && !me.stop.load(Ordering::Relaxed) {
-            let now = monitor();
-            if now != shown && me.dir.join("crosvm.sock").exists() {
+            let target = mship_core::device::vm_output(&me.dir);
+            let want = target.as_deref().and_then(display_for);
+            if want.is_some() && want != shown && me.dir.join("crosvm.sock").exists() {
                 if shown.is_some() && gpu(&me, &["remove-displays".into(), "--display-id=0".into()]) {
-                    println!("{}: display removed ({})", me.name, shown.as_deref().unwrap_or(""));
+                    println!("{}: display removed", me.name);
                     shown = None;
                 }
-                if let Some(m) = &now
+                if let Some((mode, dpi)) = &want
                     && shown.is_none()
-                    && gpu(&me, &["add-displays".into(), format!("--gpu-display=mode=windowed[{}],dpi=[160,160],refresh-rate=60", m.replace('x', ","))])
+                    && gpu(&me, &["add-displays".into(), format!("--gpu-display=mode=windowed[{mode}],dpi=[{dpi},{dpi}],refresh-rate=60")])
                 {
-                    println!("{}: display added ({m})", me.name);
-                    shown = now.clone();
+                    println!("{}: display added ({mode} for {})", me.name, target.as_deref().unwrap_or(""));
+                    shown = want.clone();
                 }
             }
-            if shown.is_some() && daemon(Op::HandoverStatus).is_some_and(|h| h["display-ext"] == me.dir_str().as_str()) {
+            let ext = mship_core::device::external_output();
+            if ext.is_some() && target == ext && daemon(Op::HandoverStatus).is_some_and(|h| h["display-ext"] == me.dir_str().as_str()) {
                 let log = std::fs::read_to_string(me.path("display.log")).unwrap_or_default();
                 let last = log.lines().rev().find(|l| l.contains("lease granted") || l.contains("lease finished"));
                 if !last.is_some_and(|l| l.contains("lease granted")) {
-                    sway(&format!("lease_output {} off", ext(&me)));
-                    sway(&format!("lease_output {} on", ext(&me)));
+                    let e = ext.unwrap_or_default();
+                    sway(&format!("lease_output {e} off"));
+                    sway(&format!("lease_output {e} on"));
                 }
             }
             match &ue {
                 Some(fd) => {
                     use std::os::fd::AsRawFd;
-                    poll(&[fd.as_raw_fd()], Some(Duration::from_secs(5)));
+                    poll(&[fd.as_raw_fd()], Some(Duration::from_secs(1)));
                     while read_uevent(fd.as_raw_fd()).is_some() {}
                     std::thread::sleep(Duration::from_millis(300)); // the connector's modes settle after its uevent
                 }
-                None => std::thread::sleep(Duration::from_secs(2)),
+                None => std::thread::sleep(Duration::from_secs(1)),
             }
         }
     });
 }
 
-/// The external display's connector (vm.json "output": "external" or a connector name).
-fn ext(vm: &Vm) -> String {
-    mship_core::device::output(vm.conf["output"].as_str().unwrap_or("external"))
-}
-
 pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     let d = vm.dir.clone();
     let ds = vm.dir_str();
-    let panel = mship_core::device::is_panel(vm.conf["output"].as_str().unwrap_or("external"));
     // first start of a new VM: cloud-init's NoCloud seed over HTTP on the host's address on the VM's internet card
     // (there once the shared internet is attached: the server waits for it)
     let mut ds_param = String::new();
@@ -177,14 +180,21 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     for f in ["display.sock", "crosvm.sock", "sound.sock", "touch.sock", "keys.sock", "input.ctl"] {
         let _ = std::fs::remove_file(d.join(f));
     }
-    if panel {
-        return run_panel(vm, &format!("{root}rootfstype=ext4 rootwait console=hvc0 {params}{ds_param}"));
-    }
-    // copy: the presenter scans out its own GPU copy of each frame (the guest's flips complete at once and it
-    // would draw into the buffer still on screen: tearing)
+    let _ = std::fs::remove_file(d.join(mship_core::device::DISPLAY_HELD)); // mothershipd writes it as it lends
+    // touch + volume keys + power key, reach the VM only while it holds the panel
+    let (touch, keys, pwr) = crate::input_devices();
+    let log = log_file(&d, "inputd")?;
+    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&ds, &touch, &keys, &pwr])
+        .stdout(log.try_clone().map_err(err)?).stderr(log))?;
+    wait_for(&d.join("keys.sock"), 30);
+    // the phone's buttons as a phone's, not a keyboard: a guest takes a full keyboard for a hardware one (Sailfish
+    // OS then hides its on-screen keyboard, and its mce reads the power key only from a buttons device)
+    std::fs::write(d.join("buttons.json"), BUTTONS).map_err(err)?;
+    // the presenter shows the VM on the display its handles name (MSHIP_VM_DIR); copy: it scans out its own GPU
+    // copy of each frame (the guest's flips complete at once and it would draw into the buffer still on screen)
     let log = log_file(&d, "display")?;
     vm.helpers.spawn("presenter", Command::new(PRESENTER).arg(d.join("display.sock"))
-        .env("MSHIP_VM_OUTPUT", env_or("MSHIP_VM_OUTPUT", &ext(vm)))
+        .env("MSHIP_VM_DIR", &ds)
         .env("MSHIP_VM_PRESENT", env_or("MSHIP_VM_PRESENT", "copy"))
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
     wait_for(&d.join("display.sock"), 30);
@@ -239,9 +249,11 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         "--wayland-sock".into(), format!("{ds}/display.sock"),
         // virgl2: rutabaga starts virglrenderer's GL renderer only with it (the 2D buffers of the boot splash and the
         // console); the guest's Mesa still takes the DRM native context
-        // no display until a monitor is connected (follow_monitor)
+        // no display until the VM holds one (follow_display)
         "--gpu".into(), "backend=virglrenderer,context-types=virgl:virgl2:drm:cross-domain,egl=true,gles=true,no-display=true".into(),
         "--socket".into(), format!("{ds}/crosvm.sock"),
+        crate::panel_args(&ds, &crate::panel(), "60").1,
+        format!("--input=custom[path={ds}/keys.sock,config-path={ds}/buttons.json]"),
     ];
     args.extend(net_args(vm)?);
     args.extend(vm.pool_args());
@@ -266,70 +278,17 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         return Err(format!("{}: no kernel (vm.json boot.kernel)", kernel.display()));
     }
     args.push(kernel.to_string_lossy().into());
-    let mut child = Command::new(CROSVM).args(&args).env("LD_LIBRARY_PATH", GPU_LIBS).spawn().map_err(|e| format!("crosvm: {e}"))?;
+    let mut child = crate::spawn_vmm(Command::new(CROSVM).args(&args).env("LD_LIBRARY_PATH", GPU_LIBS))?;
     println!("{}: crosvm {}", vm.name, child.id());
-    // what is assigned to the VM: at its first frame on a monitor, or once crosvm is up when there is none
-    if monitor().is_some() {
-        vm.lend_when_shown(child.id(), None);
-    } else {
-        let (me, pid) = (vm.clone(), child.id());
-        std::thread::spawn(move || {
-            if wait_for(&me.dir.join("crosvm.sock"), 300) && signal(pid, 0) {
-                daemon(Op::HandoverGive { vm: me.dir_str(), items: vec![] });
-            }
-        });
-    }
-    follow_monitor(vm, child.id());
-    let status = child.wait().map_err(err)?;
-    Ok(status.code().unwrap_or(1))
-}
-
-/// On the phone's panel (vm.json "output": "panel"): as PixelOS's display and input, a plain Linux boot.
-fn run_panel(vm: &Arc<Vm>, params: &str) -> Res<i32> {
-    let d = vm.dir.clone();
-    let ds = vm.dir_str();
-    // touch + volume keys + power key, reach the VM only while lent
-    let (touch, keys, pwr) = crate::input_devices();
-    let log = log_file(&d, "inputd")?;
-    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&ds, &touch, &keys, &pwr])
-        .stdout(log.try_clone().map_err(err)?).stderr(log))?;
-    wait_for(&d.join("keys.sock"), 30);
-    // the phone's buttons as a phone's, not a keyboard: a guest takes a full keyboard for a hardware one (Sailfish
-    // OS then hides its on-screen keyboard, and its mce reads the power key only from a buttons device)
-    std::fs::write(d.join("buttons.json"), BUTTONS).map_err(err)?;
-    // the panel through a DRM lease; a GPU copy per frame (the guest's page flips are not fenced to the scanout)
-    let log = log_file(&d, "display")?;
-    vm.helpers.spawn("presenter", Command::new(PRESENTER).arg(d.join("display.sock"))
-        .env("MSHIP_VM_PRESENT", env_or("MSHIP_VM_PRESENT", "copy"))
-        .stdout(log.try_clone().map_err(err)?).stderr(log))?;
-    wait_for(&d.join("display.sock"), 30);
-    let hz = env_or("MSHIP_VM_REFRESH", "60");
-    let (displays, touch_arg) = crate::panel_args(&ds, &crate::panel(), &hz);
-    let mut args: Vec<String> = vec![
-        "--log-level=info".into(), "run".into(), "--name".into(), vm.name.clone(), "--disable-sandbox".into(),
-        "--params".into(), params.into(),
-        "--block".into(), format!("path={ds}/{}", vm.conf["boot"]["disk"].as_str().unwrap_or("hdd.raw")),
-        format!("--serial=type=file,path={ds}/serial.log,hardware=virtio-console,num=1,console=true"),
-        "--vsock".into(), format!("cid={}", vm.conf["cid"].as_u64().unwrap_or(4)),
-        "--socket".into(), format!("{ds}/crosvm.sock"),
-        "--wayland-sock".into(), format!("{ds}/display.sock"),
-        "--gpu".into(), format!("backend=virglrenderer,context-types=virgl:virgl2:drm:cross-domain,egl=true,gles=true,{displays}"),
-        touch_arg,
-        format!("--input=custom[path={ds}/keys.sock,config-path={ds}/buttons.json]"),
-    ];
-    args.extend(net_args(vm)?);
-    args.extend(vm.pool_args());
-    if vm.conf["slots"]["battery"].is_object() {
-        args.extend(["--battery".into(), "type=goldfish".into()]);
-    }
-    let kernel = vm.conf["boot"]["kernel"].as_str().map(|k| vm.path(k)).unwrap_or_else(|| OLD_GUEST_KERNEL.into());
-    if !kernel.exists() {
-        return Err(format!("{}: no kernel (vm.json boot.kernel)", kernel.display()));
-    }
-    args.push(kernel.to_string_lossy().into());
-    let mut child = Command::new(CROSVM).args(&args).env("LD_LIBRARY_PATH", GPU_LIBS).spawn().map_err(|e| format!("crosvm: {e}"))?;
-    println!("{}: crosvm {} (panel)", vm.name, child.id());
-    vm.lend_when_shown(child.id(), Some(Duration::from_secs(60)));
+    // what is assigned to the VM (a VM's page › Hardware), once crosvm is up: its display handles then give it a
+    // display (follow_display)
+    let (me, pid) = (vm.clone(), child.id());
+    std::thread::spawn(move || {
+        if wait_for(&me.dir.join("crosvm.sock"), 300) && signal(pid, 0) {
+            daemon(Op::HandoverGive { vm: me.dir_str(), items: vec![] });
+        }
+    });
+    follow_display(vm, child.id());
     let status = child.wait().map_err(err)?;
     Ok(status.code().unwrap_or(1))
 }

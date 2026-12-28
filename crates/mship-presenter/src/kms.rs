@@ -185,7 +185,7 @@ impl Kms {
         (w as u32, h as u32)
     }
 
-    /// Page-flip `fb` (w x h, scaled to the mode); the first commit (and after a power off) sets the mode.
+    /// Page-flip `fb` (w x h, scaled to fit the mode); the first commit (and after a power off) sets the mode.
     pub fn commit(&mut self, fb: framebuffer::Handle, w: u32, h: u32) -> Commit {
         let (mw, mh) = self.size();
         let pr = &self.props;
@@ -203,10 +203,13 @@ impl Kms {
         req.add_property(self.plane, pr.src_y, raw(0));
         req.add_property(self.plane, pr.src_w, raw((w as u64) << 16));
         req.add_property(self.plane, pr.src_h, raw((h as u64) << 16));
-        req.add_property(self.plane, pr.crtc_x, raw(0));
-        req.add_property(self.plane, pr.crtc_y, raw(0));
-        req.add_property(self.plane, pr.crtc_w, raw(mw as u64));
-        req.add_property(self.plane, pr.crtc_h, raw(mh as u64));
+        // aspect kept: a frame of another shape (a portrait guest on a landscape monitor) is scaled to fit and
+        // centred, the rest black (the CRTC's background)
+        let (dx, dy, dw, dh) = fit(w, h, mw, mh);
+        req.add_property(self.plane, pr.crtc_x, raw(dx as u64));
+        req.add_property(self.plane, pr.crtc_y, raw(dy as u64));
+        req.add_property(self.plane, pr.crtc_w, raw(dw as u64));
+        req.add_property(self.plane, pr.crtc_h, raw(dh as u64));
         if let Err(e) = self.card.atomic_commit(flags, req) {
             // the display was unplugged and plugged in again (or reset): first a full modeset again, then the lease
             // goes back so a fresh one starts from scratch (the launcher offers the display again)
@@ -305,5 +308,20 @@ impl Kms {
     /// Page flips done since the last call.
     pub fn flips(&self) -> usize {
         self.card.receive_events().map(|ev| ev.filter(|e| matches!(e, drm::control::Event::PageFlip(_))).count()).unwrap_or(0)
+    }
+}
+
+/// A w x h frame scaled to fit an mw x mh mode with its aspect kept and centred: (x, y, w, h) on the CRTC. Same shape
+/// (within a pixel): the whole mode.
+fn fit(w: u32, h: u32, mw: u32, mh: u32) -> (u32, u32, u32, u32) {
+    if w == 0 || h == 0 || (w as u64 * mh as u64).abs_diff(h as u64 * mw as u64) <= w.max(h) as u64 {
+        return (0, 0, mw, mh);
+    }
+    if w as u64 * mh as u64 > h as u64 * mw as u64 {
+        let dh = (h as u64 * mw as u64 / w as u64) as u32;
+        (0, (mh - dh) / 2, mw, dh)
+    } else {
+        let dw = (w as u64 * mh as u64 / h as u64) as u32;
+        ((mw - dw) / 2, 0, dw, mh)
     }
 }

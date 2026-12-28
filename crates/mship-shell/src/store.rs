@@ -51,6 +51,9 @@ fn state(v: &StoreVm, st: &StoreStatus) -> (String, Option<(&'static str, Option
             _ => (format!("installing · {}", j.detail), None),
         };
     }
+    if !v.missing.is_empty() && st.installed.get(&v.id) != Some(&v.version) {
+        return (format!("can't be installed: missing on the phone: {}", v.missing.join(", ")), None);
+    }
     match st.installed.get(&v.id) {
         Some(have) if *have == v.version => (format!("installed {have} · up to date"), None),
         Some(have) if have.is_empty() => (format!("installed (version unknown) · {ver} available · {}", size(v.size)), Some(("Update", Some("suggested-action")))),
@@ -198,13 +201,15 @@ pub fn store_page_query(s: &S, query: &str) -> adw::NavigationPage {
     g_search.add(&search);
     let updates = Rows::new(group("Updates", ""));
     updates.group.set_visible(false);
+    let trouble = Rows::new(group("Needs attention", ""));
+    crate::selfcheck::notice(s, &trouble, None);
     let rows = Rows::new(group("VMs", ""));
     let g_addr = group("", "");
     let addr = row("Store", "…", Some("network-server-symbolic"), true);
     g_addr.add(&addr);
     let st = Rc::new(Store { shell: Rc::downgrade(s), loading: Cell::new(false), list: RefCell::default(), status: RefCell::default(), query: RefCell::default(), updates, rows, addr });
     let reload = gtk::Button::builder().icon_name("view-refresh-symbolic").tooltip_text("Reload").build();
-    let p = page("VM store", &[&g_search, &st.updates.group, &st.rows.group, &g_addr], Some(reload.upcast_ref()));
+    let p = page("VM store", &[&g_search, &trouble.group, &st.updates.group, &st.rows.group, &g_addr], Some(reload.upcast_ref()));
 
     let st2 = st.clone();
     search.connect_search_changed(move |e| {

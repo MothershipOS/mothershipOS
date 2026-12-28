@@ -68,8 +68,8 @@ played; 0012 device open only while in use; 0006–0010 PipeWire fixes and traci
 backend's PCM `mship_pcm<n>` is the PipeWire plugin with that stream's node (`<vm dir>/audio/.asoundrc`); the jack
 state comes from `<vm dir>/audio/jacks` (`hp=0|1 mic=0|1`), which the launcher also serves as the switches device
 (crosvm `--input=switches`, `<vm dir>/jack.sock`). `mship-audio` (`crates/mship-devices/src/bin/audio.rs`,
-`mship-audio.service`) links the nodes to the phone's devices the VM holds, else to the null sink `mship-silence` (its
-monitor for inputs); writes the jack state for the headset holder; and makes the host's own routing follow the jack
+`mship-audio.service`) links the nodes to the phone's devices the VM holds, else to the null sink `mship-silence` (inputs:
+the monitor of `mship-no-input`, which nothing plays into); writes the jack state for the headset holder; and makes the host's own routing follow the jack
 (card profile: headphones/earpiece, headset mic/built-in mics). Devices: `/etc/mothership/audio.json` (`speaker`,
 `earpiece`, `headphones`, `mic` (stereo: main, back), `headset_mic`). Control socket `/run/mothership/audio.sock`
 (`attach <vm> <handle>`, `detach <vm> [reason] <handle>`, `status`), mothershipd groups `speaker`, `earpiece`,

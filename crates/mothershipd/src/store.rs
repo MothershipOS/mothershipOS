@@ -16,7 +16,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mship_core::api::{StoreJob, StoreList, StoreStatus, StoreVm};
-use mship_host::util::{Result, fail, load_json, save_json};
+use mship_core::programs;
+use mship_host::util::{Error, Result, fail, load_json, save_json};
 use mship_host::vm;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,11 +79,19 @@ fn store_path(id: &str, p: &str, stem: &str, types: &[&str]) -> bool {
 
 fn curl(args: &[&str]) -> Result<Vec<u8>> {
     let o = Command::new("curl").args(["-fsSL", "--proto", "=http,https", "--max-redirs", "3"]).args(args)
-        .stdin(Stdio::null()).output()?;
+        .stdin(Stdio::null()).output().map_err(|e| Error(programs::failed("curl", &e)))?;
     if !o.status.success() {
         return fail(String::from_utf8_lossy(&o.stderr).trim().trim_start_matches("curl: ").to_string());
     }
     Ok(o.stdout)
+}
+
+/// What the phone lacks to install a store's VM: what unpacks it, and what the store says its package runs
+/// (`host_programs`; a store that doesn't say: the package itself is asked after the download, mship-system vm-install)
+fn missing(package: &str, host_programs: &Value) -> Vec<String> {
+    let mut need: Vec<String> = programs::for_archive(package).into_iter().map(String::from).collect();
+    need.extend(programs::listed(host_programs).unwrap_or_default());
+    programs::missing(&need)
 }
 
 /// index.json: (id, package path, the VM) for each valid entry
@@ -91,7 +100,7 @@ fn index(base: &str) -> Result<Vec<(String, StoreVm, Option<String>)>> {
         return fail("no store set");
     }
     let raw = curl(&["--max-time", "20", "--max-filesize", "4000000", &format!("{base}/index.json")])?;
-    let v: Value = serde_json::from_slice(&raw).map_err(|e| mship_host::util::Error(format!("the store's index.json: {e}")))?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|e| Error(format!("the store's index.json: {e}")))?;
     let mut out = vec![];
     for e in v.as_array().into_iter().flatten() {
         let id = e["id"].as_str().unwrap_or_default().to_string();
@@ -108,6 +117,7 @@ fn index(base: &str) -> Result<Vec<(String, StoreVm, Option<String>)>> {
             description: text("description", 4000),
             size: e["size"].as_u64().unwrap_or(0),
             icon: None,
+            missing: missing(&package, &e["host_programs"]),
             id: id.clone(),
         };
         out.push((package, vm, icon));
@@ -217,8 +227,11 @@ pub fn install(id: &str) -> Result<StoreStatus> {
     let Some((package, vm, _)) = entries.into_iter().find(|(_, v, _)| v.id == id) else {
         return fail(format!("the store has no {id}"));
     };
+    if !vm.missing.is_empty() {
+        return fail(format!("{} can't be installed: missing on the phone: {}", vm.name, vm.missing.join(", ")));
+    }
     // the archive, its unpacked copy and the VM's disk made from it
-    std::fs::create_dir_all(DOWNLOADS)?;
+    std::fs::create_dir_all(DOWNLOADS).map_err(|e| Error(format!("{DOWNLOADS}: {e}")))?;
     let need = vm.size.saturating_mul(3);
     if free_bytes(DOWNLOADS) < need {
         return fail(format!("not enough space: {id} needs about {} GB free", need.div_ceil(1 << 30)));
@@ -259,7 +272,8 @@ fn download(id: &str, url: &str, file: &Path, total: u64) -> Result<()> {
     let mut child = Command::new("curl")
         .args(["-fsSL", "--proto", "=http,https", "--max-redirs", "3", "--retry", "5", "--retry-all-errors",
                "--speed-limit", "1000", "--speed-time", "60", "-C", "-", "-o"])
-        .arg(file).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+        .arg(file).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| Error(programs::failed("curl", &e)))?;
     loop {
         if let Some(st) = child.try_wait()? {
             if st.success() {
@@ -282,7 +296,8 @@ fn run_install(id: &str, file: &Path) -> Result<()> {
     use std::io::BufRead;
     set_job(id, "installing", 0, 0, "unpacking");
     let mut child = Command::new("/usr/local/sbin/mship-system").arg("vm-install").arg(file).args(["--name", id])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| Error(programs::failed("/usr/local/sbin/mship-system", &e)))?;
     // stderr into its own thread (a full pipe would stall the installer); stdout lines are the progress
     let err = child.stderr.take().map(|e| std::thread::spawn(move || {
         std::io::BufReader::new(e).lines().map_while(|l| l.ok()).collect::<Vec<_>>()
@@ -308,6 +323,14 @@ fn run_install(id: &str, file: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_install_lacks_is_known_before_the_download() {
+        let m = missing("pixelos/package.tar", &serde_json::json!(["sh", "resize.f2fs-gone"]));
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].starts_with("resize.f2fs-gone ("));
+        assert!(missing("old/package.tar", &Value::Null).is_empty());
+    }
 
     #[test]
     fn addresses_ids_and_paths() {

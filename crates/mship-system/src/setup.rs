@@ -3,20 +3,13 @@
 
 use std::path::Path;
 
+use mship_core::programs::{HOST_PACKAGES, failed};
+
 use crate::{Res, run};
 
-/// Ubuntu packages mothershipOS uses on the phone
-const PACKAGES: &[&str] = &[
-    // the session
-    "sway", "swaybg", "swayidle", "seatd", "foot", "fonts-dejavu-core", "xkb-data", "grim",
-    "libgl1-mesa-dri", "libegl1", "libgles2", "libgbm1", "libgtk-4-1", "libadwaita-1-0",
-    // network
-    "network-manager", "wpasupplicant", "iw", "wireless-regdb", "rfkill", "dnsmasq-base", "iptables",
-    // audio
-    "alsa-utils", "alsa-ucm-conf", "pipewire", "pipewire-alsa", "pipewire-pulse", "wireplumber", "libspa-0.2-bluetooth",
-];
 const USER: &str = "mship";
-const GROUPS: &str = "video,render,input,audio";
+/// kvm: /dev/kvm and /dev/vhost-vsock
+const GROUPS: &str = "video,render,input,audio,kvm";
 const SWAP: &str = "/var/lib/mothership/swapfile";
 /// the swap file: room for two VMs side by side on the 7.5 GB phone (RAM stays first: swappiness 10)
 const SWAP_SIZE: i64 = 4 << 30;
@@ -29,14 +22,14 @@ fn installed(pkg: &str) -> bool {
 }
 
 fn packages() -> Res<()> {
-    let missing: Vec<&str> = PACKAGES.iter().copied().filter(|p| !installed(p)).collect();
+    let missing: Vec<&str> = HOST_PACKAGES.iter().copied().filter(|p| !installed(p)).collect();
     if missing.is_empty() {
         return Ok(());
     }
     println!("installing {}", missing.join(" "));
     let mut args = vec!["install", "-y", "-qq", "--no-install-recommends"];
     args.extend(&missing);
-    let st = std::process::Command::new("apt-get").args(&args).env("DEBIAN_FRONTEND", "noninteractive").status().map_err(|e| e.to_string())?;
+    let st = std::process::Command::new("apt-get").args(&args).env("DEBIAN_FRONTEND", "noninteractive").status().map_err(|e| failed("apt-get", &e))?;
     if !st.success() {
         return Err(format!("apt-get install {}: failed", missing.join(" ")));
     }
@@ -49,7 +42,7 @@ fn user() -> Res<u32> {
     } else {
         run("usermod", &["-aG", GROUPS, USER])?;
     }
-    let o = std::process::Command::new("id").args(["-u", USER]).output().map_err(|e| e.to_string())?;
+    let o = std::process::Command::new("id").args(["-u", USER]).output().map_err(|e| failed("id", &e))?;
     String::from_utf8_lossy(&o.stdout).trim().parse().map_err(|e| format!("id -u {USER}: {e}"))
 }
 
@@ -86,7 +79,7 @@ fn audio(uid: u32) -> Res<()> {
         .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
         .status()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| failed("runuser", &e))?;
     if !st.success() {
         return Err("enable PipeWire for the session user: failed".into());
     }

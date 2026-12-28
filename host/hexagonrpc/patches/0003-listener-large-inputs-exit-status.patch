@@ -1,0 +1,89 @@
+hexagonrpcd: inputs over 256 bytes, and failures that show
+
+The listener took 256 bytes of input per call and ended on a longer one, with exit status 0. The sensors' registry writes
+its groups whole (sns_gyro_cal_persist_s0.compensation_matrix: 566 bytes), so the server ended whenever the DSP had
+recalibrated, right after opening (truncating) the file. Now 64 KB; a longer call gets an error and the listener goes on.
+When the listener does end, the exit status is 5.
+
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -35,6 +35,8 @@
+ 	return fastrpc2(&adsp_listener_init2_def, fd, ADSP_LISTENER_HANDLE);
+ }
+ 
++#define LISTENER_INBUFS_MAX 65536
++
+ static int adsp_listener_next2(int fd,
+ 			       uint32_t ret_rctx,
+ 			       uint32_t ret_res,
+@@ -142,7 +144,8 @@
+ 				  struct fastrpc_io_buffer **decoded)
+ {
+ 	struct fastrpc_decoder_context *ctx;
+-	char inbufs[256];
++	/* a call's input: file writes come whole (registry groups of the sensors are over 256 bytes) */
++	static char inbufs[LISTENER_INBUFS_MAX];
+ 	char *outbufs = NULL;
+ 	uint32_t inbufs_len;
+ 	uint32_t outbufs_len;
+@@ -164,7 +167,7 @@
+ 				  *rctx, result,
+ 				  outbufs_len, outbufs,
+ 				  rctx, handle, sc,
+-				  &inbufs_len, 256, inbufs);
++				  &inbufs_len, sizeof(inbufs), inbufs);
+ 	if (ret) {
+ 		if (ret == -1)
+ 			perror("Could not fetch next FastRPC message");
+@@ -174,9 +177,11 @@
+ 		goto err_free_outbufs;
+ 	}
+ 
+-	if (inbufs_len > 256) {
+-		fprintf(stderr, "Large (>256B) input buffers aren't implemented\n");
+-		ret = -1;
++	if (inbufs_len > sizeof(inbufs)) {
++		/* the caller gets an error for it; the listener goes on */
++		fprintf(stderr, "Input of %" PRIu32 " bytes is over the limit (%zu), call %08x refused\n",
++				inbufs_len, sizeof(inbufs), *sc);
++		*decoded = NULL;
+ 		goto err_free_outbufs;
+ 	}
+ 
+@@ -306,9 +311,14 @@
+ 		if (returned != NULL)
+ 			iobuf_free(n_outbufs, returned);
+ 
+-		ret = invoke_requested_procedure(n_ifaces, ifaces,
+-						 handle, sc, &result,
+-						 decoded, &returned);
++		if (decoded == NULL && REMOTE_SCALARS_INBUFS(sc)) {
++			result = AEE_ENOMEMORY;
++			ret = 1;
++		} else {
++			ret = invoke_requested_procedure(n_ifaces, ifaces,
++							 handle, sc, &result,
++							 decoded, &returned);
++		}
+ 		if (ret) {
+ 			/* an unsupported call gets its error result, not the end of the listener */
+ 			ret = 0;
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -502,13 +502,15 @@
+ 
+ 	start_reverse_tunnel(fd, device_dir, dsp);
+ 
++	/* it only returns when the listener failed: say so in the exit status */
++	fprintf(stderr, "The listener ended\n");
+ 	terminate_clients(n_progs, pids);
+ 
+ 	close(fd);
+ 	free(pids);
+ 	free(progs);
+ 
+-	return 0;
++	return 5;
+ 
+ err_close_dev:
+ 	close(fd);

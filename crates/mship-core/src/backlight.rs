@@ -70,6 +70,55 @@ pub fn fade(to: u64, ms: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Is the backlight powered down (bl_power, FB_BLANK_*: 0 is lit)? Its level stays readable and settable meanwhile.
+pub fn blanked() -> bool {
+    read("bl_power").is_some_and(|v| v != 0)
+}
+
+fn blank(on: bool) -> std::io::Result<()> {
+    std::fs::write(path().join("bl_power"), if on { "4" } else { "0" }) // FB_BLANK_POWERDOWN, FB_BLANK_UNBLANK
+}
+
+/// Switch the panel off (`cut`) with the backlight: fade it out, then power it down. Not every panel driver does that
+/// (drm_panel_of_backlight), and without it the LEDs stay lit behind a panel that is off. The level is kept.
+pub fn panel_off(cut: impl FnOnce()) {
+    let level = get();
+    if !blanked() && level > 0 {
+        let _ = fade(0, OFF_MS);
+    }
+    cut();
+    let _ = blank(true);
+    let _ = set(level); // blanked: only remembered
+}
+
+/// Switch the panel on (`light`, returning once it is up) with the backlight still dark, then fade to the level it
+/// had: what the panel shows while it starts is not seen. Nothing but `light` if the backlight is on already.
+pub fn panel_on(light: impl FnOnce()) {
+    if !blanked() {
+        return light();
+    }
+    let level = match get() {
+        0 => saved(),
+        l => l,
+    };
+    let _ = set(0); // first: a panel driver with a backlight powers it up itself
+    light();
+    let _ = unblank_dark();
+    let _ = fade(level, ON_MS);
+}
+
+/// Power the backlight up at level 0, if it was down (a compositor that restarts while the screen is off).
+pub fn unblank_dark() -> std::io::Result<()> {
+    if blanked() {
+        set(0)?;
+        blank(false)?;
+    }
+    Ok(())
+}
+
+const OFF_MS: u64 = 160;
+const ON_MS: u64 = 240;
+
 #[cfg(test)]
 mod tests {
     use super::*;

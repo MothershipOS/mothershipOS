@@ -17,7 +17,6 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
 
 use crate::{CROSVM, GPU_LIBS, INPUTD, PRESENTER, Res, Vm, audio_slot, camera_nodes, env_or, err, follow, log_file, signal, video_decoder, video_encoder, wait_for};
 
@@ -113,7 +112,10 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     // zero copy: the guest's buffers are scanned out directly. Its page flips complete when the frame is on screen
     // (fenced flushes: guest/drivers/virtio_gpu, crosvm patch 0009, the presenter's frame callbacks), so it never
     // draws into the frame being scanned out. MSHIP_VM_PRESENT=copy: a GPU copy per frame instead
+    let _ = std::fs::remove_file(d.join(mship_core::device::DISPLAY_HELD)); // mothershipd writes it as it lends
+    // the presenter shows the VM on the display its handles name (MSHIP_VM_DIR's display.held)
     let presenter = vm.helpers.spawn("presenter", Command::new(PRESENTER).arg(d.join("display.sock"))
+        .env("MSHIP_VM_DIR", d.as_os_str())
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
     wait_for(&d.join("display.sock"), 30);
     // Android's display power -> the panel (ranchu logs it to the guest kernel log, console=hvc0, loglevel 5)
@@ -195,9 +197,9 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     if !native && env_or("MSHIP_VM_ZERO_COPY", "true") == "true" && std::path::Path::new(CF_LIBS).join("libGLESv2.so").exists() {
         cmd.env("LD_PRELOAD", format!("{CF_LIBS}/libGLESv2.so")).env("MSHIP_ZC_SOCK", format!("{ds}/display.sock-zc"));
     }
-    let mut child = cmd.spawn().map_err(|e| format!("crosvm: {e}"))?;
+    let mut child = crate::spawn_vmm(&mut cmd)?;
     println!("{}: crosvm {} ({})", vm.name, child.id(), if native { "native context" } else { "gfxstream" });
-    vm.lend_when_shown(child.id(), Some(Duration::from_secs(60)));
+    vm.lend_when_shown(child.id());
     let status = child.wait().map_err(err)?;
     Ok(status.code().unwrap_or(1))
 }

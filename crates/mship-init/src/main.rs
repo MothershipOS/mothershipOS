@@ -12,6 +12,10 @@
 //! Not as PID 1 (the RAM host's diagnostics): `mship-init kvm` (KVM API and VM creation),
 //! `mship-init reboot [MODE]` (sync and restart; MODE, e.g. bootloader, goes to reboot-mode).
 
+#[allow(dead_code)]
+mod anim;
+mod splash;
+
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -24,6 +28,8 @@ use std::time::Duration;
 const REVISION: &str = "6-rust";
 const GADGET: &str = "/sys/kernel/config/usb_gadget/m";
 const NEWROOT: &str = "/newroot";
+/// where the data partition is mounted when the root is a directory on it
+const DATA: &str = "/newdata";
 
 fn log(msg: &str) {
     if let Ok(mut k) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
@@ -89,6 +95,7 @@ fn dev_link_network() {
     rt.rt_genmask = sockaddr_in([0, 0, 0, 0]);
     rt.rt_gateway = sockaddr_in([10, 42, 0, 1]);
     rt.rt_flags = libc::RTF_UP | libc::RTF_GATEWAY;
+    rt.rt_metric = 2001; // metric + 1: behind Wi-Fi, as in the root's 10-usb0.network (the route survives the switch)
     unsafe {
         libc::ioctl(s, libc::SIOCADDRT, &rt);
         libc::close(s);
@@ -259,6 +266,11 @@ fn splash_fade_in() {
     let Some(f) = bl.as_ref().and_then(|b| fs::OpenOptions::new().write(true).open(b.join("brightness")).ok()) else {
         return log("SPLASH no backlight yet (the shell's fade brings it up)");
     };
+    // the boot animation (anim.rs) already raised the backlight to a visible level; don't dip it back to 0 and
+    // re-ramp (that would flicker). Only drive the fade when nothing has lit the panel yet.
+    if fs::read_to_string(bl.as_ref().unwrap().join("brightness")).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) > 0 {
+        return log("SPLASH backlight already up (boot animation) -- leaving it");
+    }
     let max: f64 = fs::read_to_string(bl.as_ref().unwrap().join("max_brightness")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(4095.0);
     let target = max * pct as f64 / 100.0;
     if unsafe { libc::fork() } != 0 {
@@ -281,12 +293,27 @@ fn try_root(helpers: &[i32]) {
     if fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "mship.ram")) {
         return log("ROOT_SKIP cmdline");
     }
-    let Some(d) = find_partition("mship-root") else { return log("ROOT_NOT_FOUND") };
     let _ = fs::create_dir_all(NEWROOT);
-    if let Err(e) = mount(&format!("/dev/{d}"), NEWROOT, "ext4", 0, None) {
+    // the partition named mship-root; a phone without one: the directory mship-root on the data partition (userdata)
+    let part = find_partition("mship-root");
+    let in_data = part.is_none();
+    let Some(d) = part.or_else(|| find_partition("userdata")) else { return log("ROOT_NOT_FOUND") };
+    let undo = || unsafe {
+        libc::umount(cstr(NEWROOT).as_ptr());
+        if in_data {
+            libc::umount(cstr(DATA).as_ptr());
+        }
+    };
+    let mounted = if in_data {
+        let _ = fs::create_dir_all(DATA);
+        mount(&format!("/dev/{d}"), DATA, "ext4", libc::MS_NOATIME, None).and_then(|()| mount(&format!("{DATA}/mship-root"), NEWROOT, "", libc::MS_BIND, None))
+    } else {
+        mount(&format!("/dev/{d}"), NEWROOT, "ext4", 0, None)
+    };
+    if let Err(e) = mounted {
+        undo();
         return log(&format!("ROOT_MOUNT_FAIL /dev/{d} ({e})"));
     }
-    let undo = || unsafe { libc::umount(cstr(NEWROOT).as_ptr()) };
     if !Path::new(NEWROOT).join("usr/lib/systemd/systemd").exists() {
         undo();
         return log("ROOT_NO_INIT");
@@ -304,7 +331,10 @@ fn try_root(helpers: &[i32]) {
     let release = kernel_release();
     let _ = fs::create_dir_all(Path::new(NEWROOT).join("usr/lib/modules").join(&release));
     unsafe { libc::sync() };
-    let _ = mount("none", NEWROOT, "", libc::MS_REMOUNT | libc::MS_RDONLY, None);
+    // read-only until systemd-remount-fs; the data partition stays writable (its other mounts share the superblock)
+    if !in_data {
+        let _ = mount("none", NEWROOT, "", libc::MS_REMOUNT | libc::MS_RDONLY, None);
+    }
     match modules(&release) {
         Ok(()) => log(&format!("MODULES {release} (from the boot image)")),
         Err(e) => log(&format!("MODULES_FAIL {release}: {e}")),
@@ -343,20 +373,36 @@ fn try_root(helpers: &[i32]) {
 // ---------------------------------------------------------------- the RAM host
 
 /// The kernel log (what `dmesg` shows)
-fn kernel_log() -> String {
+pub(crate) fn kernel_log() -> String {
     let n = unsafe { libc::klogctl(10, std::ptr::null_mut(), 0) }; // SYSLOG_ACTION_SIZE_BUFFER
     let mut buf = vec![0u8; n.max(1 << 16) as usize];
     let got = unsafe { libc::klogctl(3, buf.as_mut_ptr().cast(), buf.len() as i32) }; // SYSLOG_ACTION_READ_ALL
     String::from_utf8_lossy(&buf[..got.max(0) as usize]).into_owned()
 }
 
-fn ram_host() -> ! {
-    if let Ok(c) = fs::OpenOptions::new().read(true).write(true).open("/dev/console") {
+/// Where this init's own text and the RAM host's console shell go. With `console=tty0`, /dev/console is whatever
+/// terminal is on the panel, and the panel belongs to the boot splash: use a terminal that is not shown instead
+/// (its text: `cat /dev/vcs2` from the USB or telnet shell). A serial console is used as it is.
+fn text_console() -> &'static str {
+    let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
+    // the last one listed is /dev/console
+    let on_panel = active.split_whitespace().last().and_then(|c| c.strip_prefix("tty")).is_some_and(|n| n.parse::<u8>().is_ok());
+    if on_panel { "/dev/tty2" } else { "/dev/console" }
+}
+
+/// Point stdin, stdout and stderr (and so those of every child) at `text_console()`.
+fn use_text_console() {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(c) = fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(text_console()) {
         use std::os::fd::AsRawFd;
         for fd in 0..3 {
             unsafe { libc::dup2(c.as_raw_fd(), fd) };
         }
     }
+}
+
+fn ram_host() -> ! {
+    use_text_console();
     let klog = kernel_log();
     let el: Vec<&str> = klog.lines().filter(|l| { let l = l.to_lowercase(); l.contains("started at el") || l.contains("hyp mode") || l.contains("kvm [") }).take(3).collect();
     let kvm: Vec<&str> = klog.lines().filter(|l| l.to_lowercase().contains("kvm")).take(5).collect();
@@ -370,8 +416,103 @@ fn ram_host() -> ! {
     println!("==================================================================");
     println!(" Dropping to root shell on the serial console.\n");
     loop {
-        let _ = shell_on("/dev/console").and_then(|mut c| c.wait());
+        let _ = shell_on(text_console()).and_then(|mut c| c.wait());
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+// ---------------------------------------------------------------- the hardware watchdog
+
+// The APSS hardware watchdog (qcom-wdt @0x17980000, ~32 s to bite) runs from the bootloader through the
+// bringup hand-off; once control reaches mship, nothing keeps petting it, so the phone resets ~32 s later
+// unless we take over. The kernel's qcom-wdt driver owns /dev/watchdog but sets no max_hw_heartbeat_ms, so
+// the watchdog core runs NO auto-ping worker -- after qcom-wdt's single ping at probe nothing feeds it, and
+// its /dev/watchdog keepalive ioctl does not reliably reset the counter here either. The bringup kernel pets
+// it the direct, proven way: writing 1 to the WDT_RST register (phys 0x17980004) on a timer. We do exactly
+// the same from userspace via /dev/mem (measured to keep the phone alive indefinitely), and also feed
+// /dev/watchdog as a secondary.
+// SAFETY: this only ever FEEDS the watchdog; it never disables it (never writes WDT_EN=0, never closes
+// /dev/watchdog with the magic 'V'). The hardware stays armed; if this thread ever stops, the phone resets.
+const WDIOC_KEEPALIVE: libc::c_ulong = 0x8004_5705; // _IOR('W', 5, int)
+const WDT_BASE: libc::off_t = 0x1798_0000; // APSS watchdog register block (SDM845, kpss layout)
+const WDT_RST: usize = 0x04; // writing 1 here resets (pets) the bark/bite counter
+const WDT_STS: usize = 0x0c; // status register; read back to flush the pet write to hardware
+
+/// Pet the APSS hardware watchdog forever on a background thread, by writing 1 to WDT_RST (exactly the
+/// pet the bringup kernel uses) via /dev/mem, plus the /dev/watchdog keepalive. After each write we read a
+/// WDT register back: the /dev/mem mapping buffers writes, and the readback forces the pet through to the
+/// hardware (without it the register write does not take effect and the phone still bites ~32 s in).
+/// Best-effort and non-blocking. This only ever FEEDS the watchdog; it never disables it.
+fn watchdog_pet() {
+    std::thread::spawn(|| {
+        // Primary: map the WDT register block through /dev/mem (STRICT_DEVMEM allows this MMIO; it is not RAM).
+        let base: *mut u8 = {
+            let memfd = unsafe { libc::open(cstr("/dev/mem").as_ptr(), libc::O_RDWR | libc::O_SYNC | libc::O_CLOEXEC) };
+            if memfd < 0 {
+                std::ptr::null_mut()
+            } else {
+                let m = unsafe { libc::mmap(std::ptr::null_mut(), 0x1000, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, WDT_BASE) };
+                unsafe { libc::close(memfd) };
+                if m == libc::MAP_FAILED { std::ptr::null_mut() } else { m as *mut u8 }
+            }
+        };
+        // Secondary: the watchdog device node (appears when qcom-wdt probes). Opened O_WRONLY|O_CLOEXEC and
+        // never closed (closing it would stop the watchdog with NOWAYOUT off).
+        let mut wdfd = -1;
+        for _ in 0..100 {
+            wdfd = unsafe { libc::open(cstr("/dev/watchdog").as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+            if wdfd >= 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if base.is_null() && wdfd < 0 {
+            let _ = fs::write("/run/wdstatus", "FAIL: no /dev/mem and no /dev/watchdog -- cannot pet\n");
+            return log("WATCHDOG cannot pet (no /dev/mem, no /dev/watchdog) -- phone will reset");
+        }
+        let _ = fs::write("/run/wdstatus", &format!("petting: /dev/mem={} /dev/watchdog={}\n", !base.is_null(), wdfd >= 0));
+        log(&format!("WATCHDOG petting APSS wdt every 1 s (reg={}, /dev/watchdog={})", if base.is_null() { "no" } else { "yes" }, if wdfd < 0 { "no" } else { "yes" }));
+        // The pet loop does NO heap allocation (no format!/fs::write): it must never block or deadlock,
+        // including across the raw fork()s this process does later, or the APSS watchdog bites.
+        let nap = libc::timespec { tv_sec: 1, tv_nsec: 0 };
+        loop {
+            if !base.is_null() {
+                unsafe { std::ptr::write_volatile(base.wrapping_add(WDT_RST) as *mut u32, 1) }; // direct WDT_RST (the bringup pet)
+                unsafe { libc::msync(base.cast(), 0x1000, libc::MS_SYNC) }; // force the MMIO write back to hardware
+                let _ = unsafe { std::ptr::read_volatile(base.wrapping_add(WDT_STS) as *const u32) }; // and read it back
+            }
+            if wdfd >= 0 {
+                let mut arg: libc::c_int = 0;
+                unsafe { libc::ioctl(wdfd, WDIOC_KEEPALIVE, &mut arg) };
+            }
+            unsafe { libc::nanosleep(&nap, std::ptr::null_mut()) };
+        }
+    });
+}
+
+// ---------------------------------------------------------------- the sensor DSP (earliest bring-up)
+
+/// Kick the sensor DSP (SLPI) at the lowest feasible boot point so it is already booting while the rest of init
+/// runs; the root's mship-sensors then finds it up and attaches its file server instead of waiting on a cold
+/// start. Best-effort and guarded: it only writes `start` to a remoteproc whose name is SLPI-class AND is
+/// `offline`, so it does nothing on a dtb where SLPI is disabled (the clean-gpu dtb) -- the SLPI remoteproc node
+/// only exists when the sensors dtb variant (clean-gpu-sensors-...dtb) is booted. Firmware must be present for the
+/// PIL load to succeed; if it is not, the DSP simply stays offline and mship-sensors retries later (harmless).
+fn sensors_warmup() {
+    let Ok(dir) = fs::read_dir("/sys/class/remoteproc") else { return };
+    for e in dir.flatten() {
+        let p = e.path();
+        let name = fs::read_to_string(p.join("name")).unwrap_or_default();
+        let name = name.trim();
+        if !(name.contains("slpi") || name == "dsps" || name.contains("sdsp")) {
+            continue;
+        }
+        if fs::read_to_string(p.join("state")).map(|s| s.trim() == "offline").unwrap_or(false) {
+            match fs::write(p.join("state"), "start") {
+                Ok(()) => log(&format!("SENSORS warm-up: started remoteproc {name} early")),
+                Err(e) => log(&format!("SENSORS warm-up: {name} start failed ({e}) -- root mship-sensors will retry")),
+            }
+        }
     }
 }
 
@@ -384,12 +525,21 @@ fn init() -> ! {
     let _ = mount("proc", "/proc", "proc", 0, None);
     let _ = mount("sysfs", "/sys", "sysfs", 0, None);
     let _ = mount("devtmpfs", "/dev", "devtmpfs", 0, None);
+    use_text_console(); // nothing but the splash may write on the panel
+    watchdog_pet(); // feed the APSS hardware watchdog from here on, or the phone resets in ~25 s
     let _ = mount("tmpfs", "/tmp", "tmpfs", 0, None);
     let _ = fs::create_dir_all("/dev/pts");
     let _ = mount("devpts", "/dev/pts", "devpts", 0, None);
     let _ = mount("pstore", "/sys/fs/pstore", "pstore", 0, None);
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     log(&format!("INIT_REACHED revision={REVISION} kernel={}", release.trim()));
+    // the EL2 boot splash on the panel (the /bin/el2 binary: HYP melts and rises as EL2), as early as the
+    // framebuffer exists (forked; never blocks init). Replaces the old typed-log animation (anim.rs).
+    splash::start();
+    // the sensor DSP (SLPI) at the lowest feasible point: kick it off now so it is warm by the time the root's
+    // mship-sensors attaches. A strict no-op unless an SLPI-class remoteproc is present and offline (so it does
+    // nothing on the SLPI-disabled clean-gpu dtb) -- see MOTHERSHIP_BOOT_ANIM_SENSORS.md.
+    sensors_warmup();
     let helpers = dev_link();
     let _ = fs::create_dir_all("/sys/fs/cgroup");
     let _ = mount("none", "/sys/fs/cgroup", "cgroup2", 0, None);

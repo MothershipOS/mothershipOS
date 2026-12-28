@@ -38,11 +38,12 @@ fn session_scale() -> String {
 
 /// display-ext: leased to a VM, never sway's
 fn ext_out() -> String {
-    mship_core::device::output("external")
+    mship_core::device::output("display-ext")
 }
 const ASSOC: &str = "/var/lib/mothership/config/hardware.json";
-/// a repeated toggle (key bounce, re-announced key state) is ignored
-const DEBOUNCE: Duration = Duration::from_millis(1500);
+/// a repeated toggle (re-announced key state) is ignored; well under the shortest home hold (1 s, the volume pair), so
+/// one begun right after a hand-over counts
+const DEBOUNCE: Duration = Duration::from_millis(500);
 /// private: who holds what, for mothershipd's own restart only
 const RECOVER: &str = "/run/mothership/handover.recover";
 
@@ -50,8 +51,14 @@ fn conf(d: &Path) -> serde_json::Value {
     load_value(d.join("vm.json")).unwrap_or_default()
 }
 
+/// The VM's presenter shows it through a DRM lease: every launcher does; only a vm.json that says "window" doesn't.
+/// (A package may leave display_mode out, as the store's PixelOS 16 did: without the lease its panel stayed dark.)
 fn leased(d: &str) -> bool {
-    conf(Path::new(d))["display_mode"].as_str() == Some("lease")
+    lease_mode(&conf(Path::new(d)))
+}
+
+fn lease_mode(vm: &serde_json::Value) -> bool {
+    vm["display_mode"].as_str() != Some("window")
 }
 
 fn base(d: &str) -> String {
@@ -76,6 +83,23 @@ pub fn bridge(cmd: &str, path: &str) -> bool {
 fn ctl(d: &str, msg: &str) -> bool {
     let path = Path::new(d).join("input.ctl");
     path.exists() && UnixDatagram::unbound().is_ok_and(|s| s.send_to(msg.as_bytes(), &path).is_ok())
+}
+
+/// Each running VM's display handles into its directory (mship_core::device::DISPLAY_HELD): its presenter shows the
+/// VM on the display they name (mship_core::device::vm_output), and follows when they change.
+fn write_display_held(st: &BTreeMap<String, String>) {
+    for d in vm::running_dirs() {
+        let ds = d.to_string_lossy();
+        let held: Vec<&str> = ["display", "display-ext"].into_iter().filter(|it| st.get(*it).is_some_and(|h| *h == ds)).collect();
+        let want = held.iter().map(|h| format!("{h}\n")).collect::<String>();
+        let path = d.join(mship_core::device::DISPLAY_HELD);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(want.as_str()) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &want).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
 }
 
 /// The host's idle timeout (swayidle, in the session): off while a VM has the display.
@@ -174,8 +198,12 @@ impl Handover {
     fn assoc_save(&self, new: &BTreeMap<String, String>) -> Result<()> {
         let mut a: BTreeMap<String, String> = load_value(ASSOC).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         a.extend(new.clone());
+        // a fresh root has no config directory yet
+        if let Some(dir) = Path::new(ASSOC).parent() {
+            std::fs::create_dir_all(dir).map_err(|e| mship_host::util::Error(format!("{}: {e}", dir.display())))?;
+        }
         let tmp = format!("{ASSOC}.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&a).unwrap())?;
+        std::fs::write(&tmp, serde_json::to_string_pretty(&a).unwrap()).map_err(|e| mship_host::util::Error(format!("{tmp}: {e}")))?;
         let (uid, gid) = session::user();
         std::os::unix::fs::chown(&tmp, Some(uid), Some(gid))?;
         std::fs::rename(&tmp, ASSOC)?;
@@ -192,6 +220,7 @@ impl Handover {
 
     fn done(&self, i: &mut Inner) -> BTreeMap<String, String> {
         i.changed_at = Some(Instant::now());
+        write_display_held(&i.st);
         // survives a mothershipd restart while VMs hold hardware
         let tmp = format!("{RECOVER}.tmp");
         if std::fs::write(&tmp, serde_json::to_string(&i.st).unwrap()).is_ok() {
@@ -428,5 +457,18 @@ impl Handover {
         if !stale.is_empty() {
             self.done(&mut i);
         }
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::lease_mode;
+    use serde_json::json;
+
+    #[test]
+    fn lease_unless_a_window_is_asked_for() {
+        assert!(lease_mode(&json!({})));
+        assert!(lease_mode(&json!({"display_mode": "lease"})));
+        assert!(!lease_mode(&json!({"display_mode": "window"})));
     }
 }

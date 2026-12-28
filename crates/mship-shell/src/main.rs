@@ -8,6 +8,7 @@
 //! ([`terminal`]) has focus.
 
 mod broker;
+mod selfcheck;
 mod settings;
 mod store;
 mod system;
@@ -88,6 +89,8 @@ pub struct Shell {
     clock24: Cell<bool>,
     batt_short: RefCell<String>,
     home: RefCell<Option<Home>>,
+    /// the power menu is open
+    menu: Cell<bool>,
 }
 
 pub type S = Rc<Shell>;
@@ -209,7 +212,8 @@ impl Shell {
         g_phone.add(&phone);
 
         // the VMs: a search of the store, the installed ones, the store
-        let vms = Rows::new(group("Virtual machines", "Tap a VM for its hardware, performance and settings. Holding the assist key for 3 s returns here."));
+        let home = mship_core::device::home_key_name().map(|k| format!(" Holding the {k} for {} s returns here.", mship_core::device::home_hold_s())).unwrap_or_default();
+        let vms = Rows::new(group("Virtual machines", &format!("Tap a VM for its hardware, performance and settings.{home}")));
         let search = gtk::SearchEntry::builder().placeholder_text("Find VMs to install").hexpand(true).build();
         let me = Rc::downgrade(self);
         search.connect_activate(move |e| {
@@ -259,8 +263,37 @@ impl Shell {
             if resp != "go" {
                 return;
             }
-            s.toast(if vms.is_empty() { verb } else { "Shutting down the VMs…" });
-            s.ask(if reboot { Op::Reboot } else { Op::PowerOff }, |_| {});
+            s.power_go(reboot);
+        });
+        dlg.present(Some(&self.win));
+    }
+
+    fn power_go(self: &Rc<Self>, reboot: bool) {
+        let verb = if reboot { "Restart" } else { "Power off" };
+        self.toast(if self.vm_list().iter().any(|v| v.running) { "Shutting down the VMs…" } else { verb });
+        self.ask(if reboot { Op::Reboot } else { Op::PowerOff }, |_| {});
+    }
+
+    /// The power key was held (mothershipd's `keys` topic).
+    fn power_menu(self: &Rc<Self>) {
+        if self.menu.replace(true) {
+            return;
+        }
+        let running: Vec<String> = self.vm_list().into_iter().filter(|v| v.running).map(|v| v.name).collect();
+        let body = if running.is_empty() { String::new() } else { format!("These VMs are shut down first: {}.", running.join(", ")) };
+        let dlg = adw::AlertDialog::new(Some("Power"), Some(&esc(&body)));
+        dlg.add_response("cancel", "Cancel");
+        dlg.add_response("reboot", "Restart");
+        dlg.add_response("off", "Power off");
+        dlg.set_response_appearance("off", adw::ResponseAppearance::Destructive);
+        dlg.set_prefer_wide_layout(false);
+        let me = Rc::downgrade(self);
+        dlg.connect_response(None, move |_, resp| {
+            let Some(s) = me.upgrade() else { return };
+            s.menu.set(false);
+            if resp != "cancel" && resp != "close" {
+                s.power_go(resp == "reboot");
+            }
         });
         dlg.present(Some(&self.win));
     }
@@ -446,11 +479,12 @@ fn activate(app: &adw::Application) {
         win: win.clone(),
         nav,
         toasts,
-        broker: Broker::new(&[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Handles]),
+        broker: Broker::new(&[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Handles, Topic::Keys]),
         status: RefCell::default(),
         clock24: Cell::new(true),
         batt_short: RefCell::default(),
         home: RefCell::default(),
+        menu: Cell::new(false),
     });
     let me = Rc::downgrade(&sh);
     win.connect_focus_widget_notify(move |_| {
@@ -481,10 +515,21 @@ fn activate(app: &adw::Application) {
             s.on_status(st);
         }
     }));
+    // the power key held; the first value is only where the count stands
+    let me = Rc::downgrade(&sh);
+    let last: Cell<Option<u64>> = Cell::new(None);
+    std::mem::forget(sh.broker.listen(Topic::Keys, move |v| {
+        let Some(n) = v.and_then(|v| v["power_menu"].as_u64()) else { return };
+        if last.replace(Some(n)).is_some_and(|l| n > l)
+            && let Some(s) = me.upgrade()
+        {
+            s.power_menu();
+        }
+    }));
     let home = sh.home_page();
     sh.nav.add(&home);
     win.present();
-    // development: MSHIP_SHELL_PAGE=phone|performance|vm:<dir> opens that page (screenshots without touch)
+    // development: MSHIP_SHELL_PAGE=phone|performance|check|store|vm:<dir> opens that page (screenshots without touch)
     if let Ok(want) = std::env::var("MSHIP_SHELL_PAGE") {
         let me = Rc::downgrade(&sh);
         glib::timeout_add_seconds_local(2, move || {
@@ -492,6 +537,8 @@ fn activate(app: &adw::Application) {
                 match want.split_once(':') {
                     Some(("vm", d)) => s.push(&vm::vm_page(&s, d)),
                     _ if want == "performance" => s.push(&system::resources_page(&s)),
+                    _ if want == "check" => s.push(&selfcheck::check_page(&s)),
+                    _ if want == "store" => s.push(&store::store_page(&s)),
                     _ => s.push(&settings::phone_page(&s)),
                 }
             }

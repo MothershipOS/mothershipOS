@@ -85,32 +85,46 @@ pub fn panel_output() -> String {
     panel().map(|p| p.output).unwrap_or_else(|| "DSI-1".into())
 }
 
-/// A VM's vm.json "output" as a connector name: "panel" (the built-in panel), "external" (the first connected other
-/// connector, e.g. a USB-C DisplayPort monitor; "DP-1" when none), or a connector name.
-pub fn output(name: &str) -> String {
-    match name {
-        "panel" => panel_output(),
-        "external" => entries("/sys/class/drm")
-            .into_iter()
-            .find_map(|p| {
-                let n = p.file_name()?.to_string_lossy().into_owned();
-                let (card, out) = n.split_once('-')?;
-                (card.starts_with("card") && !BUILT_IN.iter().any(|t| out.starts_with(&format!("{t}-"))) && !out.starts_with("Writeback")
-                    && read(p.join("status")).as_deref() == Some("connected"))
-                    .then(|| out.to_string())
-            })
-            .unwrap_or_else(|| "DP-1".into()),
-        n => n.into(),
+/// The external display's connector while a monitor is connected to it (e.g. USB-C DisplayPort alt mode): the
+/// first connected connector that isn't a built-in panel.
+pub fn external_output() -> Option<String> {
+    entries("/sys/class/drm").into_iter().find_map(|p| {
+        let n = p.file_name()?.to_string_lossy().into_owned();
+        let (card, out) = n.split_once('-')?;
+        (card.starts_with("card") && !BUILT_IN.iter().any(|t| out.starts_with(&format!("{t}-"))) && !out.starts_with("Writeback")
+            && read(p.join("status")).as_deref() == Some("connected"))
+            .then(|| out.to_string())
+    })
+}
+
+/// A display handle's connector: "display" the panel, "display-ext" the external display (its usual name, "DP-1",
+/// while no monitor is connected: sway accepts lease commands for it ahead).
+pub fn output(handle: &str) -> String {
+    match handle {
+        "display-ext" | "external" => external_output().unwrap_or_else(|| "DP-1".into()),
+        _ => panel_output(),
     }
 }
 
-/// vm.json "output" names the built-in panel ("panel" or the panel's connector).
-pub fn is_panel(name: &str) -> bool {
-    match name {
-        "panel" => true,
-        "external" => false,
-        n => n == panel_output(),
+/// The file in a VM's directory with the display handles it holds, one per line (mothershipd writes it on every
+/// handover change).
+pub const DISPLAY_HELD: &str = "display.held";
+
+/// The display handles a VM holds now.
+pub fn display_held(vm_dir: &Path) -> Vec<String> {
+    read(vm_dir.join(DISPLAY_HELD)).map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()).unwrap_or_default()
+}
+
+/// Where a VM's screen goes, from the display handles it holds: the external display while it holds display-ext
+/// and a monitor is connected, else the panel while it holds display; None: no screen now.
+pub fn vm_output(vm_dir: &Path) -> Option<String> {
+    let held = display_held(vm_dir);
+    if held.iter().any(|h| h == "display-ext")
+        && let Some(o) = external_output()
+    {
+        return Some(o);
     }
+    held.iter().any(|h| h == "display").then(panel_output)
 }
 
 /// The backlight: device.json backlight (a /sys/class/backlight name), else the first one.
@@ -215,10 +229,49 @@ pub fn power_keys() -> Vec<Input> {
         .collect()
 }
 
-/// The key that, held, switches the screen between mothershipOS and the VM: device.json home_key (a key code),
-/// default KEY_SEARCH; 0: none (a phone without a spare key).
+/// device.json home_key (a key code), default KEY_SEARCH; 0: no spare key.
 pub fn home_key() -> u16 {
     conf()["home_key"].as_u64().map_or(KEY_SEARCH, |k| k as u16)
+}
+
+/// The keys that, held together, switch the screen between mothershipOS and the VM: the home key, or both volume keys
+/// on a phone without a spare key (home_key 0, or not set and no device has the default).
+pub fn home_keys() -> Vec<u16> {
+    let set = conf()["home_key"].as_u64().is_some();
+    home_keys_of(home_key(), set || inputs().iter().any(|i| i.is_keys() && i.has_key(home_key())))
+}
+
+fn home_keys_of(key: u16, there: bool) -> Vec<u16> {
+    if key != 0 && there { vec![key] } else { vec![KEY_VOLUMEUP, KEY_VOLUMEDOWN] }
+}
+
+/// How long they are held: 3 s for a key with a use of its own, 1 s for both volume keys (nobody holds them by accident).
+pub fn home_hold_s() -> u64 {
+    if home_keys().len() > 1 { 1 } else { 3 }
+}
+
+/// The home key(s) as the UI names them: "assist key", "volume up and down keys".
+pub fn home_key_name() -> Option<String> {
+    keys_name(&home_keys())
+}
+
+fn keys_name(keys: &[u16]) -> Option<String> {
+    match keys {
+        [KEY_VOLUMEUP, KEY_VOLUMEDOWN] => Some("volume up and down keys".into()),
+        [k] => key_name(*k),
+        _ => None,
+    }
+}
+
+fn key_name(key: u16) -> Option<String> {
+    Some(match key {
+        0 => return None,
+        KEY_SEARCH => "assist key".into(),
+        KEY_VOLUMEUP => "volume up key".into(),
+        KEY_VOLUMEDOWN => "volume down key".into(),
+        KEY_POWER => "power key".into(),
+        k => format!("key {k}"),
+    })
 }
 
 /// Event nodes joined by commas (mship-inputd's arguments).
@@ -345,6 +398,18 @@ pub fn wifi_iface() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_key_names() {
+        assert_eq!(key_name(0), None);
+        assert_eq!(key_name(KEY_SEARCH).as_deref(), Some("assist key"));
+        assert_eq!(key_name(KEY_VOLUMEUP).as_deref(), Some("volume up key"));
+        assert_eq!(home_keys_of(KEY_SEARCH, true), [KEY_SEARCH]);
+        // no spare key: both volume keys
+        assert_eq!(home_keys_of(0, true), [KEY_VOLUMEUP, KEY_VOLUMEDOWN]);
+        assert_eq!(home_keys_of(KEY_SEARCH, false), [KEY_VOLUMEUP, KEY_VOLUMEDOWN]);
+        assert_eq!(keys_name(&home_keys_of(0, true)).as_deref(), Some("volume up and down keys"));
+    }
 
     #[test]
     fn bitmaps() {

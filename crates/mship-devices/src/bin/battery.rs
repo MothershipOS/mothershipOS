@@ -22,6 +22,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use mship_core::handle::{Direction, Handle};
+use serde_json::{Value, json};
+
 use mship_devices::{for_session, fresh, log, poll, publish_handles, read_uevent, uevents};
 
 const PSY: &str = "/sys/class/power_supply";
@@ -50,9 +52,14 @@ fn word(v: Option<&String>) -> String {
     v.filter(|v| !v.is_empty()).map_or("unknown".into(), |v| v.trim().to_lowercase().replace(' ', "-"))
 }
 
+/// The phone's own battery (not a peripheral's)
+fn is_battery(p: &Props) -> bool {
+    p.get("type").is_some_and(|t| t == "Battery") && p.get("scope").is_none_or(|s| s != "Device")
+}
+
 /// The state from every supply's properties (pure).
 fn state_from(supplies: &BTreeMap<String, Props>) -> State {
-    let bat = supplies.values().find(|p| p.get("type").is_some_and(|t| t == "Battery") && p.get("scope").is_none_or(|s| s != "Device"));
+    let bat = supplies.values().find(|p| is_battery(p));
     let ac = supplies
         .values()
         .any(|p| p.get("type").is_some_and(|t| t != "Battery") && p.get("online").is_some_and(|o| o == "1"));
@@ -73,10 +80,23 @@ fn state_from(supplies: &BTreeMap<String, Props>) -> State {
     st
 }
 
+/// What the handle says about the phone's battery (docs/contracts/mship.battery-1.md, Caps; pure).
+fn caps_from(supplies: &BTreeMap<String, Props>) -> Value {
+    let bat = supplies.values().find(|p| is_battery(p));
+    let text = |k: &str| bat.and_then(|b| b.get(k)).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| "unknown".into());
+    let design = bat.and_then(|b| b.get("charge_full_design").or(b.get("charge_full"))).and_then(|v| v.parse::<i64>().ok());
+    json!({"present": bat.is_some_and(|b| b.get("present").is_none_or(|p| p == "1")), "technology": text("technology"),
+           "charge_full_design_uah": design.unwrap_or(0), "model": text("model_name")})
+}
+
 fn read_state() -> State {
+    state_from(&supplies())
+}
+
+fn supplies() -> BTreeMap<String, Props> {
     let mut names: Vec<String> = std::fs::read_dir(PSY).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    state_from(&names.into_iter().map(|n| { let p = props(&n); (n, p) }).collect())
+    names.into_iter().map(|n| { let p = props(&n); (n, p) }).collect()
 }
 
 fn line(st: &State) -> String {
@@ -124,7 +144,7 @@ fn serve() -> std::io::Result<()> {
     let l = UnixListener::bind(SOCK)?;
     for_session(Path::new(SOCK), 0o660);
     l.set_nonblocking(true)?;
-    publish_handles("battery", &[Handle::new("battery:0", "mship.battery", "Battery status", "battery-good-symbolic", Direction::In, "").every_vm(None)]);
+    publish_handles("battery", &[Handle::new("battery:0", "mship.battery", "Battery status", "battery-good-symbolic", Direction::In, "").every_vm(None).caps(caps_from(&supplies()))]);
     let ue = uevents().map_err(|e| log(format!("no uevents ({e}), polling only"))).ok();
     let mut s = Service { clients: vec![], sent: None };
     s.update();
@@ -204,6 +224,13 @@ mod tests {
         assert_eq!(line(&state_from(&s)), "ac=1 present=1 status=not-charging percent=80 voltage=4000000 current=-5000 \
                                            charge_counter=4000000 charge_full=5000000 temp=312 health=good\n");
         assert_eq!(line(&state_from(&BTreeMap::new())), "ac=0 present=0\n");
+    }
+
+    #[test]
+    fn caps() {
+        let s = BTreeMap::from([("bms".to_string(), p(&[("type", "Battery"), ("technology", "Li-ion"), ("charge_full_design", "3400000")]))]);
+        assert_eq!(caps_from(&s), json!({"present": true, "technology": "Li-ion", "charge_full_design_uah": 3400000, "model": "unknown"}));
+        assert_eq!(caps_from(&BTreeMap::new())["present"], json!(false));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+[package]
+name = "mship-testguest"
+description = "mothershipOS test guest: the init of the small VM the handle tests run in"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true

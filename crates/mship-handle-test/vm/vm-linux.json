@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "name": "Handle test (Linux)",
+  "cid": 77,
+  "min_mothership": "2026.1",
+  "platform": {
+    "id": "efi-virt-arm64",
+    "version": "1.0"
+  },
+  "boot": {
+    "kernel": "pkg/Image",
+    "disk": "disk.img",
+    "params": "root=/dev/vda ro init=/init console=tty1 loglevel=5"
+  },
+  "resources": {
+    "cpus": 2,
+    "memory_mb": 1024
+  },
+  "slots": {
+    "display": {
+      "contract": "mship.display",
+      "version": "1.0"
+    },
+    "touch": {
+      "contract": "mship.touch",
+      "version": "1.0"
+    },
+    "keys": {
+      "contract": "mship.keys",
+      "version": "1.0"
+    },
+    "gpu": {
+      "contract": "mship.gpu",
+      "version": "1.0",
+      "params": {
+        "context_types": [
+          "drm",
+          "cross-domain"
+        ]
+      }
+    },
+    "internet": {
+      "contract": "mship.net-shared",
+      "version": "1.0",
+      "required": false
+    },
+    "battery": {
+      "contract": "mship.battery",
+      "version": "1.0",
+      "required": false
+    },
+    "usb": {
+      "contract": "mship.usb",
+      "version": "1.0",
+      "required": false
+    },
+    "camera": {
+      "contract": "mship.camera",
+      "version": "1.0",
+      "required": false
+    }
+  },
+  "log": "launch.log"
+}

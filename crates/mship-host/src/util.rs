@@ -94,7 +94,7 @@ pub fn run_input(cmd: &str, args: &[&str], input: Option<&str>) -> Output {
     c.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = match c.spawn() {
         Ok(child) => child,
-        Err(e) => return Output { code: 127, stdout: String::new(), stderr: format!("{cmd}: {e}") },
+        Err(e) => return Output { code: 127, stdout: String::new(), stderr: mship_core::programs::failed(cmd, &e) },
     };
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         use std::io::Write;

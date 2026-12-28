@@ -2,9 +2,6 @@
 
 - **Works:** the touchscreen in PixelOS while the `display` group is attached; the device is `mship-touch` at the
   panel's size on every phone (the host's touchscreen found by its capabilities, mship_core::device).
-- **Needs work:**
-  - Release does not cancel active contacts (no palm cancel, no lift).
-  - Contacts already down at attach are forwarded mid-gesture.
 - **Not implemented:** a touch device on `efi-virt-arm64`; its input is the monitor's or dock's USB devices
   (`mship.usb`).
 

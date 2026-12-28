@@ -46,7 +46,7 @@ struct Buf {
 
 #[derive(Default)]
 pub struct Stats {
-    on: bool,
+    pub on: bool,
     t0: Option<Instant>,
     pub commits: u32,
     frames: u32,
@@ -57,6 +57,10 @@ pub struct Stats {
     pub copy_us: u64,
     pub copy_max_us: u64,
     pub no_slot: u32,
+    /// zero copy: frames given to the display with their drawing not finished (the display driver waits for it), and
+    /// buffers drawn into while on screen (seen as glitches)
+    pub unfinished: u32,
+    pub overdrawn: u32,
 }
 
 impl Stats {
@@ -80,7 +84,7 @@ impl Stats {
             } else {
                 String::new()
             };
-            log(format!("stats/s: crosvm commits {}, zc frames {}, flips {}, dropped {}{copies}", self.commits, self.frames, self.flips, self.dropped));
+            log(format!("stats/s: crosvm commits {}, zc frames {}, flips {}, dropped {}, unfinished {}, overdrawn {}{copies}", self.commits, self.frames, self.flips, self.dropped, self.unfinished, self.overdrawn));
         }
         *self = Stats { on: true, t0: Some(Instant::now()), ..Default::default() };
     }

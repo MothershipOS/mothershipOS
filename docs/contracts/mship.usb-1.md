@@ -30,6 +30,9 @@ plugged in later. The host keeps the USB controllers, the port's power and role,
   from the host carries over.
 - **Excluded:** devices listed in the host's configuration (a phone's internal USB devices) are never
   attached.
+- **Billboard devices stay on the host:** a USB Billboard device (device class `0x11`) is never attached. A
+  USB-C device presents one only when its alternate mode (e.g. DisplayPort, Thunderbolt) was not entered;
+  the guest can do nothing with it. It is shown in `status` (`"billboard": true`).
 
 ## Caps
 `max_speed` (`high`, `super`), `ports` (number of root ports the guest controller has). The device list is

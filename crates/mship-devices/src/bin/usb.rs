@@ -9,6 +9,10 @@
 //! Control: datagrams on /run/mothership/usb.sock, one reply each: `attach <vm>` (lend the USB devices to the VM,
 //! by its directory name), `detach <vm> [user|screen|stop|revoked|gone]`, `status`.
 //!
+//! USB Billboard devices (device class 0x11) stay on the host too: a USB-C device presents one only when its
+//! alternate mode was not entered (e.g. a Thunderbolt-only dock on a port without Thunderbolt), and the guest can
+//! do nothing with it.
+//!
 //! Configuration: /etc/mothership/usb.json {"exclude": ["<port path>" | "<vid>:<pid>", ...]}: devices the host
 //! always keeps. VMM: crosvm (control socket <vm dir>/crosvm.sock, `crosvm usb attach`).
 
@@ -33,6 +37,8 @@ const SYS: &str = "/sys/bus/usb/devices";
 const REASONS: &[&str] = &["user", "screen", "stop", "revoked", "gone"];
 /// _IO('U', 20)
 const USBDEVFS_RESET: libc::c_ulong = 0x5514;
+/// root ports of the guest's controller (crosvm's xHCI: 8 USB 2 and 8 USB 3)
+const PORTS: u32 = 16;
 const RESCAN: Duration = Duration::from_secs(5);
 /// before a failed attach is tried again
 const RETRY: Duration = Duration::from_secs(30);
@@ -45,6 +51,8 @@ struct Dev {
     pid: String,
     product: String,
     hub: bool,
+    /// a USB-C device whose alternate mode was not entered (USB Billboard Device Class 1.2)
+    billboard: bool,
 }
 
 /// a device by port path ("1-1.2"; root hubs are usbN, interfaces have ':')
@@ -67,13 +75,15 @@ fn devices() -> BTreeMap<String, Dev> {
                 return None;
             }
             let product = [attr(&n, "product"), attr(&n, "manufacturer")].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| "?".into());
+            let class = attr(&n, "bDeviceClass");
             Some((n.clone(), Dev {
                 bus: attr(&n, "busnum").parse().unwrap_or(0),
                 dev: attr(&n, "devnum").parse().unwrap_or(0),
                 vid: attr(&n, "idVendor"),
                 pid: attr(&n, "idProduct"),
                 product,
-                hub: attr(&n, "bDeviceClass") == "09",
+                hub: class == "09",
+                billboard: class == "11",
             }))
         })
         .collect()
@@ -171,6 +181,8 @@ struct Service {
     failed: BTreeMap<(String, u32, String), Instant>,
     /// why the devices of a VM that is no longer the owner go back (the last detach's reason)
     revoked: &'static str,
+    /// (port path, devnum) of Billboard devices already logged
+    billboards: Vec<(String, u32)>,
 }
 
 impl Service {
@@ -214,7 +226,7 @@ impl Service {
     }
 
     fn lendable(&self, path: &str, d: &Dev) -> bool {
-        !d.hub && !self.exclude.iter().any(|e| e == path || *e == format!("{}:{}", d.vid, d.pid))
+        !d.hub && !d.billboard && !self.exclude.iter().any(|e| e == path || *e == format!("{}:{}", d.vid, d.pid))
     }
 
     fn attach(&mut self, path: &str, d: &Dev) -> bool {
@@ -253,6 +265,13 @@ impl Service {
     /// attach what the owner should have, release what is gone or not the owner's
     fn sync(&mut self) {
         let now = devices();
+        self.billboards.retain(|(p, n)| now.get(p).is_some_and(|d| d.dev == *n));
+        for (path, d) in now.iter().filter(|(_, d)| d.billboard) {
+            if !self.billboards.contains(&(path.clone(), d.dev)) {
+                log(format!("{path} {}:{} {}: USB Billboard, kept on the host: the USB-C device's alternate mode (video) was not entered", d.vid, d.pid, d.product));
+                self.billboards.push((path.clone(), d.dev));
+            }
+        }
         let held: Vec<(String, u32, String)> = self.attached.iter().map(|(p, a)| (p.clone(), a.d.dev, a.vm.clone())).collect();
         for (path, dev, vm) in held {
             match now.get(&path) {
@@ -324,13 +343,15 @@ fn serve() -> std::io::Result<()> {
         .and_then(|c| serde_json::from_value(c["exclude"].clone()).ok())
         .unwrap_or_default();
     let owner = Some(rd(OWNER)).filter(|o| !o.is_empty());
-    let mut s = Service { exclude, owner, attached: BTreeMap::new(), failed: BTreeMap::new(), revoked: "revoked" };
+    let mut s = Service { exclude, owner, attached: BTreeMap::new(), failed: BTreeMap::new(), revoked: "revoked", billboards: vec![] };
     s.recover();
     let ue = uevents().map_err(|e| log(format!("no uevents ({e}), rescanning only"))).ok();
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL)?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("usb", &[Handle::new("usb:host", "mship.usb", "USB devices", "media-removable-symbolic", Direction::Both, "usb").control(CTL, None)]);
+    publish_handles("usb", &[Handle::new("usb:host", "mship.usb", "USB devices", "media-removable-symbolic", Direction::Both, "usb")
+        .caps(json!({"max_speed": max_speed(), "ports": PORTS}))
+        .control(CTL, None)]);
     log(format!("serving {CTL}; {} USB devices, lent to {}", devices().len(), s.owner.as_deref().unwrap_or("nobody")));
     loop {
         let mut fds = vec![ctl.as_raw_fd()];
@@ -369,6 +390,14 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+/// The fastest of the phone's own controllers: "super" (5 Gbit/s and more) or "high".
+fn max_speed() -> &'static str {
+    let fast = std::fs::read_dir(SYS).into_iter().flatten().flatten().any(|e| {
+        e.file_name().to_string_lossy().starts_with("usb") && rd(e.path().join("speed")).parse::<u32>().is_ok_and(|s| s >= 5000)
+    });
+    if fast { "super" } else { "high" }
 }
 
 #[cfg(test)]

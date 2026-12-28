@@ -48,6 +48,8 @@ pub fn phone_page(s: &S) -> adw::NavigationPage {
         ("Display", "brightness, scale, screen & sleep", "video-display-symbolic", display_page),
         ("Region & time", "country (Wi-Fi rules), time zone, clock", "preferences-system-time-symbolic", region_page),
     ]);
+    let g_check = group("", "");
+    nav(&g_check, &[("Self check", "is everything there to install and run VMs", "object-select-symbolic", crate::selfcheck::check_page)]);
     // who owns which hardware (changed on each VM's page)
     let hw = Rows::new(group("Hardware", ""));
     let g_more = group("", "");
@@ -60,7 +62,7 @@ pub fn phone_page(s: &S) -> adw::NavigationPage {
     r_pow.add_suffix(&button("Restart", None, with(s, |s| s.power_dialog(true))));
     r_pow.add_suffix(&button("Power off", Some("destructive-action"), with(s, |s| s.power_dialog(false))));
     g_pow.add(&r_pow);
-    let p = page("Phone", &[&g_perf, &g_conn, &g_dev, &hw.group, &g_more, &g_pow], None);
+    let p = page("Phone", &[&g_perf, &g_conn, &g_dev, &g_check, &hw.group, &g_more, &g_pow], None);
     let upd = {
         let (me, hw) = (Rc::downgrade(s), hw.clone());
         move || {
@@ -1072,7 +1074,7 @@ pub fn display_page(s: &S) -> adw::NavigationPage {
     });
     g.add(&scale);
 
-    let gp = group("Screen & sleep", "The power key turns the screen off and on.");
+    let gp = group("Screen & sleep", "The power key turns the screen off and on. Hold it for the power menu.");
     let x = Rc::new(Display {
         to: adw::ComboRow::builder().title("Turn screen off after").model(&strings(&TIMEOUTS.iter().map(|t| t.1).collect::<Vec<_>>())).build(),
         sleep: adw::SwitchRow::builder().title("Sleep when the screen is off").subtitle("when every VM agrees (Power votes)").build(),

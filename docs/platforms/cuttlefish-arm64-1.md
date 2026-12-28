@@ -30,7 +30,7 @@ implements it with crosvm; the VMM is not part of the contract.
 | serial | one 8250 UART used as earlycon |
 | vsock | one vsock device; the host allocates the CID. Port 5555 (adb) is the guest's; host-side services the guest expects (lights) are answered or drained; host port 9600 = `modem` slot (`mship.modem`, AT); host port 9700 = `fingerprint` slot (`mship.fingerprint`, length-prefixed JSON) |
 | network | four virtio-net cards (`crates/mship-core/src/vmnet.rs`), blank until their handle is attached, at fixed PCI addresses 00:1c.0 to 00:1f.0 (the guest kernel names them by PCI address), in order: eth0 = data path of the `modem` slot (mobile data; never connected without it), eth1 (ethernet, never connected), eth2 = `internet` slot, eth3 = data path of the `wifi` slot. Without a `mship.wifi` slot, eth2 is wrapped by virt_wifi as `wlan0` (Cuttlefish default). With one, `mship_wifi` on eth3 is `wlan0` and eth2 stays ethernet |
-| battery | `mship.battery`: one goldfish battery (device tree `google,goldfish-battery`, at MMIO 0x20e9000 with the current crosvm and device set) |
+| battery | `mship.battery`: one goldfish battery (device tree `google,goldfish-battery`, at MMIO 0x20e9000 with the current crosvm and device set). Also how the host shuts Android down: the battery reads 0 %, discharging, no charger |
 | USB | `mship.usb`: crosvm's xHCI controller on PCI (root hubs `usb1`/`usb2`); devices hotplugged by the host |
 | GPU / display | `mship.gpu`, `mship.display` |
 | input | `mship.touch`, `mship.keys` |

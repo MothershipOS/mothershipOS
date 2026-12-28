@@ -20,8 +20,7 @@ for_window [app_id="^foot$"] move container to workspace terminal, workspace ter
 exec wvkbd-mobintl --hidden -H 300 -L 220
 exec /usr/local/bin/mship-shell
 # the home key (device.json home_key) is unbound: holding it for 3 s goes home (mothershipd reads it)
-# power key = screen off/on (sleep follows via mothershipd); idle timeout from Settings › Display
-bindsym --locked XF86PowerOff exec /usr/local/bin/mship screen toggle
+# the power key is unbound: mothershipd reads it (short: screen off/on, held: power menu); idle timeout from Settings › Display
 exec /usr/local/bin/mship idle
 # hardware buttons go to the focused VM (its input bridge), not to pactl
 unbindsym --locked XF86AudioLowerVolume

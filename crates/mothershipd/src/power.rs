@@ -107,8 +107,8 @@ pub fn freq_floor(freqs: &[u64], top: u64, level: Level) -> u64 {
 }
 
 fn vote_from(r: VoteRequest, source: &str) -> Vote {
-    let mut reason = r.reason;
-    reason.truncate(200);
+    // (characters, not bytes: truncate() panics inside a multi-byte letter, and the guest chooses the text)
+    let reason: String = r.reason.chars().take(200).collect();
     Vote { state: r.state, may_sleep: r.may_sleep, demand: r.demand, reason, seq: r.seq, updated: Some(now()),
            source: source.into(), name: None }
 }
@@ -385,7 +385,7 @@ impl Power {
             } else {
                 match i.entries.get(n) {
                     Some(e) if t - e.updated.unwrap_or(0.0) <= STALE => Vote { name, ..e.clone() },
-                    None if let Some(&on) = i.screens.get(n) => seen_vote(n, on, name),
+                    None if i.screens.contains_key(n) => seen_vote(n, i.screens[n], name),
                     e => Vote {
                         state: VoteState::Unknown, may_sleep: false, demand: BTreeMap::new(),
                         reason: match e {

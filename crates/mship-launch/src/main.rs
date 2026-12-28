@@ -364,7 +364,8 @@ pub struct Helpers(Mutex<Vec<(String, Child)>>);
 
 impl Helpers {
     pub fn spawn(&self, name: &str, cmd: &mut Command) -> Res<u32> {
-        let c = cmd.stdin(Stdio::null()).spawn().map_err(|e| format!("{name}: {e}"))?;
+        let c = cmd.stdin(Stdio::null()).spawn()
+            .map_err(|e| format!("{name}: {}", mship_core::programs::failed(&cmd.get_program().to_string_lossy(), &e)))?;
         let pid = c.id();
         self.0.lock().unwrap().push((name.into(), c));
         Ok(pid)
@@ -406,7 +407,8 @@ pub struct Vm {
     pub helpers: Helpers,
     /// set when the VM ends: helper threads stop
     pub stop: Arc<AtomicBool>,
-    cleaned: AtomicBool,
+    /// held while cleaning up: a second caller waits for the first to finish
+    cleaned: Mutex<bool>,
     /// the profile's own cleanup, before the hardware is given back
     pub before_release: Mutex<Option<Cleanup>>,
 }
@@ -446,12 +448,11 @@ impl Vm {
     }
 
     /// Lend the VM what is assigned to it once crosvm has connected its display (the guest's first frame: a first
-    /// boot can take long), while the VM still runs.
-    pub fn lend_when_shown(self: &Arc<Self>, vm_pid: u32, limit: Option<Duration>) {
+    /// boot takes minutes on a slower phone), while the VM still runs.
+    pub fn lend_when_shown(self: &Arc<Self>, vm_pid: u32) {
         let me = self.clone();
         std::thread::spawn(move || {
-            let t = std::time::Instant::now();
-            while signal(vm_pid, 0) && limit.is_none_or(|l| t.elapsed() < l) && !me.stop.load(Ordering::Relaxed) {
+            while signal(vm_pid, 0) && !me.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
                 if std::fs::read_to_string(me.path("display.log")).is_ok_and(|l| l.contains("crosvm window")) {
                     daemon(Op::HandoverGive { vm: me.dir_str(), items: vec![] });
@@ -463,7 +464,8 @@ impl Vm {
 
     /// The VM ended (or the launcher was stopped): the profile's cleanup, the hardware back, the helpers stopped.
     pub fn cleanup(&self) {
-        if self.cleaned.swap(true, Ordering::SeqCst) {
+        let mut cleaned = self.cleaned.lock().unwrap();
+        if std::mem::replace(&mut *cleaned, true) {
             return;
         }
         self.stop.store(true, Ordering::SeqCst);
@@ -471,14 +473,14 @@ impl Vm {
             f(self);
         }
         // the VMM (our child) ends with us: a launcher stopped while its guest ignores the power button must not
-        // leave crosvm running
+        // leave crosvm running. Known by its program: crosvm renames its process to the VM's name (--name)
         let me = std::process::id().to_string();
         let children: Vec<u32> = std::fs::read_dir("/proc").into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
             .filter(|p| std::fs::read_to_string(format!("/proc/{p}/stat")).ok()
                 .and_then(|s| s.rsplit_once(')').map(|(_, r)| r.split_whitespace().nth(1).map(String::from)))
                 .flatten().as_deref() == Some(me.as_str()))
-            .filter(|p| std::fs::read_to_string(format!("/proc/{p}/comm")).is_ok_and(|c| c.trim() == "crosvm"))
+            .filter(|p| mship_core::vmm::is_vmm(*p))
             .collect();
         for p in &children {
             signal(*p, libc::SIGTERM);
@@ -494,8 +496,33 @@ impl Vm {
         }
         daemon(Op::HandoverRelease { vm: self.dir_str() }); // only this VM's: other VMs keep theirs
         self.helpers.stop_all();
+        let _ = std::fs::remove_file(self.path("crosvm.sock"));
         let _ = std::fs::remove_file(self.path("run.pid"));
     }
+}
+
+/// Start the VMM from the main thread (which then waits for it): the kernel kills it if the launcher dies without its
+/// cleanup, so a VM never runs on without one.
+pub fn spawn_vmm(cmd: &mut Command) -> Res<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    let me = std::process::id() as i32;
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // the launcher died before the prctl
+            if libc::getppid() != me {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            // on_signals blocks these in every thread; a child inherits that, and SIGTERM must reach the VMM
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    cmd.spawn().map_err(|e| mship_core::programs::failed(&cmd.get_program().to_string_lossy(), &e))
 }
 
 /// SIGTERM/SIGINT/SIGHUP (vm.stop, the session ending): clean up, exit 143. Blocked here, before any thread starts,
@@ -536,7 +563,7 @@ fn run() -> Res<i32> {
         conf: Value::Object(m.data.clone()),
         helpers: Helpers::default(),
         stop: Arc::new(AtomicBool::new(false)),
-        cleaned: AtomicBool::new(false),
+        cleaned: Mutex::new(false),
         before_release: Mutex::new(None),
     });
     // vm.json "env" (debugging, e.g. MSHIP_VM_DISPLAY_STATS): for crosvm and the helpers too; set before any thread

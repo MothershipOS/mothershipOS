@@ -1,11 +1,18 @@
 //! mship-presenter: the mothershipOS VM display presenter. It shows a VM on a display through a DRM lease.
 //!
 //! `mship-presenter <socket path>`
-//! - MSHIP_VM_OUTPUT=<connector>: the display to lease (default DSI-1, the panel; DP-1 = the USB-C external display)
+//! - the display: the one the VM's display handles name (MSHIP_VM_DIR's display.held, written by mothershipd's
+//!   handover; mship_core::device::vm_output): the external display while the VM holds display-ext and a monitor is
+//!   connected, else the panel while it holds display. Followed as it changes (a handle given or taken, a monitor
+//!   plugged or unplugged). Without MSHIP_VM_DIR: MSHIP_VM_OUTPUT=<connector>, else the panel
 //! - MSHIP_VM_MODE=<W>x<H>: preferred mode on it (highest refresh of that size), when the display has it
-//! - MSHIP_VM_PRESENT=copy: scan out a GPU copy of each guest frame instead of the guest's buffer: a guest whose
-//!   flips complete at once (virtio-gpu has no real vblank) overwrites the buffer still being scanned out, which
-//!   tears; the copy can't be touched
+//! - MSHIP_VM_PRESENT: "zerocopy" = scan out the guest's own buffers; "copy" = scan out a GPU copy of each frame.
+//!   A guest whose flips complete at once (stock virtio-gpu has no real vblank) draws its next frame into the buffer
+//!   still on screen: half-drawn frames flash. The copy can't be touched. Default: zero copy until the guest is seen
+//!   drawing into a buffer on screen (a GPU write pending on it as the next frame replaces it), copies from then on;
+//!   guests that fence their flushes (guest/drivers/virtio_gpu) never do and stay zero copy
+//! - MSHIP_VM_DISPLAY_STATS=1: once a second the frames, and how many reached the display unfinished ("unfinished")
+//!   or were drawn into while on screen ("overdrawn")
 //!
 //! crosvm (`--wayland-sock=<socket path>`) sees a minimal Wayland compositor (compositor, subcompositor, shm,
 //! linux-dmabuf, xdg-shell, seat) and draws its virtio-gpu scanout into one toplevel, configured fullscreen at the
@@ -40,6 +47,7 @@ use smithay::backend::renderer::{Bind, Frame as _, ImportDma, ImportMemWl, Rende
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::signals::{Signal, Signals};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
@@ -100,7 +108,10 @@ pub struct State {
     dh: DisplayHandle,
     lh: LoopHandle<'static, State>,
     stop: LoopSignal,
+    /// the display shown on now (empty: none)
     pub output: String,
+    vm_dir: Option<PathBuf>,
+    last_target_check: Instant,
     want_mode: Option<(u16, u16)>,
     compositor: CompositorState,
     xdg: XdgShellState,
@@ -112,6 +123,10 @@ pub struct State {
     renderer: GlesRenderer,
     /// copy mode: the allocator and its buffers (at the leased mode's size)
     copy: Option<(GbmAllocator<OwnedFd>, Vec<CopySlot>)>,
+    /// zero copy by default: the allocator for copies, should the guest draw into a buffer on screen
+    fallback: Option<GbmAllocator<OwnedFd>>,
+    /// stats: the buffer on screen was already counted as drawn into
+    overdrawn: bool,
     pub lease: lease::Lease,
     pub kms: Option<Kms>,
     kms_token: Option<RegistrationToken>,
@@ -176,11 +191,34 @@ impl State {
         }
     }
 
+    /// Stats: count the buffer on screen once if the GPU is drawing into it.
+    fn check_overdrawn(&mut self) {
+        if self.zc.stats.on
+            && !self.overdrawn
+            && let Scan::Client(b, _) = &self.shown
+            && being_drawn(b)
+        {
+            self.overdrawn = true;
+            self.zc.stats.overdrawn += 1;
+        }
+    }
+
     /// A page flip finished: the previous frame is off screen.
     fn on_flip(&mut self) {
         if let Some(k) = self.kms.as_mut() {
             k.flip_pending = false;
         }
+        // the buffer that was on screen until now: the guest hears of this flip only below, so a pending write means
+        // that it doesn't wait for its flips
+        self.check_overdrawn();
+        if let Scan::Client(b, _) = &self.shown
+            && self.fallback.is_some()
+            && being_drawn(b)
+        {
+            log("the guest draws into the buffer on screen (its flips don't wait for the display): copying its frames");
+            self.copy = self.fallback.take().map(|a| (a, vec![]));
+        }
+        self.overdrawn = false;
         let old = std::mem::replace(&mut self.shown, std::mem::replace(&mut self.flipping, Scan::None));
         self.release(old);
         self.zc.stats.flip();
@@ -188,7 +226,7 @@ impl State {
         // guest then draws into the buffer it showed before. A frame queued behind this flip isn't on screen yet:
         // its callbacks wait for its own flip (sent now only if nothing more is flipping).
         match self.queued.take() {
-            Some(Queued::Client(b)) => self.present_buffer(b),
+            Some(Queued::Client(b)) => self.present_client(b),
             Some(Queued::Copy(i)) => self.present_copy(i),
             Some(Queued::Zc(i)) => self.present_zc(i),
             None => {}
@@ -225,6 +263,17 @@ impl State {
         }
     }
 
+    /// Show a guest frame: its copy in copy mode, else (or without a free slot) its own buffer.
+    fn present_client(&mut self, b: WlBuffer) {
+        if self.copy.is_some()
+            && let Some(i) = self.copy_frame(&b)
+        {
+            b.release();
+            return self.present_copy(i);
+        }
+        self.present_buffer(b)
+    }
+
     /// Show one client buffer (it is released once off screen, or now if it cannot be shown).
     fn present_buffer(&mut self, b: WlBuffer) {
         let Some(k) = self.kms.as_ref() else { return b.release() };
@@ -246,6 +295,9 @@ impl State {
             self.zc.log_path(&format!("frames: dmabuf {w}x{h} format {:?} modifier {:#x} (zero copy)", d.format().code, planes.modifier));
             match k.add_fb(&planes) {
                 Ok(fb) => {
+                    if self.zc.stats.on && being_drawn(&b) {
+                        self.zc.stats.unfinished += 1;
+                    }
                     if self.commit(fb, w, h) {
                         self.flipping = Scan::Client(b, fb);
                     } else {
@@ -384,7 +436,9 @@ impl State {
         let sync = (|| {
             let mut frame = self.renderer.render(&mut fb, size, Transform::Normal)?;
             smithay::backend::renderer::Frame::render_texture_from_to(
-                &mut frame, &tex, Rectangle::from_size(tex_size.to_f64()), Rectangle::from_size(size), &[Rectangle::from_size(size)], &[],
+                &mut frame, &tex, Rectangle::from_size(tex_size.to_f64()), Rectangle::from_size(size), &[Rectangle::from_size(size)],
+                // all opaque: a console's black has alpha 0, and blended it leaves the slot's last frame showing
+                &[Rectangle::from_size(size)],
                 Transform::Normal, 1.0,
             )?;
             frame.finish()
@@ -442,14 +496,7 @@ impl State {
         }
         match buffer {
             Some(b) if big(&b) => {
-                if self.copy.is_some()
-                    && let Some(i) = self.copy_frame(&b)
-                {
-                    b.release();
-                    self.present_copy(i);
-                    return self.frame_done_unless_flipping();
-                }
-                self.present_buffer(b); // frame callbacks complete on page flip
+                self.present_client(b); // frame callbacks complete on page flip
                 self.frame_done_unless_flipping();
             }
             Some(b) if self.kms.is_none() => {
@@ -498,14 +545,7 @@ impl State {
                     self.present_zc(i); // the newest guest frame right away
                 } else if let Some(b) = early {
                     // the frame drawn before the lease (a boot splash): on screen now
-                    if self.copy.is_some()
-                        && let Some(i) = self.copy_frame(&b)
-                    {
-                        b.release();
-                        self.present_copy(i);
-                    } else {
-                        self.present_buffer(b);
-                    }
+                    self.present_client(b);
                 }
                 if let (Some(tl), Some(k)) = (&self.toplevel, &self.kms) {
                     configure(tl, k.size()); // the VM's window follows the leased display's mode
@@ -515,6 +555,40 @@ impl State {
                 log(e);
                 self.lease.destroy();
             }
+        }
+    }
+
+    /// The display the VM's handles name, if sway offers it (or we hold it already); the lease moves there.
+    pub fn retarget(&mut self) {
+        self.last_target_check = Instant::now();
+        let want = match &self.vm_dir {
+            Some(d) => mship_core::device::vm_output(d),
+            None => Some(std::env::var("MSHIP_VM_OUTPUT").ok().filter(|o| !o.is_empty()).unwrap_or_else(mship_core::device::panel_output)),
+        };
+        let held = self.lease.lease.is_some() && !self.output.is_empty();
+        let want = want.filter(|w| (held && *w == self.output) || self.lease.offers.iter().any(|(n, _)| n == w));
+        let cur = (!self.output.is_empty()).then(|| self.output.clone());
+        if want == cur {
+            if want.is_some() && self.lease.connector.is_none() {
+                self.lease.connector = self.lease.offers.iter().find(|(n, _)| *n == self.output).map(|(_, c)| c.clone());
+            }
+            lease::try_lease(self);
+            return;
+        }
+        if self.lease.lease.is_some() {
+            log(format!("leaving {}", self.output));
+            self.kms_close();
+            self.lease.destroy();
+        }
+        self.lease.connector = None;
+        match want {
+            Some(w) => {
+                log(format!("showing on {w}"));
+                self.lease.connector = self.lease.offers.iter().find(|(n, _)| *n == w).map(|(_, c)| c.clone());
+                self.output = w;
+                lease::try_lease(self);
+            }
+            None => self.output.clear(),
         }
     }
 
@@ -603,6 +677,17 @@ fn configure(tl: &ToplevelSurface, (w, h): (u32, u32)) {
         s.states.set(xdg_toplevel::State::Activated);
     });
     tl.send_configure();
+}
+
+/// Is a GPU write to this buffer pending? (its dma-buf's write fence: the host's msm driver attaches one for every
+/// submit of the guest's context that names the buffer)
+fn being_drawn(b: &WlBuffer) -> bool {
+    get_dmabuf(b).is_ok_and(|d| {
+        d.handles().any(|fd| {
+            let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            unsafe { libc::poll(&mut p, 1, 0) == 0 }
+        })
+    })
 }
 
 fn buffer_size(b: &WlBuffer) -> (u32, u32) {
@@ -728,12 +813,11 @@ fn render_node() -> Option<PathBuf> {
 }
 
 fn run(sock: PathBuf) -> Result<(), String> {
-    let output = std::env::var("MSHIP_VM_OUTPUT").ok().filter(|o| !o.is_empty()).unwrap_or_else(mship_core::device::panel_output);
     let want_mode = std::env::var("MSHIP_VM_MODE").ok().and_then(|m| {
         let (w, h) = m.split_once('x')?;
         Some((w.parse().ok()?, h.parse().ok()?))
     });
-    let copy_mode = std::env::var("MSHIP_VM_PRESENT").is_ok_and(|p| p == "copy");
+    let present = std::env::var("MSHIP_VM_PRESENT").unwrap_or_default();
 
     let mut ev: EventLoop<'static, State> = EventLoop::try_new().map_err(|e| e.to_string())?;
     let display: Display<State> = Display::new().map_err(|e| e.to_string())?;
@@ -747,7 +831,12 @@ fn run(sock: PathBuf) -> Result<(), String> {
     };
     let egl = unsafe { EGLDisplay::new(gbm(&gpu)?) }.map_err(|e| format!("egl: {e}"))?;
     let renderer = unsafe { GlesRenderer::new(EGLContext::new(&egl).map_err(|e| format!("egl context: {e}"))?) }.map_err(|e| format!("gles: {e}"))?;
-    let copy = if copy_mode { Some((GbmAllocator::new(gbm(&gpu)?, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT), vec![])) } else { None };
+    let alloc = GbmAllocator::new(gbm(&gpu)?, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
+    let (copy, fallback) = match present.as_str() {
+        "copy" => (Some((alloc, vec![])), None),
+        "zerocopy" => (None, None),
+        _ => (None, Some(alloc)),
+    };
 
     let mut dmabuf = DmabufState::new();
     let dmabuf_global = dmabuf.create_global::<State>(&dh, renderer.dmabuf_formats());
@@ -760,7 +849,9 @@ fn run(sock: PathBuf) -> Result<(), String> {
         dh: dh.clone(),
         lh: ev.handle(),
         stop: ev.get_signal(),
-        output: output.clone(),
+        output: String::new(),
+        vm_dir: std::env::var_os("MSHIP_VM_DIR").map(PathBuf::from),
+        last_target_check: Instant::now(),
         want_mode,
         compositor: CompositorState::new::<State>(&dh),
         xdg: XdgShellState::new::<State>(&dh),
@@ -771,6 +862,8 @@ fn run(sock: PathBuf) -> Result<(), String> {
         _seat: seat,
         renderer,
         copy,
+        fallback,
+        overdrawn: false,
         lease,
         kms: None,
         kms_token: None,
@@ -808,6 +901,15 @@ fn run(sock: PathBuf) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     zc::listen(&mut st, &format!("{}-zc", sock.display()));
+    if st.zc.stats.on {
+        // a write to the buffer on screen can start and end between two flips
+        ev.handle()
+            .insert_source(Timer::immediate(), |_, _, st: &mut State| {
+                st.check_overdrawn();
+                TimeoutAction::ToDuration(Duration::from_millis(1))
+            })
+            .map_err(|e| e.to_string())?;
+    }
     ev.handle()
         .insert_source(Signals::new(&[Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGTERM, Signal::SIGINT]).map_err(|e| e.to_string())?, |e, _, st: &mut State| {
             match e.signal() {
@@ -825,9 +927,13 @@ fn run(sock: PathBuf) -> Result<(), String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    log(format!("presenting on {output} via DRM lease; crosvm socket {}", sock.display()));
+    log(format!("presenting through a DRM lease on the display the VM's handles name; crosvm socket {}", sock.display()));
     ev.run(Some(Duration::from_secs(1)), &mut st, |st| {
         let _ = st.dh.flush_clients();
+        // the VM's display handles (given/taken) and a monitor plugged or unplugged: at most twice a second
+        if st.last_target_check.elapsed() >= Duration::from_millis(500) {
+            st.retarget();
+        }
         st.lease.flush();
         if st.lease.lost {
             log("sway connection lost");

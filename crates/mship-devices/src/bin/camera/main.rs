@@ -66,7 +66,7 @@ mod v4l2 {
     pub const EVENT_CTRL: u32 = 3;
     pub const CID_FOCUS_AUTO: u32 = 0x009a_090c;
     pub const CID_FOCUS_ABSOLUTE: u32 = 0x009a_090a;
-    pub const CID_AUTO_FOCUS_STATUS: u32 = 0x009a_090e;
+    pub const CID_AUTO_FOCUS_STATUS: u32 = 0x009a_091e;
     pub const CID_FLASH_LED_MODE: u32 = 0x009c_0901;
     pub const CID_EXPOSURE: u32 = 0x0098_0911;
     pub const CID_ANALOGUE_GAIN: u32 = 0x009e_0903;

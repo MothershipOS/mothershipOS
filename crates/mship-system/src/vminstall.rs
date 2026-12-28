@@ -20,7 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use mship_core::{contracts, manifest};
+use mship_core::{contracts, manifest, programs};
 use serde_json::Value;
 
 use crate::{Res, run};
@@ -36,6 +36,8 @@ struct Package {
     id: String,
     keep: Vec<String>,
     install: Option<String>,
+    /// the programs its steps run on the phone; None: it doesn't say
+    host_programs: Option<Vec<String>>,
 }
 
 fn user() -> Res<(u32, u32)> {
@@ -67,8 +69,49 @@ fn run_as_user_env(prog: &Path, args: &[&str], dir: &Path, extra: &[(&str, &str)
         c.env(k, v);
     }
     c.envs(extra.iter().copied());
-    let st = c.status().map_err(|e| format!("{}: {e}", prog.display()))?;
+    let st = c.status().map_err(|e| if prog.exists() && e.kind() == std::io::ErrorKind::NotFound {
+        // there, and still "not found": what runs it is missing (a script's #! interpreter, a program's loader)
+        format!("{}: the program that runs it is missing on the phone ({})", prog.display(), interpreter(prog))
+    } else {
+        format!("{}: {e}", prog.display())
+    })?;
     if st.success() { Ok(()) } else { Err(format!("{} {} failed ({st})", prog.display(), args.join(" "))) }
+}
+
+/// A script's interpreter as its first line names it.
+fn interpreter(p: &Path) -> String {
+    let b = std::fs::read(p).unwrap_or_default();
+    match b.strip_prefix(b"#!") {
+        Some(r) => String::from_utf8_lossy(r.split(|c| *c == b'\n').next().unwrap_or_default()).chars().take(100).collect::<String>().trim().into(),
+        None => "its loader or a library".into(),
+    }
+}
+
+/// Before anything is built or changed: the programs the package says its steps need. One that doesn't say: what
+/// packages may count on (programs::PROMISED) is looked at; what is missing of that only comes back as a hint, as it
+/// may not need it.
+fn check_programs(pkg: &Package) -> Res<Option<String>> {
+    match &pkg.host_programs {
+        Some(p) => match programs::missing(p).as_slice() {
+            [] => Ok(None),
+            gone => Err(format!("{} needs programs that are missing on the phone: {}", pkg.id, gone.join(", "))),
+        },
+        None => match programs::missing(programs::PROMISED).as_slice() {
+            [] => Ok(None),
+            gone => {
+                println!("missing on the phone, and maybe needed: {}", gone.join(", "));
+                Ok(Some(gone.join(", ")))
+            }
+        },
+    }
+}
+
+/// A step's failure, with what was missing before it ran.
+fn with_hint(r: Res<()>, hint: &Option<String>) -> Res<()> {
+    r.map_err(|e| match hint {
+        Some(h) => format!("{e}; missing on the phone, perhaps the reason: {h}"),
+        None => e,
+    })
 }
 
 fn chown(p: &Path) -> Res<()> {
@@ -100,12 +143,17 @@ fn obtain(source: &str, work: &Path) -> Res<PathBuf> {
             download(source, &a)?;
             a
         };
-        std::fs::create_dir_all(&src).map_err(|e| e.to_string())?;
+        let gone = programs::missing(&programs::for_archive(source));
+        if !gone.is_empty() {
+            return Err(format!("{source} can't be unpacked: missing on the phone: {}", gone.join(", ")));
+        }
+        std::fs::create_dir_all(&src).map_err(|e| format!("{}: {e}", src.display()))?;
         run("tar", &["-xSf", &archive.to_string_lossy(), "-C", &src.to_string_lossy(), "--no-same-owner", "--no-same-permissions"])?;
     } else {
         let (uid, gid) = user()?;
+        chown(work)?; // git clones as the session user
         let st = Command::new("git").args(["clone", "-q", "--depth", "1", source, &src.to_string_lossy()]).uid(uid).gid(gid)
-            .env("HOME", format!("/home/{USER}")).status().map_err(|e| format!("git: {e}"))?;
+            .env("HOME", format!("/home/{USER}")).status().map_err(|e| programs::failed("git", &e))?;
         if !st.success() {
             return Err(format!("git clone {source} failed"));
         }
@@ -129,7 +177,7 @@ fn package(dir: &Path) -> Res<Package> {
     let id = v["id"].as_str().unwrap_or_default().to_string();
     let keep = v["keep"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect();
     let install = v["install"].as_str().map(String::from);
-    Ok(Package { id, keep, install })
+    Ok(Package { id, keep, install, host_programs: programs::listed(&v["host_programs"]) })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -196,6 +244,8 @@ fn merge(from: &Path, to: &Path, keep: &[String], rel: &Path) -> Res<()> {
 
 fn install_in(source: &str, name: Option<&str>, work: &Path) -> Res<()> {
     let src = obtain(source, work)?;
+    // a repository's package file is the package's; one without fails below, by name
+    let hint = package(&src).ok().map(|p| check_programs(&p)).transpose()?.flatten();
     let dir = if src.join("mothership-build").is_file() {
         let out = work.join("out");
         std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
@@ -204,7 +254,7 @@ fn install_in(source: &str, name: Option<&str>, work: &Path) -> Res<()> {
         let installed = name.map(String::from).or_else(|| package(&src).ok().map(|p| p.id))
             .is_some_and(|id| valid_id(&id) && Path::new(VMS).join(id).join("vm.json").exists());
         println!("building ({source}){}", if installed { ", an update" } else { "" });
-        run_as_user_env(&src.join("mothership-build"), &[&out.to_string_lossy()], &src, if installed { &[("MSHIP_UPDATE", "1")] } else { &[] })?;
+        with_hint(run_as_user_env(&src.join("mothership-build"), &[&out.to_string_lossy()], &src, if installed { &[("MSHIP_UPDATE", "1")] } else { &[] }), &hint)?;
         out
     } else {
         src
@@ -238,7 +288,7 @@ fn install_in(source: &str, name: Option<&str>, work: &Path) -> Res<()> {
     merge(&dir, &to, if update { &pkg.keep } else { &[] }, Path::new(""))?;
     chown(&to)?;
     if let Some(step) = &pkg.install {
-        run_as_user(&to.join(step), &[if update { "update" } else { "install" }], &to)?;
+        with_hint(run_as_user(&to.join(step), &[if update { "update" } else { "install" }], &to), &hint)?;
     }
     println!("{id}: {} ({})", if update { "updated" } else { "installed" }, to.display());
     Ok(())
@@ -293,6 +343,26 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
         assert!(sanitize(&from).is_err());
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn missing_programs_stop_an_install_before_it_starts() {
+        let t = std::env::temp_dir().join(format!("vminstall-programs-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let pkg = |s: &str| {
+            std::fs::write(t.join("mothership-package.json"), s).unwrap();
+            package(&t).unwrap()
+        };
+        assert_eq!(check_programs(&pkg(r#"{"id": "a", "host_programs": ["sh", "tar"]}"#)), Ok(None));
+        let e = check_programs(&pkg(r#"{"id": "pixelos", "host_programs": ["sh", "resize.f2fs-gone"]}"#)).unwrap_err();
+        assert!(e.contains("pixelos") && e.contains("resize.f2fs-gone"), "{e}");
+        // a package from before host_programs is never refused for it
+        assert!(check_programs(&pkg(r#"{"id": "old"}"#)).is_ok());
+        assert_eq!(with_hint(Err("step failed".into()), &Some("x (apt-get install y)".into())).unwrap_err(),
+                   "step failed; missing on the phone, perhaps the reason: x (apt-get install y)");
+        std::fs::write(t.join("step"), "#!/usr/bin/no-such-shell\n").unwrap();
+        assert_eq!(interpreter(&t.join("step")), "/usr/bin/no-such-shell");
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

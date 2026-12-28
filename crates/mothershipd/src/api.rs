@@ -79,6 +79,7 @@ impl Daemon {
             }
             Op::CpuGuard => ok(guard.clone()),
             Op::Resources => ok(resources::collect()),
+            Op::CheckRun => ok(mship_check::run()),
 
             Op::VmList => ok(self.vms.list()),
             Op::VmStart { vm } => vm_name(&vm).and_then(|n| host(self.vms.start(&n))),

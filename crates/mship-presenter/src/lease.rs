@@ -15,8 +15,10 @@ pub struct Lease {
     conn: Connection,
     qh: QueueHandle<State>,
     device: Option<dev::WpDrmLeaseDeviceV1>,
-    /// the offered connector of our display
-    connector: Option<conn::WpDrmLeaseConnectorV1>,
+    /// every connector sway offers now, by name (it offers the displays mothershipd lent to some VM)
+    pub offers: Vec<(String, conn::WpDrmLeaseConnectorV1)>,
+    /// the offered connector of the display we show on (State::output)
+    pub connector: Option<conn::WpDrmLeaseConnectorV1>,
     pub lease: Option<lease::WpDrmLeaseV1>,
     requested: bool,
     /// sway went away
@@ -42,7 +44,7 @@ pub fn connect() -> Result<(Lease, EventQueue<State>), String> {
     let queue = conn.new_event_queue();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
-    Ok((Lease { conn, qh, device: None, connector: None, lease: None, requested: false, lost: false }, queue))
+    Ok((Lease { conn, qh, device: None, offers: vec![], connector: None, lease: None, requested: false, lost: false }, queue))
 }
 
 /// Bind the lease device (one roundtrip), then follow sway's events in the loop.
@@ -69,7 +71,7 @@ pub fn start(st: &mut State, mut queue: EventQueue<State>) -> Result<(), String>
     Ok(())
 }
 
-fn try_lease(st: &mut State) {
+pub fn try_lease(st: &mut State) {
     let l = &mut st.lease;
     let (Some(d), Some(c)) = (&l.device, &l.connector) else { return };
     if l.lease.is_some() || l.requested {
@@ -108,17 +110,21 @@ impl Dispatch<conn::WpDrmLeaseConnectorV1, Mutex<String>> for State {
     fn event(st: &mut Self, c: &conn::WpDrmLeaseConnectorV1, e: conn::Event, name: &Mutex<String>, _: &Connection, _: &QueueHandle<Self>) {
         match e {
             conn::Event::Name { name: n } => *name.lock().unwrap() = n,
-            conn::Event::Done if *name.lock().unwrap() == st.output => {
-                log(format!("sway offers {}", st.output));
-                st.lease.connector = Some(c.clone());
-                try_lease(st);
+            conn::Event::Done => {
+                let n = name.lock().unwrap().clone();
+                log(format!("sway offers {n}"));
+                st.lease.offers.retain(|(o, _)| *o != n);
+                st.lease.offers.push((n, c.clone()));
+                st.retarget();
             }
             conn::Event::Withdrawn => {
+                st.lease.offers.retain(|(_, o)| o != c);
                 if st.lease.connector.as_ref() == Some(c) {
                     log(format!("{} offer withdrawn", st.output));
                     st.lease.connector = None;
                 }
                 c.destroy();
+                st.retarget();
             }
             _ => {}
         }

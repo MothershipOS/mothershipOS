@@ -1121,6 +1121,7 @@ name = "mothershipd"
 version = "2026.1.0"
 dependencies = [
  "libc",
+ "mship-check",
  "mship-core",
  "mship-host",
  "serde",
@@ -1134,9 +1135,22 @@ version = "2026.1.0"
 dependencies = [
  "clap",
  "libc",
+ "mship-check",
  "mship-core",
  "mship-host",
  "serde_json",
+]
+
+[[package]]
+name = "mship-check"
+version = "2026.1.0"
+dependencies = [
+ "libc",
+ "mship-core",
+ "mship-host",
+ "proc-macro2",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1186,6 +1200,16 @@ name = "mship-gles-shim"
 version = "2026.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mship-handle-test"
+version = "2026.1.0"
+dependencies = [
+ "libc",
+ "mship-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1263,6 +1287,14 @@ dependencies = [
  "sha2",
  "tar",
  "ureq",
+]
+
+[[package]]
+name = "mship-testguest"
+version = "2026.1.0"
+dependencies = [
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

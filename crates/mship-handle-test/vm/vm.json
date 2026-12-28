@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "name": "Handle test",
+  "cid": 77,
+  "min_mothership": "2026.1",
+  "platform": {
+    "id": "cuttlefish-arm64",
+    "version": "1.0"
+  },
+  "boot": {
+    "kernel": "pkg/Image",
+    "initrd": "pkg/initrd-crosvm-native.img",
+    "cmdline": "pkg/cmdline.crosvm",
+    "disk": "disk.img"
+  },
+  "resources": {
+    "cpus": 2,
+    "memory_mb": 1024
+  },
+  "slots": {
+    "display": {
+      "contract": "mship.display",
+      "version": "1.0"
+    },
+    "power": {
+      "contract": "mship.display-power",
+      "version": "1.0",
+      "required": false
+    },
+    "touch": {
+      "contract": "mship.touch",
+      "version": "1.0"
+    },
+    "keys": {
+      "contract": "mship.keys",
+      "version": "1.0"
+    },
+    "gpu": {
+      "contract": "mship.gpu",
+      "version": "1.0",
+      "params": {
+        "context_types": [
+          "drm",
+          "cross-domain"
+        ]
+      }
+    },
+    "internet": {
+      "contract": "mship.net-shared",
+      "version": "1.0",
+      "required": false
+    },
+    "wifi": {
+      "contract": "mship.wifi",
+      "version": "1.0",
+      "required": false
+    },
+    "bt": {
+      "contract": "mship.bt",
+      "version": "1.0",
+      "required": false
+    },
+    "battery": {
+      "contract": "mship.battery",
+      "version": "1.0",
+      "required": false
+    },
+    "usb": {
+      "contract": "mship.usb",
+      "version": "1.0",
+      "required": false
+    },
+    "modem": {
+      "contract": "mship.modem",
+      "version": "1.0",
+      "required": false
+    },
+    "camera": {
+      "contract": "mship.camera",
+      "version": "1.0",
+      "required": false
+    },
+    "audio": {
+      "contract": "mship.audio",
+      "version": "1.0",
+      "required": false
+    },
+    "gnss": {
+      "contract": "mship.gnss",
+      "version": "1.0",
+      "required": false
+    },
+    "sensors": {
+      "contract": "mship.sensors",
+      "version": "1.0",
+      "required": false
+    },
+    "fingerprint": {
+      "contract": "mship.fingerprint",
+      "version": "1.0",
+      "required": false
+    }
+  }
+}

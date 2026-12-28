@@ -30,7 +30,7 @@ pub type Res<T> = Result<T, String>;
 
 /// Run a system tool; Err with its stderr if it failed.
 pub fn run(cmd: &str, args: &[&str]) -> Res<()> {
-    let o = std::process::Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    let o = std::process::Command::new(cmd).args(args).output().map_err(|e| mship_core::programs::failed(cmd, &e))?;
     if o.status.success() { Ok(()) } else { Err(format!("{cmd} {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())) }
 }
 
