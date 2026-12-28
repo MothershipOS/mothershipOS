@@ -19,9 +19,10 @@ python () {
     for c in ('rutabaga_gfx-0.1.80', 'virtio-media-0.0.8'):
         for p in sorted(glob.glob(base + c.rsplit('-', 1)[0] + '/*.patch')):
             d.appendVar('SRC_URI', ' file://%s;patchdir=${UNPACKDIR}/cargo_home/bitbake/%s' % (p, c))
+    # crosvm takes minijail from its own third_party/, where it is unpacked: nothing to redirect for cargo
+    post = (d.getVarFlag('do_configure', 'postfuncs') or '').split()
+    d.setVarFlag('do_configure', 'postfuncs', ' '.join(f for f in post if f != 'cargo_common_do_patch_paths'))
 }
-# crosvm takes minijail from its own third_party/, where it is unpacked: nothing to redirect for cargo
-do_configure[postfuncs]:remove = "cargo_common_do_patch_paths"
 # Yocto strips (and keeps the symbols apart)
 export CARGO_PROFILE_RELEASE_STRIP = "false"
 do_configure:prepend() {

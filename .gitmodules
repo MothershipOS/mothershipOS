@@ -4,3 +4,6 @@
 [submodule "devices/polaris"]
 	path = devices/polaris
 	url = ../xiaomi_polaris.git
+[submodule "el2/sdm845-EL2"]
+	path = el2/sdm845-EL2
+	url = ../sdm845-EL2.git

@@ -86,13 +86,24 @@ python do_compile() {
         bb.fatal("%s: %d things are missing or wrong; no images made.\n%s%s" % (m, n, report, H.advice({**gone, **(unsure if release else {})}) if gone or (release and unsure) else ""))
     bb.plain("%s: checked\n%s" % (m, report))
 
-    images = {'boot': port_json(d)['boot']['image'], 'system': 'mothership-system-%s.rootfs.erofs-lz4hc' % m, 'port': 'mothership-port-%s.erofs' % m}
+    # the boot artifacts mship-boot-image deployed: a 1-image device (no boot.el2) ships boot.image as before;
+    # a 2-image device (boot.el2 present) ships boot.<ext> (stage-1 bring-up with the stage-2 mothershipOS nested
+    # in it, "combined"), plus mothershipos.<ext> as its own artifact when the port asks for "separate".
+    boot = port_json(d)['boot']
+    ext = os.path.splitext(boot['image'])[1]
+    if boot.get('el2'):
+        boot_images = {'boot': 'boot' + ext}
+        if boot['el2'].get('package') == 'separate':
+            boot_images['mothershipos'] = 'mothershipos' + ext
+    else:
+        boot_images = {'boot': boot['image']}
+    images = {**boot_images, 'system': 'mothership-system-%s.rootfs.erofs-lz4hc' % m, 'port': 'mothership-port-%s.erofs' % m}
     flash = {'machine': m, 'name': port_json(d)['name'], 'release': d.getVar('DISTRO_VERSION'), 'images': {}, 'without': without_handles, 'untested': {**unsure, **unsure_ignored}, 'for_release': release}
     for k, f in images.items():
         p = os.path.realpath(deploy + '/' + f)
         with open(p, 'rb') as i:
             digest = hashlib.file_digest(i, 'sha256').hexdigest()
-        out = k + (os.path.splitext(f)[1] if k == 'boot' else '.erofs')
+        out = k + (os.path.splitext(f)[1] if k in boot_images else '.erofs')
         shutil.copy(p, b + '/' + out)
         flash['images'][k] = {'file': out, 'bytes': os.path.getsize(p), 'sha256': digest}
     with open(b + '/flash.json', 'w') as f:
@@ -113,5 +124,10 @@ do_install[noexec] = "1"
 do_deploy() {
 	install -d ${DEPLOYDIR}/mothership-${MACHINE}
 	install -m 0644 ${B}/flash.json ${B}/check.txt ${B}/*.erofs ${B}/boot.* ${DEPLOYDIR}/mothership-${MACHINE}/
+	# a 2-image "separate" device also ships the stage-2 mothershipOS as its own artifact; the glob
+	# matches nothing for nio and for "combined", so guard with if/fi (a bare && would exit 1 under set -e)
+	for f in ${B}/mothershipos.*; do
+		if [ -e "$f" ]; then install -m 0644 "$f" ${DEPLOYDIR}/mothership-${MACHINE}/; fi
+	done
 }
 addtask deploy after do_compile before do_build

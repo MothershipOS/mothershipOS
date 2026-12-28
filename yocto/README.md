@@ -4,7 +4,15 @@ Builds a phone's complete, read-only images from source, and refuses to make the
 
 **Needs work:** the images are not booted by `mship-init` yet (it mounts an ext4 `mship-root`); no flasher.
 **Not implemented:** A/B copies; an `adb` that reaches VMs over vsock (OpenEmbedded's, 5.1, does not: the check stops on it);
-SSH from Settings (it switches Ubuntu's `ssh.socket`); polaris's first boot stage (its way to EL2).
+SSH from Settings (it switches Ubuntu's `ssh.socket`).
+
+**EL2 bring-up (two images):** a device whose hypervisor can't be replaced (polaris) needs a Linux stage-1 that
+prepares the SoC at EL1, takes EL2 with `give()`, then hands over to the stage-2 mothershipOS kernel. A port asks for
+this with an optional `boot.el2` object in its `port.json` (see [ports](../docs/ports.md)); absent, the device boots
+one image exactly as before (nio). `mship-boot-image` nests stage-2 inside stage-1 into one flashable `boot` image
+("combined", polaris is A-only with no spare partition) or, with `"package": "separate"`, also deploys stage-2 as its
+own `mothershipos` artifact. Verified here by `python3 -m unittest discover yocto/tests` and review only — no Yocto
+build fits on this machine (~60 GB needed), and the merged kernel is **untested on polaris** (RAM-boot it first).
 
 ```
 yocto/build.sh nio                  # everything for the phone, checked

@@ -231,5 +231,81 @@ class Case(unittest.TestCase):
         self.assertEqual(names, [b"init", b"l"])
 
 
+def flash_boot_images(boot):
+    """Which boot artifacts mothership-images records in flash.json, keyed by flash name -> deployed file name.
+       A MIRROR of the boot_images selection in recipes-core/images/mothership-images.bb (kept in step with it):
+       1 image (no boot.el2) ships the port's boot.image as before; 2 images (boot.el2) ship boot.<ext>, plus
+       mothershipos.<ext> when el2.package is "separate". <ext> is the extension of boot.image."""
+    ext = os.path.splitext(boot["image"])[1]
+    el2 = boot.get("el2")
+    if el2:
+        out = {"boot": "boot" + ext}
+        if el2.get("package") == "separate":
+            out["mothershipos"] = "mothershipos" + ext
+        return out
+    return {"boot": boot["image"]}
+
+
+class ElTwoFlag(unittest.TestCase):
+    """The per-device el2 two-image flag: a port without boot.el2 (1 image) and one with it (2 images) both validate."""
+    # the hand-over addresses (entry, load bases) come from mothershipOS's el2-contract.json, not per-device;
+    # boot.el2 carries only packaging + the device RAM map, so payload_base is an optional override, not required.
+    EL2_KEYS = ("stage1_kernel", "autolaunch", "payload_size", "package")
+
+    def test_one_image_port_is_unchanged(self):
+        # no boot.el2 -> exactly today's single boot image, named boot.<image-ext>
+        self.assertEqual(flash_boot_images({"image": "nio-el2.itb"}), {"boot": "nio-el2.itb"})
+        self.assertEqual(flash_boot_images({"image": "polaris-boot.img"}), {"boot": "polaris-boot.img"})
+
+    def test_two_image_combined(self):
+        boot = {"image": "polaris-boot.img", "el2": {"package": "combined", "stage1_kernel": "k.img"}}
+        # combined nests stage-2 inside stage-1: still one flashable boot image
+        self.assertEqual(flash_boot_images(boot), {"boot": "boot.img"})
+
+    def test_two_image_separate(self):
+        boot = {"image": "polaris-boot.img", "el2": {"package": "separate", "stage1_kernel": "k.img"}}
+        self.assertEqual(flash_boot_images(boot), {"boot": "boot.img", "mothershipos": "mothershipos.img"})
+
+    def test_contract_defines_the_entry_point(self):
+        # mothershipOS owns the el2 entry point; the build reads the hand-over base from here, so pin the ABI.
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        c = bootimage.el2_contract(top)
+        self.assertEqual(c["entry"]["exception_level"], 2)              # KVM needs EL2
+        self.assertEqual(c["entry"]["pc"], "kernel_base")
+        self.assertTrue(c["entry"]["registers"]["x0"].startswith("dtb_base"))
+        for k in ("kernel_base", "dtb_base", "initrd_base"):
+            self.assertEqual(int(c["load"][k], 0) % 0x1000, 0, k)      # page-aligned load addresses
+
+    def test_el2_flag_is_well_formed(self):
+        # synthetic el2 flag (as the contract defines it) and whatever each real device port.json now carries both
+        # pass the same checks: boot.el2 is an object, names its two artifacts, and packages combined or separate.
+        synthetic = {
+            "stage1_kernel": "mship-el2-kernel-polaris.img", "autolaunch": "mship-el2-autolaunch-polaris",
+            "payload_size": "0x3000000",
+            "reserved": [{"name": "removed", "addr": "0x88f00000", "size": "0x1c00000"}], "package": "combined",
+        }
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        boots = [("<synthetic>", {"image": "polaris-boot.img", "el2": synthetic})]
+        for dev in sorted(os.listdir(top + "/devices")):
+            pj = "%s/devices/%s/port.json" % (top, dev)
+            if os.path.exists(pj):
+                with open(pj) as f:
+                    boots.append((dev, json.load(f)["boot"]))
+        saw_el2 = False
+        for who, boot in boots:
+            plan = flash_boot_images(boot)          # the selection never raises and always ships a boot image
+            self.assertIn("boot", plan, who)
+            el2 = boot.get("el2")
+            if el2 is None:                          # a 1-image device: exactly one boot artifact, no mothershipos
+                self.assertEqual(list(plan), ["boot"], who)
+                continue
+            saw_el2 = True
+            for k in self.EL2_KEYS:
+                self.assertIn(k, el2, "%s: boot.el2 missing %s" % (who, k))
+            self.assertIn(el2["package"], ("combined", "separate"), who)
+            self.assertEqual("mothershipos" in plan, el2["package"] == "separate", who)
+        self.assertTrue(saw_el2, "the synthetic el2 port alone should exercise the 2-image path")
+
+
 if __name__ == "__main__":
     unittest.main()

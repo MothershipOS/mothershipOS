@@ -1,0 +1,54 @@
+{
+  "_doc": "mothershipOS's EL2 hand-over contract: the entry point every el2 implementation must deliver the boot CPU to. mothershipOS OWNS this; an el2 stage (a separate repo, per SoC) FOLLOWS it. Human form: docs/el2-contract.md. Bump version on any ABI change; an el2 repo pins the version it implements.",
+  "version": 1,
+  "arch": "arm64",
+  "entry": {
+    "exception_level": 2,
+    "comment": "The boot CPU enters the mothershipOS kernel's arm64 Image per Documentation/arch/arm64/booting.rst, but at EL2 (not EL1): the el2 stage already owns EL2 and leaves it owned.",
+    "pc": "kernel_base",
+    "registers": {
+      "x0": "dtb_base (physical address of the devicetree blob)",
+      "x1": 0,
+      "x2": 0,
+      "x3": 0
+    },
+    "cpu_state": {
+      "el": 2,
+      "mmu": "off",
+      "d_cache": "off",
+      "i_cache": "off or on",
+      "interrupts": "masked (DAIF set)",
+      "secondary_cpus": "parked; the kernel brings them up (spin-table or PSCI per the dtb)"
+    }
+  },
+  "load": {
+    "kernel_base": "0x81c00000",
+    "dtb_base": "0x84c00000",
+    "initrd_base": "0xa0000000",
+    "comment": "Physical load addresses. The kernel loads at kernel_base and its in-memory size (arm64 Image header image_size, incl. BSS) must fit below dtb_base; the build fails otherwise. initrd_base is the payload window base a port sizes with boot.el2.payload_size. A port may override these in boot.el2 only if its RAM map forces it; the ABI above does not change."
+  },
+  "image": {
+    "format": "arm64 Image (raw, little-endian, uncompressed)",
+    "magic": "0x644d5241",
+    "magic_offset": "0x38",
+    "comment": "The el2 stage must verify the Image magic at kernel_base+0x38 before the irreversible hand-off."
+  },
+  "dtb": {
+    "magic": "0xd00dfeed",
+    "requires": [
+      "/chosen linux,initrd-start and linux,initrd-end spanning the initrd at load.initrd_base",
+      "a mappable /reserved-memory window covering the initrd payload at load.initrd_base",
+      "the device's /reserved-memory no-map regions (locked/firmware RAM, ramoops, etc.) so the kernel does not use them"
+    ],
+    "comment": "mothershipOS builds its kernel, initramfs and this dtb to the contract; the el2 stage loads them to the addresses above and jumps to the entry point. The build fills the initrd and reserved nodes from boot.el2 (payload_size, reserved[]) and this contract's initrd_base."
+  },
+  "handover": {
+    "owns_el2": true,
+    "returns": false,
+    "rules": [
+      "The el2 stage keeps EL2 owned across the hand-off; it does not return to its own caller or re-enter the bring-up kernel.",
+      "It must not disable or reprogram the APSS watchdog; mothershipOS feeds it from inside (mship-init, qcom,apss-wdt-*).",
+      "After the hand-off a fresh mothershipOS kernel is running; nothing of the el2 stage's userspace persists except memory it placed per this contract."
+    ]
+  }
+}

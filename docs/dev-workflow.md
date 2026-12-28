@@ -36,6 +36,17 @@ never emulated.
 - Modules ship with the release (`cargo xtask dist`); modules from the same tree and config load without
   reflashing.
 
+## EL2 bring-up (polaris, two images)
+
+polaris can't replace its hyp, so it is a **two-image** port: a Linux stage-1 bring-up prepares the SoC at EL1, takes
+EL2 with `give()`, then hands over to the stage-2 mothershipOS kernel ([ports](ports.md#port.json) `boot.el2`,
+[devices/polaris/docs/el2.md](https://github.com/MothershipOS/xiaomi_polaris/blob/main/docs/el2.md)). The stage-1
+bring-up is a **separate external repository** (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), not in mothershipOS or the port; the
+port references it through `boot.el2` (artifact names) and `PORT_EL2_DEPENDS` (build deps). `mship-boot-image` nests
+stage-2 inside stage-1 into one `boot.<ext>` (`package: "combined"`). The merged kernel is **untested on polaris**:
+RAM-boot it first (`fastboot boot boot.img`), never flash an unproven image. No full Yocto build fits on the current
+PC (~60 GB); verify the recipes with `python3 -m unittest discover yocto/tests` and review.
+
 ## Host userspace
 `cargo xtask dist` builds the release tarball (programs, `dist/rootfs` and the port's `rootfs/`, crosvm, sway,
 vhost-device-sound). It and the boot image need every handle of `handles.json` from the port, or `--ignore-handles`

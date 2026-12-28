@@ -9,15 +9,20 @@ the little it can't find comes from the port's `/etc/mothership/device.json`.
 | Port | Phone | Boot | State |
 |---|---|---|---|
 | `nio` ([motorola_nio](https://github.com/MothershipOS/motorola_nio)) | Motorola nio (SM8250) | u-boot in hyp_b, FIT on boot_b, Linux at EL2 | Works, with VMs |
-| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | Xiaomi ABL, Android boot image (`fastboot boot`), Linux at EL1 | RAM host with the panel; no persistent root; no EL2, so no VMs |
+| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | Xiaomi ABL, Android boot image (`fastboot boot`); two images: a stage-1 bring-up takes EL2 via `give()` and hands over to mothershipOS (`boot.el2`) | RAM host with the panel; no persistent root; EL2 via the stage-1 give() route (merged kernel untested, RAM-boot first) |
 
 ## What a phone needs
 
 - **An unlockable bootloader** that boots your own kernel (an Android boot image, or a chain like the nio's).
 - **Linux at EL2 for VMs.** mothershipOS's VMs are KVM VMs. Qualcomm phones normally run their hypervisor at EL2 and
   start Linux at EL1. The nio runs u-boot in place of that hypervisor, which only works because that unit doesn't
-  enforce secure boot. Without EL2 the host runs (display, shell, Wi-Fi, Bluetooth) but no VM starts, and
-  Settings › System says so.
+  enforce secure boot. A phone that enforces secure boot (polaris) can't replace the hyp; instead it ships **two
+  images** (`boot.el2`, [below](#port.json)): a Linux stage-1 bring-up prepares the SoC at EL1, takes EL2 with
+  `give()`, and hands over to the stage-2 mothershipOS kernel. The entry point it hands over to is **mothershipOS's
+  EL2 contract** ([`el2-contract.json`](../el2-contract.json) / [docs/el2-contract.md](el2-contract.md)): mothershipOS
+  owns that entry point, every el2 stage follows it. That stage-1 is a **separate external repository**
+  (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), referenced by the port, not part of mothershipOS or the port's own tree. Without
+  any EL2 route the host still runs (display, shell, Wi-Fi, Bluetooth) but no VM starts, and Settings › System says so.
 - **Upstream (or near upstream) kernel support** for the SoC and board: mothershipOS builds its pinned LTS kernel with
   its patches and the port's options; there's no vendor kernel.
 - **A way back** when an image doesn't boot: an A/B slot left stock, `fastboot boot` from RAM, or an EDL kit
@@ -86,6 +91,24 @@ An option of the port that contradicts `common.config` stops the build, as does 
   `qcom/sdm845-xiaomi-polaris.dtb`, appended to the gzip kernel), `base`, `kernel_offset`, `ramdisk_offset`,
   `tags_offset`, `page_size` (numbers or "0x..." strings), `cmdline`. Take them from the stock boot image.
 - `max_size`: the boot partition's size; a larger image fails the build.
+- `boot.el2`: optional. **Absent (default): a one-image device**, booted exactly as above — nio is untouched. Present:
+  a **two-image device** whose hyp can't be replaced (polaris). A Linux stage-1 bring-up prepares the SoC at EL1, takes
+  EL2 with `give()`, then hands over to the stage-2 mothershipOS kernel at the entry point defined by **mothershipOS's
+  EL2 contract** ([el2-contract.json](../el2-contract.json)) — `boot.el2` carries only packaging and the device RAM map,
+  never the entry-point ABI or load addresses. The stage-1 kernel and the `autolaunch` give() program come from a
+  **separate external el2 repository** (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), not from mothershipOS or the port. Fields:
+  `stage1_kernel`, `autolaunch` and optional `splash` (the deploy-artifact basenames that repo's recipes produce, also
+  named by `PORT_EL2_DEPENDS` in the machine conf so `mship-boot-image` depends on them), `payload_size` (the window
+  size stage-1 loads stage-2 into; its base is the contract's `initrd_base`, overridable with an optional
+  `payload_base` only if the RAM map forces it), `reserved` (`[{name, addr, size}]` nodes added
+  to the stage-2 dtb's `/reserved-memory`), optional `sha256` (`{basename: hex}` pins for any el2 artifact — the
+  build fails on a mismatch, and because `port.json` is in the boot stamp a changed binary then invalidates stale
+  handle-test results; pin the prebuilt stage-1 kernel at least), and `package`: `"combined"` nests stage-2 inside
+  stage-1 into the one flashable `boot.<ext>` (polaris is A-only, no spare partition); `"separate"` also deploys
+  stage-2 as its own `mothershipos.<ext>` artifact. `mship-boot-image` does the nesting (and fails if the kernel's
+  in-memory size would reach the dtb load address); `mothership-images`/`flash.json` then records
+  whatever boot artifacts result. The merged kernel is untested on polaris (RAM-boot first), and no Yocto build fits on
+  the current PC.
 - `packages`: optional, for a port that makes its root itself: the file with its list of Ubuntu packages (a script or a
   plain list, relative to the port). `cargo xtask check` compares it with the packages mothershipOS needs
   (`HOST_PACKAGES`, crates/mship-core/src/programs.rs).
@@ -219,7 +242,7 @@ What it takes, with each port's state. Commands from mothershipOS unless noted.
 | 5. Early firmware | `boot/initramfs.json` (GPU, anything the built-in drivers load before the root) | local blobs | GPU (linux-firmware + polaris zap), pinned |
 | 6. Root firmware | `firmware/firmware.json` + `cargo xtask port-firmware`, or placed by hand | by hand | 22 files, pinned |
 | 7. First boot | RAM boot or a spare slot; the dev link comes up (USB NCM 10.42.0.2, telnet 2323); `mship-init` stays in the RAM host without `mship-root` | done | done: RAM host, panel with logo and console |
-| 8. EL2 | a way to start Linux at EL2 (replace the hypervisor where secure boot isn't enforced, Secure Launch on Windows devices); `mship-dev edl --info` shows which | u-boot in hyp_b | closed: secure boot enforced (Xiaomi key fused) |
+| 8. EL2 | a way to start Linux at EL2: replace the hypervisor where secure boot isn't enforced (`mship-dev edl --info` shows which), else a two-image stage-1 that takes EL2 via `give()` (`boot.el2`) | u-boot in hyp_b | hyp swap closed (secure boot enforced, Xiaomi key fused); two images: stage-1 bring-up `give()` → mothershipOS (`boot.el2`, external el2 repo), merged kernel untested |
 | 9. Persistent root | a partition named `mship-root` (ext4), data on `mship-data`; `mship-system install <release>` | done | open: which partition |
 | 10. device.json | the keys above | done | done (no spare button: both volume keys) |
 | 11. Device services | their configs; UCM and WirePlumber for audio; the DSPs' firmware | done | audio, sensors, cameras not in the board DT |

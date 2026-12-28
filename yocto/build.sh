@@ -34,6 +34,10 @@ done < "$here/layers.lock"
 ports=; for l in "$top"/devices/*/yocto/meta-*/conf/layer.conf; do
 	[ -f "$l" ] || { echo "no device in devices/: git submodule update --init" >&2; exit 1; }
 	l=${l%/conf/layer.conf}; ports+=" /mothershipOS/${l#"$top"/}"; done
+# EL2 stage layers: separate repos (submodules under el2/) that provide a device's boot.el2 artifacts; optional
+for l in "$top"/el2/*/yocto/meta-*/conf/layer.conf; do
+	[ -e "$l" ] || continue
+	l=${l%/conf/layer.conf}; ports+=" /mothershipOS/${l#"$top"/}"; done
 cat > "$work/build/conf/bblayers.conf" <<X
 # written by yocto/build.sh
 POKY_BBLAYERS_CONF_VERSION = "2"
