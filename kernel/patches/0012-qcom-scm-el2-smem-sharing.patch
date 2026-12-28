@@ -1,8 +1,11 @@
+
+
+---
 diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
-index f605bbe0c..4e8335e7c 100644
+index a5d3150..63244c3 100644
 --- a/drivers/firmware/qcom/qcom_scm.c
 +++ b/drivers/firmware/qcom/qcom_scm.c
-@@ -1145,7 +1145,14 @@ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
+@@ -1394,7 +1394,14 @@ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
  	};
  	struct qcom_scm_res res;
  
@@ -18,9 +21,9 @@ index f605bbe0c..4e8335e7c 100644
  
  	return ret ? : res.result[0];
  }
-@@ -2497,6 +2504,65 @@ static const struct kernel_param_ops download_mode_param_ops = {
- module_param_cb(download_mode, &download_mode_param_ops, NULL, 0644);
- MODULE_PARM_DESC(download_mode, "download mode: off/0/N for no dump mode, full/on/1/Y for full dump mode, mini for minidump mode and full,mini for both full and minidump mode together are acceptable values");
+@@ -2859,6 +2866,65 @@ static const struct kernel_param_ops minidump_dest_param_ops = {
+ module_param_cb(minidump_dest, &minidump_dest_param_ops, NULL, 0644);
+ MODULE_PARM_DESC(minidump_dest, "Minidump SRAM destination: usb (default) or storage");
  
 +/*
 + * mothershipOS: at EL2 there is no Qualcomm hypervisor (QHEE). At boot QHEE shares memory that the
@@ -84,9 +87,9 @@ index f605bbe0c..4e8335e7c 100644
  static int qcom_scm_probe(struct platform_device *pdev)
  {
  	struct qcom_tzmem_pool_config pool_config;
-@@ -2634,6 +2700,9 @@ static int qcom_scm_probe(struct platform_device *pdev)
- 	/* Initialize the QTEE object interface. */
- 	qcom_scm_qtee_init(scm);
+@@ -3010,6 +3076,9 @@ static int qcom_scm_probe(struct platform_device *pdev)
+ 	/* Initialize the Gunyah watchdog platform device. */
+ 	qcom_scm_gunyah_wdt_init(scm);
  
 +	if (of_property_read_bool(scm->dev->of_node, "mothership,el2-mem-assign-at-boot"))
 +		qcom_scm_el2_mem_assign(scm);

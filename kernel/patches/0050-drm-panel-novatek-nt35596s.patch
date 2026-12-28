@@ -1,13 +1,16 @@
 drm/panel: Novatek NT35596S (the JDI FHD panel of some Mi MIX 2S units)
 
-Not upstream. Verbatim from sdm845-mainline/linux, branch sdm845/6.18-dev at
+Not upstream. From sdm845-mainline/linux, branch sdm845/6.18-dev at
 80db03d89b4f7ad569e8dfa29dab5a1ddada6ac2 (drivers/gpu/drm/panel/panel-novatek-nt35596s.c, Sumit Semwal,
 Arnaud Ferraris); Kconfig and Makefile entries as there.
+Changed for 7.3: devm_drm_panel_alloc() (drm_panel_init() is gone).
 
-diff -Nru a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
---- a/drivers/gpu/drm/panel/Kconfig	2026-11-22 09:14:20.410266588 +0000
-+++ b/drivers/gpu/drm/panel/Kconfig	2026-11-22 09:14:20.443267479 +0000
-@@ -502,6 +502,16 @@
+---
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index e49a1c3..928d823 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -643,6 +643,16 @@ config DRM_PANEL_NOVATEK_NT35560
  	  mode. This supports several panels such as Sony ACX424AKM and
  	  ACX424AKP.
  
@@ -24,20 +27,23 @@ diff -Nru a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
  config DRM_PANEL_NOVATEK_NT35950
  	tristate "Novatek NT35950 DSI panel"
  	depends on OF
-diff -Nru a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
---- a/drivers/gpu/drm/panel/Makefile	2026-11-22 09:14:20.410266588 +0000
-+++ b/drivers/gpu/drm/panel/Makefile	2026-11-22 09:14:20.443267479 +0000
-@@ -49,6 +49,7 @@
- obj-$(CONFIG_DRM_PANEL_NEWVISION_NV3052C) += panel-newvision-nv3052c.o
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index af549d6..e1f9bf2 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -62,6 +62,7 @@ obj-$(CONFIG_DRM_PANEL_NEWVISION_NV3052C) += panel-newvision-nv3052c.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35510) += panel-novatek-nt35510.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35532) += panel-novatek-nt35532.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35560) += panel-novatek-nt35560.o
 +obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35596S) += panel-novatek-nt35596s.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT35950) += panel-novatek-nt35950.o
  obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36523) += panel-novatek-nt36523.o
- obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672A) += panel-novatek-nt36672a.o
-diff -Nru a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c b/drivers/gpu/drm/panel/panel-novatek-nt35596s.c
---- a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c	1970-01-01 00:00:00.000000000 +0000
-+++ b/drivers/gpu/drm/panel/panel-novatek-nt35596s.c	2026-11-22 09:14:20.414266696 +0000
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36536) += panel-novatek-nt36536.o
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c b/drivers/gpu/drm/panel/panel-novatek-nt35596s.c
+new file mode 100644
+index 0000000..4cc9608
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-novatek-nt35596s.c
 @@ -0,0 +1,589 @@
 +// SPDX-License-Identifier: GPL-2.0+
 +/*
@@ -544,7 +550,6 @@ diff -Nru a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c b/drivers/gpu/drm/pan
 +		msleep(100);
 +	}
 +
-+	drm_panel_init(&pinfo->base, dev, &panel_funcs, DRM_MODE_CONNECTOR_DSI);
 +	/* the init sequence is sent in prepare: the DSI host must be powered first */
 +	pinfo->base.prepare_prev_first = true;
 +
@@ -559,9 +564,10 @@ diff -Nru a/drivers/gpu/drm/panel/panel-novatek-nt35596s.c b/drivers/gpu/drm/pan
 +	const struct nt35596s_panel_desc *desc;
 +	int err;
 +
-+	pinfo = devm_kzalloc(&dsi->dev, sizeof(*pinfo), GFP_KERNEL);
-+	if (!pinfo)
-+		return -ENOMEM;
++	pinfo = devm_drm_panel_alloc(&dsi->dev, struct nt35596s_panel, base, &panel_funcs,
++				     DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(pinfo))
++		return PTR_ERR(pinfo);
 +
 +	desc = of_device_get_match_data(&dsi->dev);
 +	dsi->mode_flags = desc->mode_flags;

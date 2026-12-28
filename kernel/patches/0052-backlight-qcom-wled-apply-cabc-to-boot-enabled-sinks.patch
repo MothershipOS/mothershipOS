@@ -4,10 +4,11 @@ ABL on the Mi MIX 2S leaves CABC on: the sinks then follow a panel PWM the mainl
 the strings stay dark and the boost runs into over-voltage. The device tree's qcom,cabc now decides in both cases.
 
 ---
-diff -Nru a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+diff --git a/drivers/video/backlight/qcom-wled.c b/drivers/video/backlight/qcom-wled.c
+index 3ce3bad..00ea8b2 100644
 --- a/drivers/video/backlight/qcom-wled.c
 +++ b/drivers/video/backlight/qcom-wled.c
-@@ -1007,6 +1007,10 @@
+@@ -1007,6 +1007,10 @@ static int wled4_setup(struct wled *wled)
  	}
  
  	if (sink_cfg == sink_en) {

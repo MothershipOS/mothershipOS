@@ -9,9 +9,10 @@ the TrustZone app owners so the fingerprint TA (and any QSEE app the bootloader
 did not preload) can be loaded and messaged.
 
 Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+
 ---
 diff --git a/drivers/firmware/qcom/qcom_scm-smc.c b/drivers/firmware/qcom/qcom_scm-smc.c
-index df4b0865d..e3aaf082e 100644
+index df4b086..e3aaf08 100644
 --- a/drivers/firmware/qcom/qcom_scm-smc.c
 +++ b/drivers/firmware/qcom/qcom_scm-smc.c
 @@ -218,6 +218,17 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,

@@ -5,7 +5,7 @@ One kernel source for every phone. Each phone gets its own kernel, built from it
 
 | Path | What |
 |---|---|
-| `sources.lock.json` | the pinned source (6.18 LTS): `linux.version`, `url`, `sha256` |
+| `sources.lock.json` | the pinned source (7.3 LTS): `linux.version`, `url`, `sha256` |
 | `patches/*.patch` | one series, applied in name order to the pristine source for every phone |
 | `configs/common.config` | the options every phone gets |
 | `drivers/*.c` | modules outside the kernel tree, built only for phones that name them in port.json `kernel.modules` |

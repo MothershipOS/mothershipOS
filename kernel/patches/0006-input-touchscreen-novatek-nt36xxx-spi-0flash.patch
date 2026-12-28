@@ -1,11 +1,12 @@
 mothershipOS: Novatek NT36672C 0-flash SPI touchscreen (drm_panel follower, host fw download).
 Protocol from Novatek GPL reference driver (Motorola nova_0flash_mmi, kernel-work/reference/).
 
+---
 diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
-index 7d5b72ee0..d8d6612b6 100644
+index 9b9ae8a..f400075 100644
 --- a/drivers/input/touchscreen/Kconfig
 +++ b/drivers/input/touchscreen/Kconfig
-@@ -679,6 +679,17 @@ config TOUCHSCREEN_MTOUCH
+@@ -691,6 +691,17 @@ config TOUCHSCREEN_MTOUCH
  	  To compile this driver as a module, choose M here: the
  	  module will be called mtouch.
  
@@ -24,12 +25,12 @@ index 7d5b72ee0..d8d6612b6 100644
  	tristate "Novatek NT11205 touchscreen support"
  	depends on I2C
 diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
-index ab9abd151..866a0802c 100644
+index bfd9de8..223c892 100644
 --- a/drivers/input/touchscreen/Makefile
 +++ b/drivers/input/touchscreen/Makefile
-@@ -70,6 +70,7 @@ obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
+@@ -69,6 +69,7 @@ obj-$(CONFIG_TOUCHSCREEN_MMS114)	+= mms114.o
+ obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
  obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
- obj-$(CONFIG_TOUCHSCREEN_MK712)		+= mk712.o
  obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS)	+= novatek-nvt-ts.o
 +obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36XXX_SPI)	+= novatek-nt36xxx-spi.o
  obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
@@ -37,7 +38,7 @@ index ab9abd151..866a0802c 100644
  obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
 diff --git a/drivers/input/touchscreen/novatek-nt36xxx-spi.c b/drivers/input/touchscreen/novatek-nt36xxx-spi.c
 new file mode 100644
-index 000000000..8b17a2327
+index 0000000..8b17a23
 --- /dev/null
 +++ b/drivers/input/touchscreen/novatek-nt36xxx-spi.c
 @@ -0,0 +1,696 @@

@@ -5,12 +5,13 @@ is only read, through its shadow registers. The charger is written only while th
 plausible temperature and voltage; charge current and voltage follow the device tree's temperature table. The PMIC's
 own temperature limits and safety timers stay as the bootloader set them, and QC (HVDCP) is off: 5 V only.
 Mainline's qcom_smbx has no fuel gauge, no charge limit and no temperature table. read_only=1 only reports.
+
 ---
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
-index 6f56cb0..59f980a 100644
+index 2498941..2963abf 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-xiaomi-polaris.dts
-@@ -507,6 +507,24 @@ &mss_pil {
+@@ -514,6 +514,24 @@ &mss_pil {
  	status = "okay";
  };
  
@@ -36,10 +37,10 @@ index 6f56cb0..59f980a 100644
  	qcom,current-limit-microamp = <20000>;
  	qcom,current-boost-limit = <970>;
 diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
-index d90108d..91349ef 100644
+index cfadb01..69e5a8f 100644
 --- a/drivers/power/supply/Kconfig
 +++ b/drivers/power/supply/Kconfig
-@@ -1096,6 +1096,16 @@ config CHARGER_QCOM_SMB2
+@@ -1190,6 +1190,16 @@ config CHARGER_QCOM_SMB2
  	  adds support for the SMB2 switch mode battery charger found
  	  in PMI8998 and related PMICs.
  
@@ -57,12 +58,12 @@ index d90108d..91349ef 100644
  	tristate "Mitsumi MM8013 fuel gauge driver"
  	depends on I2C
 diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
-index 549c84c..e070e9f 100644
+index e92b77a..2c9ee5f 100644
 --- a/drivers/power/supply/Makefile
 +++ b/drivers/power/supply/Makefile
-@@ -123,6 +123,7 @@ obj-$(CONFIG_BATTERY_ACER_A500)	+= acer_a500_battery.o
- obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+@@ -131,6 +131,7 @@ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
  obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
  obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
 +obj-$(CONFIG_BATTERY_QCOM_PMI8998)	+= qcom_pmi8998_battery.o
  obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
@@ -70,7 +71,7 @@ index 549c84c..e070e9f 100644
  obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 diff --git a/drivers/power/supply/qcom_pmi8998_battery.c b/drivers/power/supply/qcom_pmi8998_battery.c
 new file mode 100644
-index 0000000..f4cf9cb
+index 0000000..2c25f06
 --- /dev/null
 +++ b/drivers/power/supply/qcom_pmi8998_battery.c
 @@ -0,0 +1,856 @@
@@ -786,7 +787,7 @@ index 0000000..f4cf9cb
 +	}
 +	mutex_unlock(&c->lock);
 +	if (!rc)
-+		mod_delayed_work(system_wq, &c->work, 0);
++		mod_delayed_work(system_percpu_wq, &c->work, 0);
 +	return rc;
 +}
 +
@@ -814,7 +815,7 @@ index 0000000..f4cf9cb
 +	struct pmi8998_batt *c = data;
 +
 +	/* the charger type is known about 1 s after the plug */
-+	mod_delayed_work(system_wq, &c->work, msecs_to_jiffies(irq == c->plugin_irq ? 1500 : 200));
++	mod_delayed_work(system_percpu_wq, &c->work, msecs_to_jiffies(irq == c->plugin_irq ? 1500 : 200));
 +	if (irq == c->plugin_irq)
 +		power_supply_changed(c->usb_psy);
 +	return IRQ_HANDLED;

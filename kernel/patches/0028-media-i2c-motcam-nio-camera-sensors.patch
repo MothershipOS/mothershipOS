@@ -5,10 +5,10 @@ sensor modules (archive/prototypes/camera/chromatix.py); every stock mode, selec
 
 ---
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 29e491dff..c65da241b 100644
+index 2c7b03b..aa598d8 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -583,6 +583,14 @@ config VIDEO_OV6211
+@@ -643,6 +643,14 @@ config VIDEO_OV6211
  	  To compile this driver as a module, choose M here: the
  	  module will be called ov6211.
  
@@ -24,10 +24,10 @@ index 29e491dff..c65da241b 100644
  	tristate "OmniVision OV64B sensor support"
  	depends on OF && I2C
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index 93e25b605..8e55c535a 100644
+index 216f653..7e333bd 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
-@@ -107,6 +107,7 @@ obj-$(CONFIG_VIDEO_OV5675) += ov5675.o
+@@ -112,6 +112,7 @@ obj-$(CONFIG_VIDEO_OV5675) += ov5675.o
  obj-$(CONFIG_VIDEO_OV5693) += ov5693.o
  obj-$(CONFIG_VIDEO_OV5695) += ov5695.o
  obj-$(CONFIG_VIDEO_OV6211) += ov6211.o
@@ -37,7 +37,7 @@ index 93e25b605..8e55c535a 100644
  obj-$(CONFIG_VIDEO_OV7251) += ov7251.o
 diff --git a/drivers/media/i2c/motcam.c b/drivers/media/i2c/motcam.c
 new file mode 100644
-index 000000000..7726f240f
+index 0000000..7726f24
 --- /dev/null
 +++ b/drivers/media/i2c/motcam.c
 @@ -0,0 +1,648 @@
@@ -691,7 +691,7 @@ index 000000000..7726f240f
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/i2c/motcam_regs.h b/drivers/media/i2c/motcam_regs.h
 new file mode 100644
-index 000000000..cdd92d05e
+index 0000000..cdd92d0
 --- /dev/null
 +++ b/drivers/media/i2c/motcam_regs.h
 @@ -0,0 +1,1964 @@

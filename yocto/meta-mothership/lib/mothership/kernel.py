@@ -39,7 +39,7 @@ def unmet(config, fragment):
 
 def other_platforms(kconfig_platforms):
     """CONFIG_ARCH_* of the SoC families that aren't Qualcomm"""
-    return [("CONFIG_ARCH_" + s, None) for s in re.findall(r"^config ARCH_(\w+)$", kconfig_platforms, re.M) if s != "QCOM"]
+    return [("CONFIG_ARCH_" + s, None) for s in re.findall(r"^(?:menu)?config ARCH_(\w+)$", kconfig_platforms, re.M) if s != "QCOM"]
 
 
 def logo_ppm(png):

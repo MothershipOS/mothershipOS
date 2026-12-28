@@ -6,9 +6,48 @@ serves its QSEE listener callbacks: the GP filesystem from a RAM store userspace
 Details: motorola_nio docs/fingerprint.md. The service using it is mothershipOS's mship-fingerprint.
 
 ---
-diff -Nru a/drivers/misc/fpc1541_tee.c b/drivers/misc/fpc1541_tee.c
---- a/drivers/misc/fpc1541_tee.c	1970-01-01 01:00:00.000000000 +0100
-+++ b/drivers/misc/fpc1541_tee.c	2026-11-23 11:26:48.998704903 +0100
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7364931..aeb2ad6 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -530,6 +530,23 @@ config NSM
+ 	  To compile this driver as a module, choose M here.
+ 	  The module will be called nsm.
+ 
++config FPC1541_TEE
++	tristate "FPC1541 fingerprint sensor behind QSEE (Motorola nio)"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on I2C
++	select QCOM_MDT_LOADER
++	select QCOM_SCM
++	help
++	  Transport for the FPC fingerprint sensor of the Motorola edge
++	  (nio), whose sensor bus is owned by TrustZone: loads the vendor
++	  Trusted Application (and the Keymaster app) through QSEE, powers
++	  and resets the sensor, waits on its interrupt and relays opaque
++	  command buffers to the apps (/dev/fpc_tee). Serves the Keymaster
++	  app's storage callbacks from a RAM store that userspace persists.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called fpc1541_tee.
++
+ config MARVELL_CN10K_DPI
+ 	tristate "Octeon CN10K DPI driver"
+ 	depends on PCI && PCI_IOV
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e8d8d5d..9f59e63 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_FPC1541_TEE)	+= fpc1541_tee.o
+diff --git a/drivers/misc/fpc1541_tee.c b/drivers/misc/fpc1541_tee.c
+new file mode 100644
+index 0000000..0b1af17
+--- /dev/null
++++ b/drivers/misc/fpc1541_tee.c
 @@ -0,0 +1,1585 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
@@ -1595,9 +1634,11 @@ diff -Nru a/drivers/misc/fpc1541_tee.c b/drivers/misc/fpc1541_tee.c
 +
 +MODULE_DESCRIPTION("FPC fingerprint TEE transport for the Motorola nio");
 +MODULE_LICENSE("GPL");
-diff -Nru a/drivers/misc/fpc1541_tee.h b/drivers/misc/fpc1541_tee.h
---- a/drivers/misc/fpc1541_tee.h	1970-01-01 01:00:00.000000000 +0100
-+++ b/drivers/misc/fpc1541_tee.h	2026-11-23 09:50:49.437191897 +0100
+diff --git a/drivers/misc/fpc1541_tee.h b/drivers/misc/fpc1541_tee.h
+new file mode 100644
+index 0000000..a977ccd
+--- /dev/null
++++ b/drivers/misc/fpc1541_tee.h
 @@ -0,0 +1,92 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
@@ -1691,38 +1732,3 @@ diff -Nru a/drivers/misc/fpc1541_tee.h b/drivers/misc/fpc1541_tee.h
 +#define FPC_TEE_IOC_STORE_PUT	_IOW(FPC_TEE_IOC_MAGIC, 10, struct fpc_tee_file)
 +
 +#endif /* _UAPI_FPC1541_TEE_H */
-diff -Nru a/drivers/misc/Kconfig b/drivers/misc/Kconfig
---- a/drivers/misc/Kconfig	2026-11-23 09:50:49.434550992 +0100
-+++ b/drivers/misc/Kconfig	2026-11-23 11:20:55.539754608 +0100
-@@ -606,6 +606,23 @@
- 	  To compile this driver as a module, choose M here.
- 	  The module will be called nsm.
- 
-+config FPC1541_TEE
-+	tristate "FPC1541 fingerprint sensor behind QSEE (Motorola nio)"
-+	depends on ARCH_QCOM || COMPILE_TEST
-+	depends on I2C
-+	select QCOM_MDT_LOADER
-+	select QCOM_SCM
-+	help
-+	  Transport for the FPC fingerprint sensor of the Motorola edge
-+	  (nio), whose sensor bus is owned by TrustZone: loads the vendor
-+	  Trusted Application (and the Keymaster app) through QSEE, powers
-+	  and resets the sensor, waits on its interrupt and relays opaque
-+	  command buffers to the apps (/dev/fpc_tee). Serves the Keymaster
-+	  app's storage callbacks from a RAM store that userspace persists.
-+
-+	  To compile this driver as a module, choose M here: the module
-+	  will be called fpc1541_tee.
-+
- config MARVELL_CN10K_DPI
- 	tristate "Octeon CN10K DPI driver"
- 	depends on PCI && PCI_IOV
-diff -Nru a/drivers/misc/Makefile b/drivers/misc/Makefile
---- a/drivers/misc/Makefile	2026-11-23 09:50:49.434611055 +0100
-+++ b/drivers/misc/Makefile	2026-11-23 09:50:49.447415254 +0100
-@@ -75,3 +75,4 @@
- obj-y				+= keba/
- obj-y				+= amd-sbi/
- obj-$(CONFIG_MISC_RP1)		+= rp1/
-+obj-$(CONFIG_FPC1541_TEE)	+= fpc1541_tee.o

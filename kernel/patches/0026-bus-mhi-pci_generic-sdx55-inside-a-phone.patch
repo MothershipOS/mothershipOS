@@ -10,7 +10,7 @@ log goes to the kernel log. After the alioth bring-up (github.com/cancelledbit/a
 
 ---
 diff --git a/drivers/bus/mhi/host/pci_generic.c b/drivers/bus/mhi/host/pci_generic.c
-index a5b47728f..4a87c2268 100644
+index eda00a2..5a0d9a0 100644
 --- a/drivers/bus/mhi/host/pci_generic.c
 +++ b/drivers/bus/mhi/host/pci_generic.c
 @@ -10,8 +10,10 @@
@@ -41,30 +41,7 @@ index a5b47728f..4a87c2268 100644
  	unsigned int bar_num;
  	unsigned int dma_data_width;
  	unsigned int vf_dma_data_width;
-@@ -167,6 +172,22 @@ struct mhi_pci_dev_info {
- 		.doorbell_mode_switch = false,		\
- 	}
- 
-+#define MHI_CHANNEL_CONFIG_DL_SBL_AUTOQUEUE(ch_num, ch_name, el_count, ev_ring) \
-+	{						\
-+		.num = ch_num,				\
-+		.name = ch_name,			\
-+		.num_elements = el_count,		\
-+		.event_ring = ev_ring,			\
-+		.dir = DMA_FROM_DEVICE,			\
-+		.ee_mask = BIT(MHI_EE_SBL),		\
-+		.pollcfg = 0,				\
-+		.doorbell = MHI_DB_BRST_DISABLE,	\
-+		.lpm_notify = false,			\
-+		.offload_channel = false,		\
-+		.doorbell_mode_switch = false,		\
-+		.auto_queue = true,			\
-+	}
-+
- #define MHI_CHANNEL_CONFIG_UL_FP(ch_num, ch_name, el_count, ev_ring) \
- 	{						\
- 		.num = ch_num,				\
-@@ -395,6 +416,87 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx65_info = {
+@@ -403,6 +408,87 @@ static const struct mhi_pci_dev_info mhi_qcom_sdx65_info = {
  	.sideband_wake = false,
  };
  
@@ -85,7 +62,7 @@ index a5b47728f..4a87c2268 100644
 +	/* as the stock firmware's (128): an answer is one chained transfer of up to 8 MB (64 KB packets) */
 +	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 0),
 +	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 0),
-+	MHI_CHANNEL_CONFIG_DL_SBL_AUTOQUEUE(25, "BL", 32, 0),
++	MHI_CHANNEL_CONFIG_DL_SBL(25, "BL", 32, 0),
 +	MHI_CHANNEL_CONFIG_UL(10, "EFS", 32, 0),
 +	MHI_CHANNEL_CONFIG_DL(11, "EFS", 32, 0),
 +	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 0),
@@ -152,9 +129,9 @@ index a5b47728f..4a87c2268 100644
  static const struct mhi_pci_dev_info mhi_qcom_sdx55_info = {
  	.name = "qcom-sdx55m",
  	.fw = "qcom/sdx55m/sbl1.mbn",
-@@ -1031,8 +1133,62 @@ struct mhi_pci_device {
- 	struct timer_list health_check_timer;
+@@ -1099,8 +1185,62 @@ struct mhi_pci_device {
  	unsigned long status;
+ 	bool no_m3;
  	bool reset_on_remove;
 +	/* flashless modem: the mission mode suspend cycle, the MSI doorbell mapping */
 +	bool sbl_bounce;
@@ -215,7 +192,7 @@ index a5b47728f..4a87c2268 100644
  static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
  			    void __iomem *addr, u32 *out)
  {
-@@ -1058,9 +1214,20 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
+@@ -1126,9 +1266,20 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
  		dev_warn(&pdev->dev, "firmware crashed (%u)\n", cb);
  		pm_runtime_forbid(&pdev->dev);
  		break;
@@ -228,7 +205,7 @@ index a5b47728f..4a87c2268 100644
 +		 * worker drives), and no runtime suspend: its link does not come back from a D3 lasting longer.
 +		 */
 +		if (mhi_pdev->sbl_bounce) {
-+			queue_work(system_unbound_wq, &mhi_pdev->mission_mode_work);
++			queue_work(system_dfl_wq, &mhi_pdev->mission_mode_work);
 +			break;
 +		}
  		pm_runtime_allow(&pdev->dev);
@@ -237,7 +214,7 @@ index a5b47728f..4a87c2268 100644
  	default:
  		break;
  	}
-@@ -1304,6 +1471,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1372,6 +1523,9 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	unsigned int dma_data_width;
  	int err;
  
@@ -247,7 +224,7 @@ index a5b47728f..4a87c2268 100644
  	dev_info(&pdev->dev, "MHI PCI device found: %s\n", info->name);
  
  	/* mhi_pdev.mhi_cntrl must be zero-initialized */
-@@ -1312,6 +1482,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1380,6 +1534,8 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  		return -ENOMEM;
  
  	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
@@ -256,7 +233,7 @@ index a5b47728f..4a87c2268 100644
  
  	if (pdev->is_virtfn && info->vf_config)
  		mhi_cntrl_config = info->vf_config;
-@@ -1347,6 +1519,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1418,6 +1574,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (info->edl_trigger)
  		mhi_cntrl->edl_trigger = mhi_pci_generic_edl_trigger;
  
@@ -269,7 +246,7 @@ index a5b47728f..4a87c2268 100644
  	if (info->sideband_wake) {
  		mhi_cntrl->wake_get = mhi_pci_wake_get_nop;
  		mhi_cntrl->wake_put = mhi_pci_wake_put_nop;
-@@ -1361,6 +1539,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+@@ -1432,6 +1594,14 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
  	if (err)
  		return err;
  
@@ -284,7 +261,7 @@ index a5b47728f..4a87c2268 100644
  	pci_set_drvdata(pdev, mhi_pdev);
  
  	/* Have stored pci confspace at hand for restore in sudden PCI error.
-@@ -1421,6 +1607,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
+@@ -1493,6 +1663,7 @@ static void mhi_pci_remove(struct pci_dev *pdev)
  	if (!pdev->is_virtfn)
  		timer_delete_sync(&mhi_pdev->health_check_timer);
  	cancel_work_sync(&mhi_pdev->recovery_work);
@@ -292,7 +269,7 @@ index a5b47728f..4a87c2268 100644
  
  	if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
  		mhi_power_down(mhi_cntrl, true);
-@@ -1572,7 +1759,7 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
+@@ -1644,7 +1815,7 @@ static int  __maybe_unused mhi_pci_runtime_suspend(struct device *dev)
  		goto pci_suspend; /* Nothing to do at MHI level */
  
  	/* Transition to M3 state */
@@ -301,7 +278,7 @@ index a5b47728f..4a87c2268 100644
  	if (err) {
  		dev_err(&pdev->dev, "failed to suspend device: %d\n", err);
  		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
-@@ -1683,6 +1870,34 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
+@@ -1755,6 +1926,34 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
  	return 0;
  }
  
@@ -336,7 +313,7 @@ index a5b47728f..4a87c2268 100644
  static const struct dev_pm_ops mhi_pci_pm_ops = {
  	SET_RUNTIME_PM_OPS(mhi_pci_runtime_suspend, mhi_pci_runtime_resume, NULL)
  #ifdef CONFIG_PM_SLEEP
-@@ -1705,7 +1920,75 @@ static struct pci_driver mhi_pci_driver = {
+@@ -1777,7 +1976,96 @@ static struct pci_driver mhi_pci_driver = {
  	.driver.pm	= &mhi_pci_pm_ops,
  	.sriov_configure = pci_sriov_configure_simple,
  };
@@ -347,9 +324,12 @@ index a5b47728f..4a87c2268 100644
 +	const char *buf = res->buf_addr;
 +	size_t len = res->bytes_xferd, pos = 0;
 +
-+	if (res->transaction_status || !buf)
++	/* the channel was reset: the buffer comes back unused */
++	if (res->transaction_status == -ENOTCONN) {
++		devm_kfree(&mhi_dev->dev, res->buf_addr);
 +		return;
-+	while (pos < len) {
++	}
++	while (!res->transaction_status && pos < len) {
 +		size_t end = pos;
 +
 +		while (end < len && buf[end] && buf[end] != '\n' && buf[end] != '\r')
@@ -358,6 +338,8 @@ index a5b47728f..4a87c2268 100644
 +			dev_info(&mhi_dev->dev, "%.*s\n", (int)(end - pos), buf + pos);
 +		pos = end + 1;
 +	}
++	if (mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, res->buf_addr, mhi_dev->mhi_cntrl->buffer_len, MHI_EOT))
++		devm_kfree(&mhi_dev->dev, res->buf_addr);
 +}
 +
 +static void mhi_pci_bl_ul_cb(struct mhi_device *mhi_dev, struct mhi_result *res)
@@ -366,7 +348,23 @@ index a5b47728f..4a87c2268 100644
 +
 +static int mhi_pci_bl_probe(struct mhi_device *mhi_dev, const struct mhi_device_id *id)
 +{
-+	return mhi_prepare_for_transfer_autoqueue(mhi_dev);
++	size_t len = mhi_dev->mhi_cntrl->buffer_len;
++	int err, n;
++
++	err = mhi_prepare_for_transfer(mhi_dev);
++	if (err)
++		return err;
++
++	for (n = mhi_get_free_desc_count(mhi_dev, DMA_FROM_DEVICE); n > 0; n--) {
++		void *buf = devm_kmalloc(&mhi_dev->dev, len, GFP_KERNEL);
++
++		err = buf ? mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, buf, len, MHI_EOT) : -ENOMEM;
++		if (err) {
++			mhi_unprepare_from_transfer(mhi_dev);
++			return err;
++		}
++	}
++	return 0;
 +}
 +
 +static void mhi_pci_bl_remove(struct mhi_device *mhi_dev)

@@ -13,7 +13,7 @@ An unanswered sync makes the modem raise errfatal about 15 s later.
 
 ---
 diff --git a/drivers/bus/mhi/host/Kconfig b/drivers/bus/mhi/host/Kconfig
-index da5cd0c9f..8d97bc590 100644
+index da5cd0c..8d97bc5 100644
 --- a/drivers/bus/mhi/host/Kconfig
 +++ b/drivers/bus/mhi/host/Kconfig
 @@ -29,3 +29,11 @@ config MHI_BUS_PCI_GENERIC
@@ -29,7 +29,7 @@ index da5cd0c9f..8d97bc590 100644
 +	  channel (an SDX55 inside a phone), from the firmware directory and
 +	  the modem's NV partitions.
 diff --git a/drivers/bus/mhi/host/Makefile b/drivers/bus/mhi/host/Makefile
-index 859c2f384..0d8594689 100644
+index 859c2f3..0d85946 100644
 --- a/drivers/bus/mhi/host/Makefile
 +++ b/drivers/bus/mhi/host/Makefile
 @@ -4,3 +4,5 @@ mhi-$(CONFIG_MHI_BUS_DEBUG) += debugfs.o
@@ -40,7 +40,7 @@ index 859c2f384..0d8594689 100644
 +obj-$(CONFIG_MHI_SAHARA) += mhi_sahara.o
 diff --git a/drivers/bus/mhi/host/mhi_sahara.c b/drivers/bus/mhi/host/mhi_sahara.c
 new file mode 100644
-index 000000000..d3ab1f6b6
+index 0000000..d3ab1f6
 --- /dev/null
 +++ b/drivers/bus/mhi/host/mhi_sahara.c
 @@ -0,0 +1,1043 @@

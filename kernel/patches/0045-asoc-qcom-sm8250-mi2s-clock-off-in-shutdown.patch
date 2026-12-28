@@ -4,13 +4,19 @@ DSP, the ADSP never slept again and the SoC could not reach system sleep (qcom_s
 playback it kept counting). Disable it with a 0 Hz request in shutdown, as sdm845 does.
 
 ---
-diff -Nru a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
---- a/sound/soc/qcom/sm8250.c	2026-11-23 19:37:49.505134813 +0100
-+++ b/sound/soc/qcom/sm8250.c	2026-11-23 19:37:49.519362027 +0100
-@@ -129,6 +129,28 @@
- 	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
- 	struct sdw_stream_runtime *sruntime = qcom_snd_sdw_get_stream(substream);
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index c47e5da..872c190 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -145,6 +145,36 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+ 	return qcom_snd_sdw_startup(substream);
+ }
  
++static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
 +	/*
 +	 * The MI2S bit clock startup() enabled in the DSP (sdm845 does the
 +	 * same). Left running, the ADSP never slept after the first playback
@@ -33,6 +39,18 @@ diff -Nru a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
 +		break;
 +	}
 +
- 	data->sruntime[cpu_dai->id] = NULL;
- 	sdw_release_stream(sruntime);
- }
++	qcom_snd_sdw_shutdown(substream);
++}
++
+ static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -182,7 +212,7 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
+ 
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+-	.shutdown = qcom_snd_sdw_shutdown,
++	.shutdown = sm8250_snd_shutdown,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };

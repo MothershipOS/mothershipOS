@@ -212,8 +212,8 @@ What it takes, with each port's state. Commands from mothershipOS unless noted.
 
 | Step | How | nio | polaris |
 |---|---|---|---|
-| 1. Board DT | on the pinned LTS (`kernel/sources.lock.json`): upstream board DTS if there is one, else write one (the port's `boot/` for a FIT, `kernel/patches` for an in-tree DTS) | own DTS on 6.18 | upstream `sdm845-xiaomi-polaris.dts` |
-| 2. Missing drivers | patches in `kernel/patches`, next free number; every phone gets them all, the generic ones (GPU render node separate from KMS, mship-vcam, boot logo) included | 0002-0046 | 0050-0059: panel NT35596S (from sdm845-mainline), panel power/mode pin, WLED and DPU handover from ABL, power key, cpufreq, charger and fuel gauge, fastrpc, ath10k |
+| 1. Board DT | on the pinned LTS (`kernel/sources.lock.json`): upstream board DTS if there is one, else write one (the port's `boot/` for a FIT, `kernel/patches` for an in-tree DTS) | own DTS on 7.3 | upstream `sdm845-xiaomi-polaris.dts` |
+| 2. Missing drivers | patches in `kernel/patches`, next free number; every phone gets them all, the generic ones (GPU render node separate from KMS, mship-vcam, boot logo) included | 0002-0046 | 0050-0058: panel NT35596S (from sdm845-mainline), panel power/mode pin, WLED and DPU handover from ABL, power key, cpufreq, charger and fuel gauge, fastrpc, ath10k |
 | 3. Kernel config | the fragment: the SoC/board drivers built in for the root disk, the dev link and the panel (`common.config` has mothershipOS's requirements: KVM, cgroups, vhost/vsock, netfilter legacy, f2fs, udmabuf, NCM gadget, zstd modules, logo) | done | done (checked; `polaris-host.defconfig`) |
 | 4. Boot image | `port.json boot`, `cargo xtask boot-image`; check the size against the partition | FIT | Android boot image v0, 29.9 MB |
 | 5. Early firmware | `boot/initramfs.json` (GPU, anything the built-in drivers load before the root) | local blobs | GPU (linux-firmware + polaris zap), pinned |

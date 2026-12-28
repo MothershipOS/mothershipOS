@@ -6,10 +6,11 @@ sleeping") and could probe only after it, so qrtr was missing while ath11k's res
 QMI handshake; the interface was broken afterwards. Remove devices only when leaving a known non-mission EE.
 
 ---
-diff -Nru a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
---- a/drivers/bus/mhi/host/pm.c	2026-11-23 18:03:03.757322308 +0100
-+++ b/drivers/bus/mhi/host/pm.c	2026-11-23 18:03:03.771197106 +0100
-@@ -459,8 +459,18 @@
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+index bac8236..16aa49b 100644
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -459,8 +459,18 @@ static int mhi_pm_mission_mode_transition(struct mhi_controller *mhi_cntrl)
  
  	wake_up_all(&mhi_cntrl->state_event);
  
