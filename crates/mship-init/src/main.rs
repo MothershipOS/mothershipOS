@@ -7,14 +7,14 @@
 //!    on the command line, the phone stays in this RAM host. Otherwise switch_root to systemd, with the kernel's
 //!    modules (shipped in this initramfs, built with the kernel) on a tmpfs at the root's /usr/lib/modules/<release>:
 //!    whatever the root disk has there is never used, so kernel and modules always match.
+//!    A phone without that partition: on its data partition (userdata) the images in `mship-images` (images.rs), else the
+//!    folder `mship-root`.
 //! 3. the RAM host: a root shell on the serial console (uart12), after a KVM report
 //!
 //! Not as PID 1 (the RAM host's diagnostics): `mship-init kvm` (KVM API and VM creation),
 //! `mship-init reboot [MODE]` (sync and restart; MODE, e.g. bootloader, goes to reboot-mode).
 
-#[allow(dead_code)]
-mod anim;
-mod splash;
+mod images;
 
 use std::ffi::CString;
 use std::fs;
@@ -225,16 +225,17 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// The kernel's modules from this initramfs onto a tmpfs at the new root's /usr/lib/modules/<release> (its
-/// directory created while the root is still writable).
-fn modules(release: &str) -> Result<(), String> {
+/// directory created while the root is still writable), or at /usr/lib/modules of a root that never is.
+fn modules(release: &str, read_only: bool) -> Result<(), String> {
     let from = Path::new("/lib/modules").join(release);
     if !from.is_dir() {
         return Err(format!("no {}", from.display()));
     }
-    let to = Path::new(NEWROOT).join("usr/lib/modules").join(release);
-    let to_s = to.to_string_lossy().into_owned();
+    let all = Path::new(NEWROOT).join("usr/lib/modules");
+    let to = all.join(release);
+    let to_s = if read_only { &all } else { &to }.to_string_lossy().into_owned();
     mount("mship-modules", &to_s, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")).map_err(|e| format!("tmpfs on {to_s}: {e}"))?;
-    copy_tree(&from, &to).map_err(|e| format!("copy to {to_s}: {e}"))?;
+    fs::create_dir_all(&to).and_then(|()| copy_tree(&from, &to)).map_err(|e| format!("copy to {to_s}: {e}"))?;
     mount("none", &to_s, "", libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV, None).map_err(|e| format!("read-only {to_s}: {e}"))
 }
 
@@ -266,10 +267,9 @@ fn splash_fade_in() {
     let Some(f) = bl.as_ref().and_then(|b| fs::OpenOptions::new().write(true).open(b.join("brightness")).ok()) else {
         return log("SPLASH no backlight yet (the shell's fade brings it up)");
     };
-    // the boot animation (anim.rs) already raised the backlight to a visible level; don't dip it back to 0 and
-    // re-ramp (that would flicker). Only drive the fade when nothing has lit the panel yet.
+    // a bootloader that leaves the panel lit: dipping it to 0 for the fade would flicker
     if fs::read_to_string(bl.as_ref().unwrap().join("brightness")).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0) > 0 {
-        return log("SPLASH backlight already up (boot animation) -- leaving it");
+        return log("SPLASH backlight already up -- leaving it");
     }
     let max: f64 = fs::read_to_string(bl.as_ref().unwrap().join("max_brightness")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(4095.0);
     let target = max * pct as f64 / 100.0;
@@ -288,33 +288,40 @@ fn splash_fade_in() {
     unsafe { libc::_exit(0) };
 }
 
-/// Switch to mship-root unless disabled or failing; returns only if the phone stays in the RAM host.
+/// Switch to the images or mship-root unless disabled or failing; returns only if the phone stays in the RAM host.
 fn try_root(helpers: &[i32]) {
     if fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "mship.ram")) {
         return log("ROOT_SKIP cmdline");
     }
     let _ = fs::create_dir_all(NEWROOT);
-    // the partition named mship-root; a phone without one: the directory mship-root on the data partition (userdata)
+    // the partition named mship-root; a phone without one: the images or the directory mship-root on the data partition
     let part = find_partition("mship-root");
     let in_data = part.is_none();
     let Some(d) = part.or_else(|| find_partition("userdata")) else { return log("ROOT_NOT_FOUND") };
     let undo = || unsafe {
-        libc::umount(cstr(NEWROOT).as_ptr());
+        libc::umount(cstr(NEWROOT).as_ptr()); // the images' mounts are undone already
         if in_data {
             libc::umount(cstr(DATA).as_ptr());
         }
     };
+    // the images' mounts: dropped (undone) with every return below, kept with the switch
+    let mut image_mounts = None;
     let mounted = if in_data {
         let _ = fs::create_dir_all(DATA);
-        mount(&format!("/dev/{d}"), DATA, "ext4", libc::MS_NOATIME, None).and_then(|()| mount(&format!("{DATA}/mship-root"), NEWROOT, "", libc::MS_BIND, None))
+        mount(&format!("/dev/{d}"), DATA, "ext4", libc::MS_NOATIME, None).map_err(|e| e.to_string()).and_then(|()| match images::find(DATA) {
+            // images that can't be used: the RAM host, never an older root instead
+            Some(dir) => images::mount_root(&dir, NEWROOT).map(|m| image_mounts = Some(m)),
+            None => mount(&format!("{DATA}/mship-root"), NEWROOT, "", libc::MS_BIND, None).map_err(|e| format!("no mship-images, mship-root: {e}")),
+        })
     } else {
-        mount(&format!("/dev/{d}"), NEWROOT, "ext4", 0, None)
+        mount(&format!("/dev/{d}"), NEWROOT, "ext4", 0, None).map_err(|e| e.to_string())
     };
     if let Err(e) = mounted {
         undo();
         return log(&format!("ROOT_MOUNT_FAIL /dev/{d} ({e})"));
     }
     if !Path::new(NEWROOT).join("usr/lib/systemd/systemd").exists() {
+        drop(image_mounts);
         undo();
         return log("ROOT_NO_INIT");
     }
@@ -323,24 +330,31 @@ fn try_root(helpers: &[i32]) {
     if n >= 3 {
         let _ = write(&attempts, "0\n");
         unsafe { libc::sync() };
+        drop(image_mounts);
         undo();
         return log(&format!("ROOT_FALLBACK attempts={n} -> staying in RAM host"));
     }
     let _ = fs::create_dir_all(attempts.parent().unwrap());
     let _ = write(&attempts, &format!("{}\n", n + 1));
     let release = kernel_release();
-    let _ = fs::create_dir_all(Path::new(NEWROOT).join("usr/lib/modules").join(&release));
+    let from_images = image_mounts.is_some();
+    if let Some(m) = image_mounts {
+        m.keep();
+    }
+    if !from_images {
+        let _ = fs::create_dir_all(Path::new(NEWROOT).join("usr/lib/modules").join(&release));
+    }
     unsafe { libc::sync() };
     // read-only until systemd-remount-fs; the data partition stays writable (its other mounts share the superblock)
     if !in_data {
         let _ = mount("none", NEWROOT, "", libc::MS_REMOUNT | libc::MS_RDONLY, None);
     }
-    match modules(&release) {
+    match modules(&release, from_images) {
         Ok(()) => log(&format!("MODULES {release} (from the boot image)")),
         Err(e) => log(&format!("MODULES_FAIL {release}: {e}")),
     }
     splash_fade_in();
-    log(&format!("ROOT_SWITCH /dev/{d} attempt={}", n + 1));
+    log(&format!("ROOT_SWITCH /dev/{d}{} attempt={}", if from_images { " (images)" } else { "" }, n + 1));
     // the USB serial and the telnet port go to the new root's services
     for p in helpers {
         unsafe { libc::kill(*p, libc::SIGKILL) };
@@ -380,8 +394,8 @@ pub(crate) fn kernel_log() -> String {
     String::from_utf8_lossy(&buf[..got.max(0) as usize]).into_owned()
 }
 
-/// Where this init's own text and the RAM host's console shell go. With `console=tty0`, /dev/console is whatever
-/// terminal is on the panel, and the panel belongs to the boot splash: use a terminal that is not shown instead
+/// Where this init's own text and the RAM host's console shell go. With a `console=tty<n>`, /dev/console is whatever
+/// terminal is on the panel, and the panel belongs to the boot logo: use a terminal that is not shown instead
 /// (its text: `cat /dev/vcs2` from the USB or telnet shell). A serial console is used as it is.
 fn text_console() -> &'static str {
     let active = fs::read_to_string("/sys/class/tty/console/active").unwrap_or_default();
@@ -546,7 +560,14 @@ fn init() -> ! {
     let _ = mount("proc", "/proc", "proc", 0, None);
     let _ = mount("sysfs", "/sys", "sysfs", 0, None);
     let _ = mount("devtmpfs", "/dev", "devtmpfs", 0, None);
-    use_text_console(); // nothing but the splash may write on the panel
+    // the log of boot stage 1 (EL2 phones), where the root's services find it: /dev moves to the new root, this doesn't
+    if Path::new("/stage1-handoff").exists() {
+        match fs::copy("/stage1-handoff", "/dev/stage1-handoff") {
+            Ok(_) => drop(fs::remove_file("/stage1-handoff")),
+            Err(e) => log(&format!("STAGE1_LOG_FAIL {e}")),
+        }
+    }
+    use_text_console(); // nothing but the boot logo is on the panel
     watchdog_pet(); // feed the APSS hardware watchdog from here on, or the phone resets in ~25 s
     let _ = mount("tmpfs", "/tmp", "tmpfs", 0, None);
     let _ = fs::create_dir_all("/dev/pts");
@@ -554,9 +575,6 @@ fn init() -> ! {
     let _ = mount("pstore", "/sys/fs/pstore", "pstore", 0, None);
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     log(&format!("INIT_REACHED revision={REVISION} kernel={}", release.trim()));
-    // the EL2 boot splash on the panel (the /bin/el2 binary: HYP melts and rises as EL2), as early as the
-    // framebuffer exists (forked; never blocks init). Replaces the old typed-log animation (anim.rs).
-    splash::start();
     // the sensor DSP (SLPI) at the lowest feasible point: kick it off now so it is warm by the time the root's
     // mship-sensors attaches. A strict no-op unless an SLPI-class remoteproc is present and offline (so it does
     // nothing on the SLPI-disabled clean-gpu dtb) -- see MOTHERSHIP_BOOT_ANIM_SENSORS.md.
