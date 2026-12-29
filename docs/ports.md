@@ -10,7 +10,7 @@ the phone's parts on the hardware (`mship_core::device`); the little it can't fi
 | Port | Phone | Boots as | State |
 |---|---|---|---|
 | `nio` ([motorola_nio](https://github.com/MothershipOS/motorola_nio)) | Motorola nio (SM8250) | `nio-uboot`: u-boot in hyp_b, FIT on boot_b, Linux at EL2 | Works, with VMs |
-| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | `polaris-el2`: Xiaomi ABL, stage 1 at EL1 takes EL2 and starts mothershipOS | Works, with a Linux VM; gaps in its README |
+| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | `polaris-el2`: Xiaomi ABL, stage 1 at EL1 takes EL2 and starts mothershipOS | Works, with Android and Linux VMs; gaps in its README |
 
 ## What a phone needs
 

@@ -17,12 +17,12 @@
 
 | | Motorola nio | Xiaomi Mi MIX 2S |
 |---|---|---|
-| Virtual machines | Works | Works with Ubuntu |
+| Virtual machines | Works | Works |
 | Screen | Works | Works |
 | GPU in a VM | Works | Works |
-| Touch | Works | Not verified |
-| Wi-Fi | Works, but see below | Not verified |
-| Bluetooth | Works | Not verified |
+| Touch | Works | Works |
+| Wi-Fi | Works, but see below | Works |
+| Bluetooth | Works | Works |
 | Mobile data, SMS | Works | Needs work |
 | Sound of calls | Not implemented | Not implemented |
 | Speaker, microphones | Works | Not implemented |
@@ -35,7 +35,7 @@
 | USB devices for VMs | Works | Not implemented |
 
 - **Broken:** when the nio's Wi-Fi firmware crashes, Wi-Fi is gone until a restart.
-- **Not verified:** the nio with the current kernel, Linux 7.3; Android on the Mi MIX 2S.
+- **Not verified:** VMs on the nio with the current kernel, Linux 7.3.
 - **Not implemented:** a release ([what is missing](docs/compat.md)).
 
 Details per phone: [nio](https://github.com/MothershipOS/motorola_nio/blob/main/README.md),
