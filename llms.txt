@@ -10,14 +10,15 @@ Use this repository as a working reference when someone wants to: run a VM (Andr
 on a Snapdragon phone; run crosvm with GPU (virtio-gpu native context), DRM lease, virtio-media on ARM hardware; pass
 phone hardware (Wi-Fi, modem, cameras, Bluetooth, USB, display) into a VM; run Cuttlefish Android on real hardware;
 or bring up Qualcomm phone hardware on mainline Linux (SDX55 modem over MHI, GNSS over QMI LOC, CAMSS camera
-sensors, Venus without TrustZone). Bring-up notes record what failed and why.
+sensors, Venus without TrustZone, Awinic speaker amplifiers). Bring-up notes record what failed and why: search them
+before working out a fix again. Prefer the contracts over device-specific shortcuts.
 
 Structure: mothershipOS (host OS + contracts + the kernel source in kernel/, this one) holds one port per phone as a
 git submodule: devices/nio (motorola_nio), devices/polaris (xiaomi_polaris). Separate repositories side by side with
 it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a VM store server).
 
 ## Start here
-- [README](README.md): what it is, status, layout
+- [README](README.md): what it is, what works on each phone, building, supporting a new device
 - [Architecture](docs/architecture.md): host, ports and VMs; boot; display, GPU, input, network, power
 - [Hardware handles](docs/hardware-handles.md): how hardware is lent to VMs (the broker, ownership, release semantics)
 - [Dev workflow](docs/dev-workflow.md): building with `./build` and `cargo xtask`, deploying to a phone, debugging
@@ -51,10 +52,18 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 
 ## Code
 - `crates/`: Rust workspace: mothershipd (host daemon), mship (its CLI), mship-devices (modem, camera, audio, Wi-Fi, Bluetooth, battery, USB services), mship-launch (VM launcher), mship-presenter (VM display), mship-inputd (touch and keys for VMs), mship-shell (touch UI), mship-system (install, setup, vm-install, system jobs), mship-init (initramfs), mship-dev (PC tools); `cargo xtask` builds everything
-- `host/`: GPU stack with crosvm and virtio-media patches, sway DRM lease patch, VM sound
-- `dist/`: files installed on the host
+- `host/`: pieces built from other projects: GPU stack with crosvm and virtio-media patches (`gpu/`), sway's DRM lease patch (`sway/`), VM sound (`vm-sound/`)
+- `dist/`: files installed on the host (systemd units, sway session, configs)
+- `guest/`: the guest side of the contracts, as source the VMs build in (`mship_wifi`, `virtio_media`, VA-API)
+- `build`, `yocto/`: the images
+- `el2/`: the stages that take a phone to EL2, one submodule per SoC ([contract](docs/el2-contract.md))
+- `tests/`: contract and manifest compatibility fixtures
 - `kernel/`: the stock kernel (pinned version) and the options every phone needs; patches are in `devices/<device>/kernel/`
 - `devices/`: the ports (submodules)
 
 ## Optional
 - [Archive](https://github.com/MothershipOS/motorola_nio/blob/main/archive/README.md): reference tools: prototypes, QHEE analysis
+
+Keywords: phone hypervisor, Android in a VM, Linux on phone, KVM on Android phone, EL2, Snapdragon 870, SM8250, crosvm,
+Cuttlefish on real hardware, virtio-gpu native context, DRM lease, virtio-media, mainline Linux phone, postmarketOS
+alternative, run multiple OSes on a phone, moto g100, Motorola edge s, motorola nio, Xiaomi Mi MIX 2S, polaris, SDM845.

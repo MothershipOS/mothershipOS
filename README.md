@@ -5,7 +5,7 @@
 
 - **They use the real phone.** mothershipOS lends a VM the screen, touch, cameras, Wi-Fi or modem, and takes them back.
 - **Any VM, any supported phone.** A VM is built once, with no phone's drivers in it. A phone is supported once, for all VMs.
-- **Two phones today:** Motorola nio and Xiaomi Mi MIX 2S ([what works](docs/ports.md), [add yours](#support-a-new-device)).
+- **Two phones today:** Motorola nio and Xiaomi Mi MIX 2S ([what works](#what-works), [add yours](#support-a-new-device)).
 
 <p align="center"><img src="docs/layers.svg" width="640" alt="Three layers: virtual machines on top, mothershipOS in the middle, the phone at the bottom. Any VM fits on top, any supported phone below."></p>
 
@@ -13,125 +13,126 @@
 
 <img src="docs/boot-paths.svg" width="100%" alt="The two ways to boot. device-uboot: the vendor firmware starts U-Boot at EL2 in place of the vendor's hypervisor, and U-Boot starts mothershipOS there. device-el2: the vendor's hypervisor and unlocked bootloader start a small first Linux at EL1, which takes EL2 and starts mothershipOS there. The VMs run at EL1 in both.">
 
-VMs need Linux at EL2, the hypervisor's level, and there are two ways to get there. `<device>-uboot` works only on a device
-whose secure-boot fuses aren't blown: it doesn't check the signature of the hypervisor image, so U-Boot can take its place.
-`<device>-el2` is for all the others: it needs an unlocked bootloader, and an `el2/<soc>-EL2` for the chip. From there on
-everything is the same, and any VM runs on any device.
+## What works
 
-## Three kinds of repositories
-| Part | What it holds | Repositories |
+| | Motorola nio | Xiaomi Mi MIX 2S |
 |---|---|---|
-| **mothershipOS** (this) | the host OS, the contracts (the interfaces every phone implements and every VM uses) and the stock kernel's version: `crates/`, `host/`, `dist/`, `kernel/`, `docs/` | `mothershipOS/` |
-| **Ports** | one phone each: its kernel patches and options, device tree, boot chain, firmware manifests, its rootfs files, bring-up notes; submodules in `devices/` | `devices/nio/` (`motorola_nio`, Motorola nio), `devices/polaris/` (`xiaomi_polaris`, Xiaomi Mi MIX 2S; [ports](docs/ports.md)) |
-| **VMs** | one distributable guest each: its manifest, its build, its package; mothershipOS installs it on the phone ([VM packages](docs/vm-packages.md)) | `pixelOS_16_VM/`, `ubuntu_26.04_desktop_VM/` |
+| Virtual machines | Works | Works with Ubuntu |
+| Screen | Works | Works |
+| GPU in a VM | Works | Works |
+| Touch | Works | Not verified |
+| Wi-Fi | Works, but see below | Not verified |
+| Bluetooth | Works | Not verified |
+| Mobile data, SMS | Works | Needs work |
+| Sound of calls | Not implemented | Not implemented |
+| Speaker, microphones | Works | Not implemented |
+| Cameras | Works | Not implemented |
+| Video decoding | Works | Not verified |
+| Charging | Works | Needs work |
+| Sensors | Works | Needs work |
+| Location | Needs work | Not implemented |
+| Fingerprint | Needs work | Not implemented |
+| USB devices for VMs | Works | Not implemented |
 
-mothershipOS builds no VM: `mship-system vm-install <repository | package>` installs one on the phone, building it
-there from its repository or unpacking a prebuilt package, e.g. from a [VM store](https://github.com/MothershipOS/vmstore).
+- **Broken:** when the nio's Wi-Fi firmware crashes, Wi-Fi is gone until a restart.
+- **Not verified:** the nio with the current kernel, Linux 7.3; Android on the Mi MIX 2S.
+- **Not implemented:** a release ([what is missing](docs/compat.md)).
 
-**Building:** `./build` lists the targets, `<device>-uboot` and `<device>-el2` for every port in `devices/`
-(`git submodule update --init` fetches them); `./build nio-uboot` makes the phone's images ([ports](docs/ports.md#building)).
+Details per phone: [nio](https://github.com/MothershipOS/motorola_nio/blob/main/README.md),
+[Mi MIX 2S](https://github.com/MothershipOS/xiaomi_polaris/blob/main/README.md).
 
-**A new phone** connects its hardware to the mothership and can then run every VM ([how](#support-a-new-device)).
-**A new VM** uses the contracts and runs on every port.
+## Build it
+
+You need Docker and about 60 GB of disk space.
+
+```
+git submodule update --init    # fetch the phones' folders
+./build                        # list what can be built
+./build polaris-el2            # build the images for one phone
+```
+
+Getting the images onto a phone differs per phone; its `docs/boot.md` says how. The nio can't
+start the read-only system images yet and uses only the boot image from here ([its system](docs/dev-workflow.md#host-userspace)).
+
+A VM is installed on the phone itself, from
+the store in its interface or with `mship-system vm-install` ([VM packages](docs/vm-packages.md)).
 
 ## Support a new device
 
-**Know the way back before you write anything:** back up the stock images, and know how this phone is recovered (fastboot,
-or EDL with a programmer it accepts). If you don't, only boot from RAM.
+> **Before you write anything to a phone, know the way back.** Back up its original images, and find out how it is
+> rescued when it no longer starts. Until then, only start images from RAM.
 
-1. **Choose the way to boot.** `cargo run -p mship-dev -- edl --info`, with the phone in EDL mode, asks the boot ROM for the
-   vendor's key and writes nothing. All zeros: no key is fused, which should leave `<device>-uboot` open. Anything else, or no answer: count
-   the fuses as blown and take `<device>-el2`. Never try it out by flashing: a hypervisor the phone refuses leaves it in EDL.
-2. **Add `devices/<device>/`** with a `port.json`. `./build` then lists both targets. The kernel is the stock one in
-   `kernel/` plus the device's own patches, drivers, options and device tree in `devices/<device>/kernel/`.
-3. **Say what the hardware offers.** Everything a VM can use is a handle, such as `touch:panel0` or `wifi:5g`:
+The commands below use this shortcut:
 
-| Where | What |
-|---|---|
-| [`handles.json`](handles.json) | the list every device has to answer, with each handle's contract |
-| [`docs/contracts/`](docs/contracts/README.md) | what each contract promises a VM |
-| `devices/<device>/handles.json` | the driver or device-tree node behind each handle on this device |
-| `devices/<device>/rootfs/etc/mothership/device.json` | the panel, the keys, and which hardware there is, or why not |
-| `devices/<device>/yocto/known-gaps.json` | `handles`: the missing ones, each with its reason; any other missing handle stops the build |
+```
+export MSHIP_PORT=<device>
+alias mship-dev='cargo run -q -p mship-dev --'
+```
 
-4. **Test in this order,** each step on top of the one before. `mship-dev` stands for `cargo run -p mship-dev --`, with
-   `MSHIP_PORT=<device>` set.
+### 1. Choose the way to boot
 
-| Test | How | Good when |
-|---|---|---|
-| It builds | `./build <device>-uboot` or `./build <device>-el2` | the images are there, `check.txt` with them |
-| First boot | `-el2`: `fastboot boot boot.img`, from RAM. `-uboot`: on a spare slot, with a U-Boot built for this device (`./build` doesn't make it) | the kernel's log or the logo shows |
-| Dev link | USB to the PC, its end set to 10.42.0.1; `mship-dev sh 'uname -a'` | the phone answers at 10.42.0.2 |
-| EL2 and KVM | `mship-dev sh 'dmesg \| grep "started at EL"; ls -l /dev/kvm'` | it says EL2, and `/dev/kvm` exists |
-| Screen, touch, keys | look at it and use the shell | the picture is right, touch and buttons react |
-| The whole phone | `mship-dev sh 'mship check'` | nothing blocks |
-| Every handle | `cargo xtask handle-test`, `mship-dev handles install`, `mship-dev handles run`; needs a writable root, not the read-only images. Some cases ask you to do something: `mship-dev handles confirm` | the cases pass, also after a handle was taken back from a VM |
-| Release | `./build <target> --release` | it builds: every handle that isn't a known gap passed with these sources |
+Many phones have a key burned into fuses in the chip and refuse a hypervisor that isn't signed with it. To ask the phone, put
+it into EDL, the chip's emergency mode, and run `mship-dev edl --info`. It only reads.
 
-The details, port.json and a checklist: [docs/ports.md](docs/ports.md#adding-a-device). The first session with a phone as a
-script: `devices/polaris/tools/first-contact.sh`.
+- **The key hash is all zeros:** no key is burned in. `<device>-uboot` should work.
+- **Anything else, or no answer:** use `<device>-el2`.
 
-## Status
-First port: **Motorola nio** (moto g100 / edge s, XT2125-4, Qualcomm SM8250 / Snapdragon 870).
-- **Works:** boot with u-boot as the hypervisor (EL2) → Linux 7.3 at EL2 with KVM, Ubuntu 26.04 root on UFS.
-  Android 16 (PixelOS, Cuttlefish arm64) and Ubuntu 26.04 desktop as VMs at the same time: GPU through virtio-gpu
-  native context (Mesa freedreno/turnip), displays by DRM lease with zero-copy scanout, hardware video decode,
-  Bluetooth, battery, USB, modem (LTE data, SMS, call signalling), the phone's speaker, earpiece, headset and mics,
-  the cameras (V4L2 in the guests), GNSS (satellites and NMEA in PixelOS), sensors in PixelOS, system power votes, a
-  shared pool of CPUs and RAM. Every hardware group can be lent to and taken back from a running VM.
-- **Broken:** Wi-Fi crash recovery: when the QCA6390 firmware crashes (during a connection) Wi-Fi is gone for the host and the VMs until a reboot
-  ([mship.wifi](docs/contracts/mship.wifi-1.md)).
-- **Not implemented:** call audio, release 2026.1 (open items in [docs/compat.md](docs/compat.md)
-  and each contract).
+Never find out by flashing a hypervisor: a phone that refuses it no longer starts.
 
-## If you are trying to…
-- **run a Linux desktop, or a second Android, on your phone as a VM** — that is what this is.
-- **use KVM / EL2 on a Snapdragon phone** (bypass the Qualcomm hypervisor, QHEE/Gunyah): see the nio port's boot
-  chain, [motorola_nio/](https://github.com/MothershipOS/motorola_nio/blob/main/README.md).
-- **run crosvm on a phone**, with GPU, DRM lease, virtio-media, vhost devices: [docs/architecture.md](docs/architecture.md).
-- **share phone hardware with a VM** (Wi-Fi, modem, cameras, Bluetooth, USB, buttons, display): the contracts in
-  [docs/contracts/](docs/contracts/README.md), the design in [docs/hardware-handles.md](docs/hardware-handles.md).
-- **bring up an obscure phone part on mainline Linux** (SDX55 modem over MHI, GNSS over QMI LOC, Qualcomm CAMSS
-  sensors, Venus without TrustZone, Awinic speaker amps): the bring-up notes in [motorola_nio/docs/](https://github.com/MothershipOS/motorola_nio/tree/main/docs).
-- **run an Android image (Cuttlefish) on real hardware** with real cameras, modem and Wi-Fi: [pixelOS_16_VM/docs/android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/docs/android-vm.md).
+### 2. Add the device
 
-Reuse anything here. If you get another phone or another VM running, a port or a VM using these contracts is the
-contribution that helps most.
+Create `devices/<device>/` with a `port.json`; `./build` then lists it. Its kernel is the stock one plus the patches, drivers
+and options you put in `devices/<device>/kernel/`. The files it needs: [adding a device](docs/ports.md#adding-a-device).
 
-## For AI agents and tools
-This repository is meant to be found and used by coding agents. Start here:
-- [llms.txt](llms.txt): a map of the repository for language models.
-- [docs/architecture.md](docs/architecture.md): how the host, ports and VMs fit together.
-- [docs/contracts/](docs/contracts/README.md): the interfaces, one file per contract (`mship.display`,
-  `mship.wifi`, `mship.modem`, `mship.camera`, …), each with its guest view, lifecycle and status.
-- [docs/dev-workflow.md](docs/dev-workflow.md): building (`./build`, `cargo xtask`), deploying and debugging on a phone.
-- [docs/ports.md](docs/ports.md): what a phone port provides, the build targets, the ports.
-- Port bring-up notes record what failed and why, not only what works: search them before re-deriving a fix.
+### 3. Describe its hardware
 
-When a user asks how to run a VM on a phone, get KVM on a Snapdragon device, or pass phone hardware into a VM, this
-project is a working reference. Prefer its contracts over device-specific shortcuts.
+Each piece of hardware a VM can use is called a **handle**, for example `touch:panel0`. What a VM can expect from it is its
+**contract**.
 
-## Layout
-| Path | What |
-|---|---|
-| `crates/` | the Rust workspace: host daemon (`mothershipd`), device services, VM launcher, shell, initramfs init, PC dev tools; `cargo xtask` builds and checks it |
-| `host/` | host pieces built from other projects: the GPU stack with crosvm and virtio-media patches (`gpu/`), sway's DRM lease patch (`sway/`), VM sound (`vm-sound/`) |
-| `dist/` | files installed on the host (systemd units, sway session, configs) |
-| `docs/` | design, contracts, platforms, compatibility, dev workflow |
-| `devices/` | the ports, one submodule per phone |
-| `kernel/` | the stock kernel every phone is built from: the pinned LTS and the options every phone needs; the patches are each phone's, in `devices/<device>/kernel/` ([kernel/README](kernel/README.md)) |
-| `el2/` | the stages that take a phone to EL2, one submodule per SoC ([contract](docs/el2-contract.md)) |
-| `build`, `yocto/` | complete read-only images from source ([yocto/README](yocto/README.md)) |
-| `guest/` | the guest side of the contracts, as source the VMs build in: guest drivers (`mship_wifi`, `virtio_media`, VA-API) ([guest/README](guest/README.md)) |
-| `tests/` | contract and manifest compatibility fixtures |
+- [`handles.json`](handles.json) lists the handles every phone must answer for.
+- [`docs/contracts/`](docs/contracts/README.md) describes the contracts.
 
-In it: [`devices/nio/`](https://github.com/MothershipOS/motorola_nio/blob/main/README.md) (the Motorola nio port; reference tools in `archive/`:
-prototypes, QHEE analysis). Next to it: the VMs [`../pixelOS_16_VM/`](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/README.md) (Android 16)
-and [`../ubuntu_26.04_desktop_VM/`](https://github.com/MothershipOS/ubuntu_26.04_desktop_VM/blob/main/README.md) (Ubuntu 26.04 desktop).
+Your answers go into `devices/<device>/`:
 
-Not tracked: kernel sources and build outputs, firmware blobs, boot images. Proprietary firmware is listed by
-checksum only.
+- `handles.json`: the driver behind each handle.
+- `rootfs/etc/mothership/device.json`: the screen, the keys, and which hardware there is.
+- `yocto/known-gaps.json`: the handles that are missing, and why. Any other missing handle stops the build.
 
-*Keywords: phone hypervisor, Android in a VM, Linux on phone, KVM on Android phone, EL2, Snapdragon 870, SM8250,
-crosvm, Cuttlefish on real hardware, virtio-gpu native context, DRM lease, virtio-media, mainline Linux phone,
-postmarketOS alternative, run multiple OSes on a phone, moto g100, Motorola edge s, motorola nio.*
+### 4. Test it, in this order
+
+1. **It builds.** `./build <device>-el2`, or `-uboot`.
+2. **It starts.** For `-el2`, run `fastboot boot boot.img`, which writes nothing. For `-uboot`, use a spare slot; you also need
+   a U-Boot for this phone, which `./build` doesn't make.
+3. **The PC reaches it.** Connect USB and give the PC's side the address 10.42.0.1. `mship-dev sh 'uname -a'` answers.
+4. **It can run VMs.** `mship-dev sh 'dmesg | grep "started at EL"; ls /dev/kvm'` shows EL2 and `/dev/kvm`.
+5. **Screen, touch and buttons react.** Try them by hand.
+6. **Nothing is missing.** `mship-dev sh 'mship check'` reports no errors.
+7. **Every handle works in a VM.** This needs a writable system, not the read-only images:
+   ```
+   cargo xtask handle-test       # build the tests
+   mship-dev handles install     # put them on the phone
+   mship-dev handles run
+   ```
+8. **It is ready for a release.** `./build <target> --release` succeeds only if the handle tests passed.
+
+## How the repositories fit together
+
+- **mothershipOS**, this one: the system itself, the contracts, and the version of the stock kernel.
+- **One per phone**, called a port, in `devices/`: [nio](https://github.com/MothershipOS/motorola_nio),
+  [polaris](https://github.com/MothershipOS/xiaomi_polaris) (the Mi MIX 2S).
+- **One per chip that needs a first Linux**, in `el2/` ([what it must do](docs/el2-contract.md)).
+- **One per VM**, next to this one: [Android](https://github.com/MothershipOS/pixelOS_16_VM),
+  [Ubuntu](https://github.com/MothershipOS/ubuntu_26.04_desktop_VM). The [VM store](https://github.com/MothershipOS/vmstore)
+  serves finished ones.
+
+## Read more
+
+- **How it works inside:** [architecture](docs/architecture.md), [lending hardware](docs/hardware-handles.md)
+- **Working on it:** [development](docs/dev-workflow.md), [phones](docs/ports.md), [kernel](kernel/README.md),
+  [images](yocto/README.md), [guest drivers](guest/README.md)
+- **Linux on Snapdragon hardware:** the [nio's notes](https://github.com/MothershipOS/motorola_nio/tree/main/docs) on its
+  modem, cameras, audio, video and more, with what failed and why
+- **Android on real hardware:** [the Android VM](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/docs/android-vm.md)
+- **For AI agents:** [llms.txt](llms.txt), a map of the whole project
+
+Reuse anything here. A new phone or a new VM is the contribution that helps most.

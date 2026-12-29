@@ -71,7 +71,7 @@ tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/do
 
 ## Commits
 Sources and docs only; build outputs, firmware blobs, boot images and device dumps stay local (`.gitignore`).
-Large or proprietary files never go into history. Before pushing, check what would be published for personal data.
+Large or proprietary files never go into history; proprietary firmware is listed by checksum only. Before pushing, check what would be published for personal data.
 
 ## Something new the phone must have
 
