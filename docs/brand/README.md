@@ -7,6 +7,7 @@ the one accent.
 | File | What | Use on |
 |---|---|---|
 | `logo.svg`, `logo-light.svg` | mark + wordmark, horizontal | light / dark backgrounds |
+| `logo-panel.svg` | the light logo on its own dark panel | where the background isn't known, such as the README on GitHub |
 | `mark.svg`, `mark-light.svg` | the mark alone, square, transparent | light / dark backgrounds |
 | `icon.svg`, `icon-light.svg` | app icon: rounded square (rx 112 of 512), the small craft enlarged to read at small sizes | anywhere; the dark one is the default |
 | `icon-512.png`, `icon-192.png`, `mark-512.png` | the same as PNG, transparent | where SVG is not taken |

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 500" role="img" aria-labelledby="title desc" font-family="'Space Grotesk','Segoe UI',Roboto,'Helvetica Neue',Arial,'Liberation Sans',sans-serif">
+<title id="title">What mothershipOS is</title>
+<desc id="desc">Three layers. On top the virtual machines, whole systems such as Android or desktop Linux. In the middle mothershipOS, which runs them and lends them the hardware. At the bottom the phone. Any VM fits on top, any supported phone below.</desc>
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#f0692f"/></marker></defs>
+<rect width="760" height="500" rx="10" fill="#0b0b0b"/>
+<rect x="30" y="26" width="700" height="112" rx="10" fill="#191918" stroke="#8b8a84" stroke-width="1.5"/>
+<text x="380" y="76" font-size="34" fill="#f6f6f4" text-anchor="middle" font-weight="700">Virtual machines</text>
+<text x="380" y="113" font-size="24" fill="#f6f6f4" text-anchor="middle">Android or desktop Linux, whole systems</text>
+<path d="M70 145V187" stroke="#f0692f" stroke-width="3" marker-start="url(#h)" marker-end="url(#h)"/>
+<path d="M690 145V187" stroke="#f0692f" stroke-width="3" marker-start="url(#h)" marker-end="url(#h)"/>
+<text x="380" y="174" font-size="24" fill="#f0692f" text-anchor="middle" font-weight="700">any VM fits here</text>
+<rect x="30" y="194" width="700" height="112" rx="10" fill="#f0692f" stroke="#f0692f" stroke-width="1.5"/>
+<text x="380" y="244" font-size="34" fill="#0b0b0b" text-anchor="middle" font-weight="700">mothershipOS</text>
+<text x="380" y="281" font-size="24" fill="#0b0b0b" text-anchor="middle">runs the VMs, lends them the hardware</text>
+<path d="M70 313V355" stroke="#f0692f" stroke-width="3" marker-start="url(#h)" marker-end="url(#h)"/>
+<path d="M690 313V355" stroke="#f0692f" stroke-width="3" marker-start="url(#h)" marker-end="url(#h)"/>
+<text x="380" y="342" font-size="24" fill="#f0692f" text-anchor="middle" font-weight="700">any supported phone fits here</text>
+<rect x="30" y="362" width="700" height="112" rx="10" fill="#191918" stroke="#8b8a84" stroke-width="1.5"/>
+<text x="380" y="412" font-size="34" fill="#f6f6f4" text-anchor="middle" font-weight="700">Phone</text>
+<text x="380" y="449" font-size="24" fill="#f6f6f4" text-anchor="middle">screen, cameras, Wi-Fi, modem, battery</text>
+</svg>

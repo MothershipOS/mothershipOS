@@ -7,6 +7,14 @@ guest images are the same on every phone. Only the port (a repository of its own
 [motorola_nio](https://github.com/MothershipOS/motorola_nio): its kernel patches and options, device tree, boot chain,
 firmware, small rootfs bits) differs. The stock kernel ([kernel/](../kernel/README.md)) is one for all phones.
 
+| Layer | What | Differs by |
+|---|---|---|
+| VMs | full guest OSes (Android, desktop Linux) under crosvm: generic images, no phone drivers | VM |
+| [Contracts](contracts/README.md) (`mship.*`) | the one set of interfaces every phone implements and every VM uses | nothing |
+| mothershipOS | the KVM host at EL2, crosvm, hardware broker, display presenter, power, shell | nothing |
+| Port | kernel patches and options, device tree, boot chain, firmware, drivers | phone |
+| Hardware | SoC, panel, GPU, modem, cameras | phone |
+
 - **Works:** the boot chain below; PixelOS and the Ubuntu desktop running at the same time with the layers in the
   table (exceptions below and in the contracts); the handle registry (`mship handles`) and a VM's page › Hardware built
   from it; lending and taking back every hardware group while a VM runs, including after a device service starts

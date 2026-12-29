@@ -1,28 +1,13 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-light.svg">
-    <img src="docs/brand/logo.svg" alt="mothershipOS" width="420">
-  </picture>
-</p>
+<h1 align="center"><img src="docs/brand/logo-panel.svg" alt="mothershipOS" width="420"></h1>
 
-# mothershipOS
+**mothershipOS runs whole operating systems on a phone, such as Android and desktop Linux, each in its own virtual machine
+(VM).**
 
-**A host OS for phones that runs other operating systems as virtual machines.** Linux runs at EL2 with KVM, owns the
-phone's hardware, and runs full guest OSes (Android, desktop Linux) as VMs under crosvm. Hardware is
-lent to a VM while it runs: the screen, touch, buttons, GPU, Wi-Fi, Bluetooth, modem, cameras, USB.
+- **They use the real phone.** mothershipOS lends a VM the screen, touch, cameras, Wi-Fi or modem, and takes them back.
+- **Any VM, any supported phone.** A VM is built once, with no phone's drivers in it. A phone is supported once, for all VMs.
+- **Two phones today:** Motorola nio and Xiaomi Mi MIX 2S ([what works](docs/ports.md), [add yours](#support-a-new-device)).
 
-mothershipOS is the layer **between the hardware and the VMs**. It defines one set of interfaces (contracts) that
-every phone implements and every VM uses, so a VM image is built once and runs on any supported phone, and a phone
-is supported once and runs every VM.
-
-```
-   VMs           Android (PixelOS)   ·   Ubuntu desktop   ·   …                           generic images, no phone drivers
-                 ─────────────────────── contracts (mship.*) ───────────────────────
-   mothershipOS  KVM host · crosvm · hardware broker · display presenter · power · shell  the same on every phone
-                 ─────────────────────── ports connect here ───────────────────────
-   port          kernel, device tree, boot chain, firmware, drivers for one phone          e.g. Motorola nio
-   hardware      SoC, panel, GPU, modem, cameras, …
-```
+<p align="center"><img src="docs/layers.svg" width="640" alt="Three layers: virtual machines on top, mothershipOS in the middle, the phone at the bottom. Any VM fits on top, any supported phone below."></p>
 
 ## How it boots
 
@@ -36,7 +21,7 @@ everything is the same, and any VM runs on any device.
 ## Three kinds of repositories
 | Part | What it holds | Repositories |
 |---|---|---|
-| **mothershipOS** (this) | the host OS, the contracts and the stock kernel's version: `crates/`, `host/`, `dist/`, `kernel/`, `docs/` | `mothershipOS/` |
+| **mothershipOS** (this) | the host OS, the contracts (the interfaces every phone implements and every VM uses) and the stock kernel's version: `crates/`, `host/`, `dist/`, `kernel/`, `docs/` | `mothershipOS/` |
 | **Ports** | one phone each: its kernel patches and options, device tree, boot chain, firmware manifests, its rootfs files, bring-up notes; submodules in `devices/` | `devices/nio/` (`motorola_nio`, Motorola nio), `devices/polaris/` (`xiaomi_polaris`, Xiaomi Mi MIX 2S; [ports](docs/ports.md)) |
 | **VMs** | one distributable guest each: its manifest, its build, its package; mothershipOS installs it on the phone ([VM packages](docs/vm-packages.md)) | `pixelOS_16_VM/`, `ubuntu_26.04_desktop_VM/` |
 
