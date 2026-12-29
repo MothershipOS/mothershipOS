@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 824" role="img" aria-labelledby="title desc" font-family="'Space Grotesk','Segoe UI',Roboto,'Helvetica Neue',Arial,'Liberation Sans',sans-serif">
+<title id="title">The two ways mothershipOS boots</title>
+<desc id="desc">Target device-uboot, only for a device that doesn't check the signature of its hypervisor: the vendor firmware starts U-Boot at EL2 in place of the hypervisor, and U-Boot starts mothershipOS at EL2. Target device-el2, for the others: the vendor firmware starts the vendor hypervisor at EL2 and the unlocked bootloader at EL1, which starts a small first Linux; that takes EL2 and starts mothershipOS there. In both, the VMs run at EL1.</desc>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" fill="#f6f6f4"/></marker><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#f0692f"/></marker></defs>
+<rect width="1000" height="824" fill="#0b0b0b"/>
+<text x="20" y="38" font-size="23" fill="#f6f6f4" font-weight="700">&lt;device&gt;-uboot: U-Boot replaces the vendor's hypervisor</text>
+<text x="20" y="65" font-size="16.5" fill="#b9b8b2">Only if the secure-boot fuses aren't blown: the device doesn't check the hypervisor's signature.</text>
+<rect x="20" y="90" width="960" height="84" fill="#111110"/>
+<text x="34" y="138" font-size="17" fill="#f6f6f4" font-weight="700">Firmware</text>
+<rect x="20" y="184" width="960" height="84" fill="#241610"/>
+<text x="34" y="232" font-size="17" fill="#f0692f" font-weight="700">EL2</text>
+<rect x="20" y="278" width="960" height="84" fill="#111110"/>
+<text x="34" y="326" font-size="17" fill="#f6f6f4" font-weight="700">EL1</text>
+<rect x="140" y="98" width="185" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="232.5" y="128" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">Vendor firmware</text>
+<text x="232.5" y="150" font-size="15.5" fill="#f6f6f4" text-anchor="middle">ROM, XBL, TrustZone</text>
+<rect x="255" y="192" width="215" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="362.5" y="222" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">U-Boot</text>
+<text x="362.5" y="244" font-size="15.5" fill="#f6f6f4" text-anchor="middle">where the hypervisor was</text>
+<rect x="688" y="192" width="172" height="68" rx="6" fill="#f0692f" stroke="#f0692f"/>
+<text x="774.0" y="222" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="middle">mothershipOS</text>
+<text x="774.0" y="244" font-size="15.5" fill="#0b0b0b" text-anchor="middle">Linux with KVM</text>
+<rect x="840" y="286" width="130" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="905.0" y="326" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">VMs</text>
+<path d="M325 132H362V189" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M470 226H684" fill="none" stroke="#f0692f" stroke-width="3" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="573" y="213" font-size="16" fill="#f0692f" font-weight="700" text-anchor="middle">starts mothershipOS</text>
+<path d="M770 260V320H836" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="20" y="438" font-size="23" fill="#f6f6f4" font-weight="700">&lt;device&gt;-el2: a small first Linux takes EL2</text>
+<text x="20" y="465" font-size="16.5" fill="#b9b8b2">For the others: needs an unlocked bootloader, and an el2/&lt;soc&gt;-EL2 for the chip.</text>
+<rect x="20" y="490" width="960" height="84" fill="#111110"/>
+<text x="34" y="538" font-size="17" fill="#f6f6f4" font-weight="700">Firmware</text>
+<rect x="20" y="584" width="960" height="84" fill="#241610"/>
+<text x="34" y="632" font-size="17" fill="#f0692f" font-weight="700">EL2</text>
+<rect x="20" y="678" width="960" height="84" fill="#111110"/>
+<text x="34" y="726" font-size="17" fill="#f6f6f4" font-weight="700">EL1</text>
+<rect x="140" y="498" width="185" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="232.5" y="528" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">Vendor firmware</text>
+<text x="232.5" y="550" font-size="15.5" fill="#f6f6f4" text-anchor="middle">ROM, XBL, TrustZone</text>
+<rect x="255" y="592" width="215" height="68" rx="6" fill="#191918" stroke="#8b8a84" stroke-dasharray="6 5"/>
+<text x="362.5" y="622" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">Vendor hypervisor</text>
+<text x="362.5" y="644" font-size="15.5" fill="#f6f6f4" text-anchor="middle">signed, stays at first</text>
+<rect x="688" y="592" width="172" height="68" rx="6" fill="#f0692f" stroke="#f0692f"/>
+<text x="774.0" y="622" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="middle">mothershipOS</text>
+<text x="774.0" y="644" font-size="15.5" fill="#0b0b0b" text-anchor="middle">Linux with KVM</text>
+<rect x="840" y="686" width="130" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="905.0" y="726" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">VMs</text>
+<rect x="335" y="686" width="150" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="410.0" y="716" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">Bootloader</text>
+<text x="410.0" y="738" font-size="15.5" fill="#f6f6f4" text-anchor="middle">unlocked</text>
+<rect x="520" y="686" width="165" height="68" rx="6" fill="#191918" stroke="#8b8a84"/>
+<text x="602.5" y="716" font-size="18" fill="#f6f6f4" font-weight="700" text-anchor="middle">First Linux</text>
+<text x="602.5" y="738" font-size="15.5" fill="#f6f6f4" text-anchor="middle">small, at EL1</text>
+<path d="M325 532H362V589" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M295 660V720H331" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M485 720H516" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<path d="M602 686V626H684" fill="none" stroke="#f0692f" stroke-width="3" stroke-linejoin="round" marker-end="url(#h)"/>
+<text x="592" y="631" font-size="16" fill="#f0692f" font-weight="700" text-anchor="end">takes EL2</text>
+<path d="M770 660V720H836" fill="none" stroke="#f6f6f4" stroke-width="2" stroke-linejoin="round" marker-end="url(#a)"/>
+<text x="20" y="800" font-size="16" fill="#b9b8b2">Time runs left to right. The bands are the privilege levels of the CPU; VMs need Linux at EL2.</text>
+</svg>

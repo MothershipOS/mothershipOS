@@ -20,10 +20,10 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 - [README](README.md): what it is, status, layout
 - [Architecture](docs/architecture.md): host, ports and VMs; boot; display, GPU, input, network, power
 - [Hardware handles](docs/hardware-handles.md): how hardware is lent to VMs (the broker, ownership, release semantics)
-- [Dev workflow](docs/dev-workflow.md): building with `cargo xtask`, deploying to a phone, debugging
-- [Ports](docs/ports.md): what a phone port provides (port.json), building another phone with `MSHIP_PORT`, adding a phone
-- [Kernel](kernel/README.md): the one kernel source for all phones: patches, shared and device options
-- [Images](yocto/README.md): complete read-only images built with Yocto
+- [Dev workflow](docs/dev-workflow.md): building with `./build` and `cargo xtask`, deploying to a phone, debugging
+- [Ports](docs/ports.md): what a phone port provides (port.json), the build targets (`<device>-uboot`, `<device>-el2`), adding a phone
+- [Kernel](kernel/README.md): the stock kernel, one for all phones; the patches and a phone's options are in devices/<device>/kernel/
+- [Images](yocto/README.md): complete read-only images built with Yocto (`./build <target>`)
 - [VM packages](docs/vm-packages.md): installing a VM from its repository or a prebuilt package
 
 ## Contracts (the interface between mothershipOS and VMs)
@@ -53,7 +53,7 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 - `crates/`: Rust workspace: mothershipd (host daemon), mship (its CLI), mship-devices (modem, camera, audio, Wi-Fi, Bluetooth, battery, USB services), mship-launch (VM launcher), mship-presenter (VM display), mship-inputd (touch and keys for VMs), mship-shell (touch UI), mship-system (install, setup, vm-install, system jobs), mship-init (initramfs), mship-dev (PC tools); `cargo xtask` builds everything
 - `host/`: GPU stack with crosvm and virtio-media patches, sway DRM lease patch, VM sound
 - `dist/`: files installed on the host
-- `kernel/`: pinned kernel source, patches, shared options, out-of-tree modules
+- `kernel/`: the stock kernel (pinned version) and the options every phone needs; patches are in `devices/<device>/kernel/`
 - `devices/`: the ports (submodules)
 
 ## Optional

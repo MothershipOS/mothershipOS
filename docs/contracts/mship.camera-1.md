@@ -71,7 +71,7 @@ camera at a time.
 
 **Implementation:** `mship-camera` (`crates/mship-devices/src/bin/camera/`, `mship-camera.service`): cameras found with
 libcamera (`cam -l`); a raw-only mono sensor (the nio's depth camera) is read raw (`cam`) and unpacked on the CPU.
-One mship-vcam camera per VM and camera (kernel module `mship-vcam`, kernel patch `kernel/patches/0035`, created through
+One mship-vcam camera per VM and camera (kernel module `mship-vcam`, patch 0035 in the port's `kernel/patches`, created through
 `/dev/mship-vcam`): a capture node linked as `/run/mothership/camera/<vm>/<n>-<name>` (the launchers proxy it,
 `--v4l2-proxy`) and a source node. mship-camera is each camera's writer: the modes are offered through the `modes`
 control (`WxH@FPS,...`) and a guest's choice arrives as its mode event (the pipeline restarts in that mode); while

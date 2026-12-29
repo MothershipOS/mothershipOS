@@ -95,5 +95,5 @@ but ~30 ms per frame, too slow for Firefox's serial sync. The driver declares 60
 enough for them. 444 MHz (the video PLL's 1332 MHz / 3) is SM8250's top Venus level, the same as the stock kernel's
 turbo.
 
-This needs `mothershipOS/kernel/patches/0020-*` (the SM8250 OPP table keyed to the vcodec0 clock); without it every
+This needs `mothershipOS/devices/nio/kernel/patches/0020-*` (the SM8250 OPP table keyed to the vcodec0 clock); without it every
 level above the lowest fails to set.

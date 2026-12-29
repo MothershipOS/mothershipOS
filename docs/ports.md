@@ -1,54 +1,66 @@
 # Phone ports
 
 mothershipOS has no phone in it. Everything specific to one phone lives in its **port**: a repository of its own, a
-submodule in mothershipOS's `devices/<device>/` (`git submodule update --init` fetches them), with the phone's kernel
-options and device tree, the boot image, firmware, the phone's files for the host root, and the phone's docs. The
-kernel source and patches are mothershipOS's, one for all phones ([kernel/](../kernel/README.md)). At run time mothershipOS finds the phone's parts on the hardware (`mship_core::device`);
-the little it can't find comes from the port's `/etc/mothership/device.json`.
+submodule in mothershipOS's `devices/<device>/` (`git submodule update --init` fetches them), with the phone's part of
+the kernel (patches, drivers, options, device trees), its firmware, its files for the host root and its docs. The stock
+kernel they apply to is mothershipOS's, one for all phones ([kernel/](../kernel/README.md)). At run time mothershipOS finds
+the phone's parts on the hardware (`mship_core::device`); the little it can't find comes from the port's
+`/etc/mothership/device.json`.
 
-| Port | Phone | Boot | State |
+| Port | Phone | Boots as | State |
 |---|---|---|---|
-| `nio` ([motorola_nio](https://github.com/MothershipOS/motorola_nio)) | Motorola nio (SM8250) | u-boot in hyp_b, FIT on boot_b, Linux at EL2 | Works, with VMs |
-| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | Xiaomi ABL, Android boot image (`fastboot boot`); two images: a stage-1 bring-up takes EL2 via `give()` and hands over to mothershipOS (`boot.el2`) | RAM host with the panel; no persistent root; EL2 via the stage-1 give() route (merged kernel untested, RAM-boot first) |
+| `nio` ([motorola_nio](https://github.com/MothershipOS/motorola_nio)) | Motorola nio (SM8250) | `nio-uboot`: u-boot in hyp_b, FIT on boot_b, Linux at EL2 | Works, with VMs |
+| `polaris` (xiaomi_polaris) | Xiaomi Mi MIX 2S (SDM845) | `polaris-el2`: Xiaomi ABL, stage 1 at EL1 takes EL2 and starts mothershipOS | Works, with a Linux VM; gaps in its README |
 
 ## What a phone needs
 
 - **An unlockable bootloader** that boots your own kernel (an Android boot image, or a chain like the nio's).
 - **Linux at EL2 for VMs.** mothershipOS's VMs are KVM VMs. Qualcomm phones normally run their hypervisor at EL2 and
   start Linux at EL1. The nio runs u-boot in place of that hypervisor, which only works because that unit doesn't
-  enforce secure boot. A phone that enforces secure boot (polaris) can't replace the hyp; instead it ships **two
-  images** (`boot.el2`, [below](#port.json)): a Linux stage-1 bring-up prepares the SoC at EL1, takes EL2 with
-  `give()`, and hands over to the stage-2 mothershipOS kernel. The entry point it hands over to is **mothershipOS's
-  EL2 contract** ([`el2-contract.json`](../el2-contract.json) / [docs/el2-contract.md](el2-contract.md)): mothershipOS
-  owns that entry point, every el2 stage follows it. That stage-1 is a **separate external repository**
-  (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), referenced by the port, not part of mothershipOS or the port's own tree. Without
-  any EL2 route the host still runs (display, shell, Wi-Fi, Bluetooth) but no VM starts, and Settings › System says so.
+  enforce secure boot. A phone that enforces secure boot (polaris) can't replace the hypervisor: a small Linux, stage 1,
+  prepares the SoC at EL1, takes EL2 and starts mothershipOS, stage 2, at the entry point of
+  [mothershipOS's EL2 contract](el2-contract.md). Stage 1 is a repository per SoC in `el2/` (`el2/sdm845-EL2`). Without EL2
+  the host still runs (display, shell, Wi-Fi, Bluetooth) but no VM starts, and Settings › System says so.
 - **Upstream (or near upstream) kernel support** for the SoC and board: mothershipOS builds its pinned LTS kernel with
-  its patches and the port's options; there's no vendor kernel.
+  the port's patches; there's no vendor kernel.
 - **A way back** when an image doesn't boot: an A/B slot left stock, `fastboot boot` from RAM, or an EDL kit
   (`mship-dev edl` with the phone's Firehose programmer). Xiaomi's EDL needs an authorised account: on such phones
   only `boot` (and `userdata`) may ever be written.
 - **Whether the hyp can be replaced:** `mship-dev edl --info` (EDL mode, read only, no programmer) prints the OEM PK
-  hash the boot ROM has fused. All zeros: secure boot not enforced, the nio's route is open. Anything else: the hyp
-  must be signed by the OEM, and Linux stays at EL1 unless there's an exploit.
+  hash the boot ROM reports. All zeros: no OEM key is fused, which should mean that the hypervisor's signature isn't checked
+  and `<device>-uboot` is open. Anything else, or no answer: take the fuses as blown and use `<device>-el2`. polaris fits
+  this (a key, enforced); **not verified:** what the nio, which doesn't enforce it, answers, and other phones. Never test it by flashing a hypervisor.
 
-## Building a port
-
-`cargo xtask` and `mship-dev` act on the port named by `MSHIP_PORT` (its folder in `devices/`), default `nio`; the
-repository names `motorola_nio` and `xiaomi_polaris` work too:
+## Building
 
 ```
-cargo xtask boot-image                         # the nio: target/boot/nio-el2.itb
-MSHIP_PORT=polaris cargo xtask boot-image --ignore-handles 'audio:*,camera:all'   # and the others it lacks; target/polaris/boot/polaris-boot.img
-MSHIP_PORT=polaris cargo xtask port-firmware   # the root's firmware, fetched and checked
-MSHIP_PORT=polaris cargo xtask dist --ignore-handles …   # the release (with the port's rootfs and firmware)
+./build                                   # the targets: two for each device, and which boot today
+./build nio-uboot                         # the phone's images, checked
+./build --on <host> polaris-el2           # on a build machine (default: $MSHIP_BUILD_HOST); the images come back to out/polaris-el2/
+./build polaris-el2 linux-mothership      # one recipe
 ```
 
-The default port builds in `target/` (the paths `mship-dev deploy` and the nio's docs use), every other port in
-`target/<device>/`. Complete read-only images: `yocto/build.sh <device>` ([yocto/README](../yocto/README.md)).
+Every folder in `devices/` with a `port.json` gives two targets; nothing else lists devices.
 
-Each phone gets its own kernel, built from `kernel/` with `kernel/configs/common.config` plus the port's own options.
-An option of the port that contradicts `common.config` stops the build, as does any option that doesn't resolve.
+| Target | The boot image | Boots today |
+|---|---|---|
+| `<device>-uboot` | `boot.itb`, a FIT: kernel, device tree, initramfs. u-boot runs in place of the hypervisor and starts Linux at EL2 | `nio-uboot` |
+| `<device>-el2` | `boot.img`, an Android boot image: stage 1 from `el2/<soc>-EL2`, with mothershipOS inside. The phone's own boot loader starts it | `polaris-el2` |
+
+`nio-el2` stops with an error: there is no `el2/sm8250-EL2`. `polaris-uboot` is built but doesn't boot: the phone enforces
+secure boot. The rest of the images, and what stops a build: [yocto/README](../yocto/README.md).
+
+There is one kernel source: `kernel/` is the stock kernel, its version in `sources.lock.json` and the options every phone
+needs in `configs/common.config`. All patches belong to a device: its kernel is the stock one with
+`devices/<device>/kernel/patches` in name order, `common.config` and the device's own options. Without patches it is the
+stock kernel. A patch two phones need is in both folders, as the same file. Stage 1 is built from the same source and
+patches with options of its own. An option of the port that contradicts `common.config` stops the build, as does any
+option that doesn't resolve.
+
+**For working on the host,** `cargo xtask` and `mship-dev` act on the port `MSHIP_PORT` names (its folder in `devices/`;
+default `nio`): `cargo xtask host-kernel`, `boot-image` (only for a phone that boots `uboot`: the nio's
+`target/boot/nio-el2.itb`, for `mship-dev deploy`), `port-firmware`, `dist` (the release, with the port's rootfs and
+firmware). The default port builds in `target/`, every other in `target/<device>/`.
 
 ## The port repository
 
@@ -59,6 +71,8 @@ An option of the port that contradicts `common.config` stops the build, as does 
 | `handle-results.json` | what the handle tests found on this phone, written by `mship-dev handles` |
 | `kernel/configs/<device>-host.config` | the phone's own options, on top of the arm64 defconfig trimmed to Qualcomm and `common.config`; every request is checked after `olddefconfig` (an unmet one fails the build) |
 | `kernel/configs/<device>-host.defconfig` | the resolved savedefconfig, for review (a difference is reported, not an error) |
+| `kernel/patches/*.patch` | all the patches of this phone's kernel, applied in name order; optional |
+| `kernel/drivers/*.c` | its modules outside the kernel tree, built when port.json `kernel.modules` names them |
 | `kernel/dts/` | board DTS kept outside the kernel tree (the nio's ABL path) |
 | `boot/initramfs.json` | busybox (pinned) and the firmware needed before the root: `{path, url or local, sha256}`; `local` is relative to the port's folder |
 | `boot/splash.png` | the boot logo (at most 224 colors; mothershipOS's logo unless the port has a reason) |
@@ -75,40 +89,26 @@ An option of the port that contradicts `common.config` stops the build, as does 
   "name": "Xiaomi Mi MIX 2S", "soc": "SDM845",
   "kernel": { "fragment": "kernel/configs/polaris-host.config", "defconfig": "kernel/configs/polaris-host.defconfig", "build_host": "polaris-build",
               "modules": ["mship_pdm", "mship_modem_edge", "mship_slpi_edge"] },
-  "boot": { "format": "android", "image": "polaris-boot.img", "max_size": 67108864, "...": "..." },
+  "boot": { "boots": "el2", "dtb": "qcom/sdm845-xiaomi-polaris-el2.dtb", "max_size": 67108864, "cmdline": "...", "...": "..." },
   "firmware": "firmware/firmware.json"
 }
 ```
 
 - `kernel.fragment`, `kernel.defconfig`: the two files above; `kernel.build_host`: the host name in the kernel's
   version string.
-- `kernel.modules`: optional, the modules outside the kernel tree this phone gets, each `kernel/drivers/<name>.c` in
-  mothershipOS. Only the named ones are built.
-- `boot.format: "fit"` (u-boot): `its` (includes `Image`, `initramfs.cpio.gz` and the `dtb` name), `dts` (the board
-  DTS, compiled with the port's `boot/` as include path; its Bluetooth address placeholder is replaced from the
-  untracked `boot/bd-address`), `dtb`.
-- `boot.format: "android"` (the phone's own bootloader): `header_version` (0), `dtb` (an in-tree DTB such as
-  `qcom/sdm845-xiaomi-polaris.dtb`, appended to the gzip kernel), `base`, `kernel_offset`, `ramdisk_offset`,
-  `tags_offset`, `page_size` (numbers or "0x..." strings), `cmdline`. Take them from the stock boot image.
-- `max_size`: the boot partition's size; a larger image fails the build.
-- `boot.el2`: optional. **Absent (default): a one-image device**, booted exactly as above — nio is untouched. Present:
-  a **two-image device** whose hyp can't be replaced (polaris). A Linux stage-1 bring-up prepares the SoC at EL1, takes
-  EL2 with `give()`, then hands over to the stage-2 mothershipOS kernel at the entry point defined by **mothershipOS's
-  EL2 contract** ([el2-contract.json](../el2-contract.json)) — `boot.el2` carries only packaging and the device RAM map,
-  never the entry-point ABI or load addresses. The stage-1 kernel and the `autolaunch` give() program come from a
-  **separate external el2 repository** (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), not from mothershipOS or the port. Fields:
-  `stage1_kernel`, `autolaunch` and optional `splash` (the deploy-artifact basenames that repo's recipes produce, also
-  named by `PORT_EL2_DEPENDS` in the machine conf so `mship-boot-image` depends on them), `payload_size` (the window
-  size stage-1 loads stage-2 into; its base is the contract's `initrd_base`, overridable with an optional
-  `payload_base` only if the RAM map forces it), `reserved` (`[{name, addr, size}]` nodes added
-  to the stage-2 dtb's `/reserved-memory`), optional `sha256` (`{basename: hex}` pins for any el2 artifact — the
-  build fails on a mismatch, and because `port.json` is in the boot stamp a changed binary then invalidates stale
-  handle-test results; pin the prebuilt stage-1 kernel at least), and `package`: `"combined"` nests stage-2 inside
-  stage-1 into the one flashable `boot.<ext>` (polaris is A-only, no spare partition); `"separate"` also deploys
-  stage-2 as its own `mothershipos.<ext>` artifact. `mship-boot-image` does the nesting (and fails if the kernel's
-  in-memory size would reach the dtb load address); `mothership-images`/`flash.json` then records
-  whatever boot artifacts result. The merged kernel is untested on polaris (RAM-boot first), and no Yocto build fits on
-  the current PC.
+- `kernel.modules`: optional, the modules outside the kernel tree this phone gets, each `<name>.c` in the port's
+  `kernel/drivers`. Only the named ones are built.
+- `soc`: names the EL2 stage, `el2/<soc>-EL2` (lower case: `SDM845` is `el2/sdm845-EL2`).
+- `boot.boots`: `"uboot"` or `"el2"`, the target that boots the phone today.
+- `boot.dtb`: the device tree the kernel builds, such as `qcom/sdm845-xiaomi-polaris-el2.dtb` (with a `/`); or `boot.dts`: the
+  port's own board DTS, compiled with the port's `boot/` as include path; its Bluetooth address placeholder is replaced
+  from the untracked `boot/bd-address`.
+- `boot.max_size`: the boot partition's size; a larger image fails the build.
+- `boot.cmdline`: optional, mothershipOS's whole kernel command line, written to the device tree (`/chosen bootargs`).
+- `boot.page_size`, `base`, `kernel_offset`, `ramdisk_offset`, `tags_offset`: the Android boot image's header, for `-el2`
+  (numbers or "0x..." strings). From the stock boot image; the ramdisk must lie clear of where stage 1 loads
+  mothershipOS ([el2-contract.json](../el2-contract.json) `load`).
+- `boot.image`: the name of the FIT `cargo xtask boot-image` writes.
 - `packages`: optional, for a port that makes its root itself: the file with its list of Ubuntu packages (a script or a
   plain list, relative to the port). `cargo xtask check` compares it with the packages mothershipOS needs
   (`HOST_PACKAGES`, crates/mship-core/src/programs.rs).
@@ -117,11 +117,13 @@ An option of the port that contradicts `common.config` stops the build, as does 
 ## Every handle, or no build
 
 mothershipOS's `handles.json` lists the [handles](hardware-handles.md) a phone has to provide. What goes on a phone
-(`cargo xtask boot-image`, `fit`, `dist`; `yocto/build.sh <device>`) isn't built when the port lacks one. The error
-names each missing handle and why. To build anyway, name them for that build; they are then reported as a warning:
+(`./build <target>`; `cargo xtask boot-image`, `dist`) isn't built when the port lacks one. The error names each missing
+handle and why. The ones a phone is known to lack stand with their reason in the port's `yocto/known-gaps.json`
+(`"handles": {"modem:0": "why"}`): they are reported as a warning, and an entry whose handle exists is an error. For one
+build, others can be ignored too:
 
 ```
-yocto/build.sh polaris --ignore-handles modem:0,audio:*
+./build polaris-el2 --ignore-handles modem:0,audio:\*
 MSHIP_PORT=polaris cargo xtask dist --ignore-handles modem:0 --ignore-handles 'audio:*'     # `*`: every handle
 MSHIP_IGNORE_HANDLES='modem:0 audio:*'                                                      # the same, for both
 ```
@@ -145,6 +147,8 @@ on the phone: data goes through each handle into a test VM and is found at the o
 its service restarted or the VM killed. Stop your VMs first; the run borrows the screen, sound and radios and puts
 everything back.
 
+**Needs work:** `handles install` writes to `/usr/local`, so it needs a writable root: it can't install on the read-only images.
+
 ```
 cargo xtask handle-test                      # the tests and their VM: target/handle-test.tar
 cargo run -p mship-dev -- handles install    # onto the phone MSHIP_PORT names (another phone on the link is refused)
@@ -157,7 +161,7 @@ was measured stays in `target/handle-tests/` (it can name networks and addresses
 
 - Every build reports handles that aren't shown to work as a warning: never tested, failed, tested with other sources,
   waiting for a person, or "not here" although the port says it is.
-- `--release` (`yocto/build.sh`, `cargo xtask boot-image|fit|dist`; or `MSHIP_RELEASE=1`) makes them errors.
+- `--release` (`./build`, `cargo xtask boot-image|dist`; or `MSHIP_RELEASE=1`) makes them errors.
   `--ignore-handles` turns those into warnings too.
 - "Other sources" is any change to what the phone runs: the kernel, the device tree and `mship-init` (the phone says its
   stamp in `/proc/version`), or the programs, `dist/`, `host/` and the port's `rootfs/` (`/usr/share/mothership/build.json`).
@@ -168,14 +172,15 @@ A pass is for the phone that was tested; `mship check` looks at each phone.
 ## Adding a device
 
 1. Make the port repository with `port.json`, `handles.json`, `kernel/configs/<device>-host.config`, `boot/initramfs.json`,
-   `boot/splash.png` and `rootfs/` (with `etc/mothership/device.json`); the rest of the table above as the phone needs.
-2. Add it under the folder name `MSHIP_PORT` will use: `git submodule add <url> devices/<device>`.
-3. Kernel: options only this phone needs in its fragment; drivers as patches in mothershipOS's `kernel/patches` (next
-   free number, gated so they do nothing on other phones: [kernel/README](../kernel/README.md)).
-4. `MSHIP_PORT=<device> cargo xtask boot-image`; keep the resolved
+   `boot/splash.png`, `rootfs/` (with `etc/mothership/device.json`) and `yocto/meta-<device>/` (`conf/layer.conf`,
+   `conf/machine/<device>.conf`); the rest of the table above as the phone needs.
+2. `git submodule add <url> devices/<device>`. `./build` now lists `<device>-uboot` and `<device>-el2`.
+3. Kernel: options, patches and drivers in the port's `kernel/`. What another port has already (VM cameras, the boot logo,
+   the GPU's render node) is copied from it: the patch and the options it brings ([kernel/README](../kernel/README.md)).
+4. `MSHIP_PORT=<device> cargo xtask host-kernel`; keep the resolved
    `target/<device>/host-kernel/build/defconfig` as `kernel/configs/<device>-host.defconfig`.
-5. Images: add `yocto/meta-<device>/` (`conf/layer.conf`, `conf/machine/<device>.conf`) to the port; then
-   `yocto/build.sh <device>`.
+5. `./build <device>-uboot`, or for a phone that can't replace its hypervisor an EL2 stage in `el2/<soc>-EL2` and
+   `./build <device>-el2`. Say in port.json `boot.boots` which one boots.
 
 Then follow the porting checklist below.
 
@@ -235,15 +240,15 @@ What it takes, with each port's state. Commands from mothershipOS unless noted.
 
 | Step | How | nio | polaris |
 |---|---|---|---|
-| 1. Board DT | on the pinned LTS (`kernel/sources.lock.json`): upstream board DTS if there is one, else write one (the port's `boot/` for a FIT, `kernel/patches` for an in-tree DTS) | own DTS on 7.3 | upstream `sdm845-xiaomi-polaris.dts` |
-| 2. Missing drivers | patches in `kernel/patches`, next free number; every phone gets them all, the generic ones (GPU render node separate from KMS, mship-vcam, boot logo) included | 0002-0046 | 0050-0058: panel NT35596S (from sdm845-mainline), panel power/mode pin, WLED and DPU handover from ABL, power key, cpufreq, charger and fuel gauge, fastrpc, ath10k |
+| 1. Board DT | on the pinned LTS (`kernel/sources.lock.json`): upstream board DTS if there is one, else write one (in the port's `boot/`, or as a patch in its `kernel/patches`) | own DTS on 7.3 | upstream `sdm845-xiaomi-polaris.dts` |
+| 2. Missing drivers | patches in the port's `kernel/patches`; from another port, as they are: GPU render node separate from KMS, mship-vcam, boot logo | done | panel NT35596S (from sdm845-mainline), panel power/mode pin, WLED and DPU handover from ABL, power key, cpufreq, charger and fuel gauge, fastrpc, ath10k, the device trees of both stages |
 | 3. Kernel config | the fragment: the SoC/board drivers built in for the root disk, the dev link and the panel (`common.config` has mothershipOS's requirements: KVM, cgroups, vhost/vsock, netfilter legacy, f2fs, udmabuf, NCM gadget, zstd modules, logo) | done | done (checked; `polaris-host.defconfig`) |
-| 4. Boot image | `port.json boot`, `cargo xtask boot-image`; check the size against the partition | FIT | Android boot image v0, 29.9 MB |
+| 4. Boot image | `port.json boot`, `./build <target>`; the size is checked against the partition | FIT | Android boot image v0 with both stages, 41.7 MB of 64 MiB |
 | 5. Early firmware | `boot/initramfs.json` (GPU, anything the built-in drivers load before the root) | local blobs | GPU (linux-firmware + polaris zap), pinned |
 | 6. Root firmware | `firmware/firmware.json` + `cargo xtask port-firmware`, or placed by hand | by hand | 22 files, pinned |
 | 7. First boot | RAM boot or a spare slot; the dev link comes up (USB NCM 10.42.0.2, telnet 2323); `mship-init` stays in the RAM host without `mship-root` | done | done: RAM host, panel with logo and console |
-| 8. EL2 | a way to start Linux at EL2: replace the hypervisor where secure boot isn't enforced (`mship-dev edl --info` shows which), else a two-image stage-1 that takes EL2 via `give()` (`boot.el2`) | u-boot in hyp_b | hyp swap closed (secure boot enforced, Xiaomi key fused); two images: stage-1 bring-up `give()` → mothershipOS (`boot.el2`, external el2 repo), merged kernel untested |
-| 9. Persistent root | a partition named `mship-root` (ext4), data on `mship-data`; `mship-system install <release>` | done | open: which partition |
+| 8. EL2 | a way to start Linux at EL2: replace the hypervisor where secure boot isn't enforced (`mship-dev edl --info` shows which), else a stage 1 that takes it (`el2/<soc>-EL2`) | u-boot in hyp_b | stage 1 from `el2/sdm845-EL2` (secure boot enforced, Xiaomi key fused) |
+| 9. Persistent root | a partition named `mship-root` (ext4) with data on `mship-data` and `mship-system install <release>`, or the read-only images on the data partition ([yocto/README](../yocto/README.md#on-the-phone)) | `mship-root` | the images on `userdata` |
 | 10. device.json | the keys above | done | done (no spare button: both volume keys) |
 | 11. Device services | their configs; UCM and WirePlumber for audio; the DSPs' firmware | done | audio, sensors, cameras not in the board DT |
 | 12. Workarounds | as scripts + units in the port's rootfs, never in mothershipOS | power key re-arm | none yet |

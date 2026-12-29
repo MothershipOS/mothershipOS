@@ -8,7 +8,8 @@ never emulated.
 ## Tools
 | Tool | Where | What |
 |---|---|---|
-| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `host-kernel`, `initramfs`, `fit`, `gpu`, `sway`, `vhost-sound`, `dist`, `abl-dtb`; `cargo xtask help` |
+| `./build` | PC or build machine | a phone's complete images: `./build` lists the targets, `./build <target>` builds one, `./build --on <host> <target>` on a build machine ([ports](ports.md#building)) |
+| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `host-kernel`, `initramfs`, `boot-image`, `gpu`, `sway`, `vhost-sound`, `dist`, `abl-dtb`; `cargo xtask help` |
 | `mship-dev` | `crates/mship-dev` (PC) | `sh`, `proxy`, `console`, `deploy`, `edl`, `uart`, `backup`; `cargo run --release -p mship-dev -- --help` |
 | `mship-system` | `crates/mship-system` (phone, root) | `install <tar>`, `setup`, `boot-image <fit>`, `vm-install <repository \| package>`, and the system jobs its units run |
 | `mship` | `crates/mship` (phone) | mothershipd's command line: VMs, hardware handover, screen, power; `mship check`: the self check (JSON, exit code 1 when something blocks) |
@@ -24,11 +25,11 @@ never emulated.
 - `mship-dev uart` is the debug UART monitor, `mship-dev console` the diagnostic initramfs shell over USB ACM.
 
 ## Kernel, DT, initramfs (nio)
-- `cargo xtask host-kernel` builds the kernel and modules (the pinned LTS from `kernel/sources.lock.json` +
-  `kernel/patches`, options `kernel/configs/common.config` + `devices/nio/kernel/configs/nio-host.config`;
-  [kernel/](../kernel/README.md)), `cargo xtask initramfs` the initramfs (mship-init, busybox, early firmware), `cargo xtask boot-image` (or `fit`)
-  the FIT (`devices/nio/boot/nio-el2.its`: kernel + DTB + initramfs) in `target/boot/nio-el2.itb`. Other phones:
-  `MSHIP_PORT=<device>` ([ports](ports.md)).
+- `cargo xtask host-kernel` builds the kernel and modules (the pinned LTS from `kernel/sources.lock.json`, the patches of
+  `devices/nio/kernel/patches`, the options `kernel/configs/common.config` and
+  `devices/nio/kernel/configs/nio-host.config`; [kernel/](../kernel/README.md)), `cargo xtask initramfs` the initramfs
+  (mship-init, busybox, early firmware), `cargo xtask boot-image` the FIT (kernel, DTB, initramfs) in
+  `target/boot/nio-el2.itb`.
 - `mship-dev deploy [image]` writes it to the boot partition (device.json boot.partition: the nio's boot_b) from the running phone, verifies it and reboots
   (`--no-reboot` to skip that). On the phone itself: `mship-system boot-image <fit> [--reboot]`.
 - u-boot (hyp_b) is written over EDL: `mship-dev edl --program …` (the port's
@@ -36,20 +37,14 @@ never emulated.
 - Modules ship with the release (`cargo xtask dist`); modules from the same tree and config load without
   reflashing.
 
-## EL2 bring-up (polaris, two images)
-
-polaris can't replace its hyp, so it is a **two-image** port: a Linux stage-1 bring-up prepares the SoC at EL1, takes
-EL2 with `give()`, then hands over to the stage-2 mothershipOS kernel ([ports](ports.md#port.json) `boot.el2`,
-[devices/polaris/docs/el2.md](https://github.com/MothershipOS/xiaomi_polaris/blob/main/docs/el2.md)). The stage-1
-bring-up is a **separate external repository** (`MothershipOS/sdm845-EL2`, the `el2/sdm845-EL2` submodule), not in mothershipOS or the port; the
-port references it through `boot.el2` (artifact names) and `PORT_EL2_DEPENDS` (build deps). `mship-boot-image` nests
-stage-2 inside stage-1 into one `boot.<ext>` (`package: "combined"`). The merged kernel is **untested on polaris**:
-RAM-boot it first (`fastboot boot boot.img`), never flash an unproven image. No full Yocto build fits on the current
-PC (~60 GB); verify the recipes with `python3 -m unittest discover yocto/tests` and review.
+## Boot image (polaris)
+`./build polaris-el2` makes `boot.img` with both stages ([ports](ports.md#building),
+[boot](https://github.com/MothershipOS/xiaomi_polaris/blob/main/docs/boot.md)). Start a new one from RAM first
+(`fastboot boot boot.img`); flash it (`fastboot flash boot boot.img`) once it has run.
 
 ## Host userspace
 `cargo xtask dist` builds the release tarball (programs, `dist/rootfs` and the port's `rootfs/`, crosvm, sway,
-vhost-device-sound). It and the boot image need every handle of `handles.json` from the port, or `--ignore-handles`
+vhost-device-sound). It and the boot image need every handle of `handles.json` that isn't a known gap of the port
 ([ports](ports.md#every-handle-or-no-build)). `mship-system install <tar>` on the phone installs it and runs `mship-system setup` (packages,
 the mship user, audio, swap). Restarting `mship-sway` restarts the whole session.
 

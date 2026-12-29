@@ -92,6 +92,6 @@ holds it, the host has no mobile data.
 - `at.rs`: transport (vsock guests, the modem's WWAN AT port).
 
 Control socket `/run/mothership/modem.sock` (`attach <vm>`, `detach <vm> [reason]`, `status` with the network
-summary), mothershipd group `cellular` (lent while the VM runs). Kernel side: `kernel/patches/0025`-
+summary), mothershipd group `cellular` (lent while the VM runs). Kernel side (nio): `devices/nio/kernel/patches/0025`-
 `0027` (MHI for a flashless SDX55, the Sahara image and EFS server), policy routing in the host config. Bring-up
 notes: `devices/nio/firmware/nio-sdx55m/README.md`.
