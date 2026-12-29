@@ -22,6 +22,7 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 - [Architecture](docs/architecture.md): host, ports and VMs; boot; display, GPU, input, network, power
 - [Hardware handles](docs/hardware-handles.md): how hardware is lent to VMs (the broker, ownership, release semantics)
 - [Dev workflow](docs/dev-workflow.md): building with `./build` and `cargo xtask`, deploying to a phone, debugging
+- [Support a new device](docs/new-device.md): the steps with their commands, from choosing the way to boot to the handle tests
 - [Ports](docs/ports.md): what a phone port provides (port.json), the build targets (`<device>-uboot`, `<device>-el2`), adding a phone
 - [Kernel](kernel/README.md): the stock kernel, one for all phones; the patches and a phone's options are in devices/<device>/kernel/
 - [Images](yocto/README.md): complete read-only images built with Yocto (`./build <target>`)
