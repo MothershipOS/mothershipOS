@@ -1,4 +1,5 @@
 """The image check finds what is missing: python3 -m unittest discover yocto/tests"""
+import glob
 import json
 import os
 import shutil
@@ -10,7 +11,7 @@ import unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../meta-mothership/lib"))
-from mothership import bootimage, handles as H, kernel, tree as T
+from mothership import handles as H, kernel, tree as T
 
 
 class Case(unittest.TestCase):
@@ -55,6 +56,16 @@ class Case(unittest.TestCase):
         self.put("port/usr/local/lib/mothership/x", "#!/bin/sh\n# comment, words\nf() { cut -c1; }\nn=0; while [ $n -lt 3 ]; do sleep 1; done\nA=$(cut -b1 y | sha256sum)\nf \"it's a; b\"\n", 0o755)
         self.assertEqual([p.split(": ")[1] for p in T.scripts(self.tree(), "/usr/local/lib/mothership")],
                          ["runs sha256sum, which is missing", "runs sleep, which is missing"])
+
+    def test_commands_in_scripts(self):
+        """Arithmetic and quotes inside $(...) inside quotes run nothing; what $(...) runs is still seen"""
+        c = lambda t: sorted(T.commands("#!/bin/sh\n" + t))
+        self.assertEqual(c("n=$((n + 1)); [ $((0x$v & 1)) -eq 0 ] && one"), ["one"])
+        self.assertEqual(c('echo "$1: $([ $(($5 & 128)) != 0 ] && echo "resets ($t)" || echo "no") after $(two $(($2 & 15)) $S) ms"'), ["two"])
+        self.assertEqual(c('echo "x $(($(three 74) & 3)) (0 A, 1 B)"; four'), ["four", "three"])
+        self.assertEqual(c("A=\"$(five 'it)s' \"$(six)\")\" seven | eight \\\n  nine"), ["eight", "five", "seven", "six"])
+        self.assertEqual(c('case $t in 1) t=warm;; 4) ten;; esac\nfor i in a b; do r "$(eleven %02x $(($2 + i)))"; done\nr() { twelve; }'), ["eleven", "ten", "twelve"])
+        self.assertEqual(c("a 'b; c' \"d; e\"; dd skip=\"$1\" 2>/dev/null | sed -n 's/^08: \\([0-9]\\)$/x/p'"), ["a", "dd", "sed"])
 
     def test_libraries(self):
         cc = shutil.which("aarch64-linux-gnu-gcc")
@@ -120,19 +131,55 @@ class Case(unittest.TestCase):
         self.assertEqual(r(row("out: tone"), row("call", "manual", confirmed=5)), {})
         self.assertEqual(r(row("host", c="b", level="host"), row("data", c="b"), h=["b:0"]), {})
 
+    def test_known_gaps(self):
+        """A device's list lets handles be missing; it may name no other, and none the phone has"""
+        self.put("handles.json", json.dumps({"a:0": {"contract": "mship.a", "hardware": "audio"}, "t:0": {"contract": "mship.t"}}))
+        self.put("devices/p/port.json", '{"soc": "S1"}')
+        self.put("devices/p/handles.json", '{"t:0": {"driver": "x"}}')
+        self.put("devices/p/rootfs/etc/mothership/device.json", '{"hardware": {}}')
+
+        def check(gaps, what="check"):
+            self.put("devices/p/yocto/known-gaps.json", json.dumps({"handles": gaps}))
+            r = subprocess.run([sys.executable, "-B", H.__file__, what, self.d, "p"], capture_output=True, text=True,
+                               env={k: v for k, v in os.environ.items() if not k.startswith("MSHIP_")})
+            return r.returncode, r.stderr
+        self.assertEqual(check({})[0], 1)
+        self.assertEqual(check({"a:0": "no sound yet"}), (0, ""))
+        self.assertIn("a:0: no sound yet", check({"a:0": "no sound yet"}, "warn")[1])
+        self.assertIn("t:0: no longer missing", check({"a:0": "x", "t:0": "x"})[1])
+        self.assertIn("zz is no handle", check({"a:0": "x", "zz": "x"})[1])
+
     def test_stamps(self):
-        for f in ("kernel/patches/1.patch", "kernel/README.md", "crates/x/src/a.rs", "crates/mship-dev/src/a.rs", "crates/mship-init/m.rs", "devices/p/boot/a.dts",
-                  "devices/p/boot/bd-address", "devices/p/kernel-work/huge.c", "devices/p/rootfs/etc/x", "devices/q/rootfs/etc/x", "Cargo.lock", "README.md"):
+        its = "yocto/meta-mothership/recipes-bsp/boot-image/files/boot.its"
+        for f in ("kernel/sources.lock.json", "kernel/README.md", "crates/x/src/a.rs", "crates/mship-dev/src/a.rs", "crates/mship-init/m.rs", its,
+                  "devices/p/boot/a.dts", "devices/p/boot/bd-address", "devices/p/kernel/patches/1.patch", "devices/q/kernel/patches/1.patch", "devices/p/kernel-work/huge.c",
+                  "devices/p/rootfs/etc/x", "devices/q/rootfs/etc/x", "el2/s2-EL2/a.c", "el2/s2-EL2/README.md", "el2/s2-EL2/.git", "el2-contract.json", "Cargo.lock", "README.md"):
             self.put(f, f)
-        s = lambda: H.stamp(self.d, "p")
+        self.put("devices/p/port.json", '{"soc": "S1"}')
+        self.put("devices/q/port.json", '{"soc": "S2"}')
+        s = lambda: {(d, k): v for d in "pq" for k, v in H.stamp(self.d, d).items()}
         first = s()
-        self.assertEqual(H.inputs(self.d, "p", H.BOOT), ["crates/mship-init/m.rs", "devices/p/boot/a.dts", "kernel/patches/1.patch"])
+        shared = ["crates/mship-init/m.rs", "kernel/sources.lock.json", its]
+        self.assertEqual(H.boot_inputs(self.d, "p"), sorted(shared + ["devices/p/boot/a.dts", "devices/p/kernel/patches/1.patch", "devices/p/port.json"]))
+        self.assertEqual(H.boot_inputs(self.d, "q"), sorted(shared + ["devices/q/kernel/patches/1.patch", "devices/q/port.json", "el2-contract.json", "el2/s2-EL2/a.c"]))
         self.assertEqual(H.inputs(self.d, "p", H.SYSTEM), ["Cargo.lock", "crates/mship-init/m.rs", "crates/x/src/a.rs", "devices/p/rootfs/etc/x"])
-        for f, changed in (("kernel/README.md", []), ("devices/q/rootfs/etc/x", []), ("crates/mship-dev/src/a.rs", []), ("devices/p/boot/a.dts", ["boot"]), ("crates/x/src/a.rs", ["system"])):
+        p, q, both = [("p", "boot")], [("q", "boot")], [("p", "boot"), ("q", "boot")]
+        for f, changed in (("kernel/README.md", []), ("devices/q/rootfs/etc/x", [("q", "system")]), ("crates/mship-dev/src/a.rs", []), ("devices/p/boot/a.dts", p),
+                           ("crates/x/src/a.rs", [("p", "system"), ("q", "system")]), ("devices/q/kernel/patches/1.patch", q), ("el2/s2-EL2/a.c", q), ("el2/s2-EL2/README.md", []),
+                           ("el2-contract.json", q), (its, both), ("kernel/sources.lock.json", both)):
             self.put(f, "changed")
             now = s()
             self.assertEqual([k for k in now if now[k] != first[k]], changed, f)
             first = now
+
+    def test_copied_patches(self):
+        """A patch two phones need is in both folders: the copies are the same"""
+        top, seen = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."), {}
+        for p in sorted(glob.glob(top + "/devices/*/kernel/patches/*")):
+            with open(p, "rb") as f:
+                text = f.read()
+            other, first = seen.setdefault(os.path.basename(p), (p, text))
+            self.assertTrue(text == first, "%s and %s differ: one patch for two phones" % (os.path.relpath(other, top), os.path.relpath(p, top)))
 
     def test_the_devices_lists(self):
         top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
@@ -143,7 +190,8 @@ class Case(unittest.TestCase):
                 self.assertIn(c.rsplit("-", 1)[0], {r["contract"] for r in need.values()})
         for d in os.listdir(top + "/devices"):
             if os.path.exists("%s/devices/%s/port.json" % (top, d)):
-                self.assertEqual(H.mistakes(need, H.load("%s/devices/%s/handles.json" % (top, d)), []), [])
+                gaps = H.load_optional("%s/devices/%s/yocto/known-gaps.json" % (top, d)).get("handles", {})
+                self.assertEqual(H.mistakes(need, H.load("%s/devices/%s/handles.json" % (top, d)), [], gaps), [])
 
     def test_programs_of_the_sources(self):
         rs = 'pub const PROGRAMS: &[(&str, &str)] = &[\n ("ip", "iproute2"), ("cam", "libcamera-tools"),\n ("iw", "iw"), ("apt-get", "apt"), ("tar", "tar"),\n];\npub const HARDWARE_PACKAGES: &[(&str, &str)] = &[("libcamera-tools", "cameras")];'
@@ -160,6 +208,15 @@ class Case(unittest.TestCase):
         self.put(m + "modules.alias", "alias of:N*T*Cacme,fooC* foo_drv\nalias of:N*T*Cacme,foo foo_drv\n")
         self.put(m + "modules.builtin.modinfo", b"core.alias=of:N*T*Cacme,core\0core.license=GPL\0")
         return T.Modules(self.d + "/initramfs")
+
+    def test_empty_module_index(self):
+        m = "initramfs/lib/modules/6/"
+        for f in ("modules.dep", "modules.builtin", "modules.alias", "modules.builtin.modinfo"):
+            self.put(m + f)
+        self.assertFalse(T.Modules(self.d + "/initramfs").has("foo"))
+        self.put(m + "kernel/a/foo.ko.zst")
+        with self.assertRaisesRegex(ValueError, "modules.dep is empty"):
+            T.Modules(self.d + "/initramfs")
 
     def test_device_tree(self):
         if not shutil.which("dtc"):
@@ -217,94 +274,6 @@ class Case(unittest.TestCase):
                 fragment = json.load(f)["kernel"]["fragment"]
             with open("%s/devices/%s/%s" % (top, d, fragment)) as f:
                 self.assertEqual(kernel.contradictions(common, f.read()), [], d)
-
-    def test_android_boot_image(self):
-        boot = {"page_size": 4096, "base": "0x0", "kernel_offset": "0x8000", "ramdisk_offset": "0x1000000", "tags_offset": "0x100", "cmdline": "a=b"}
-        i = bootimage.android_v0(b"K" * 5000, b"R" * 10, boot)
-        self.assertEqual((i[:8], len(i), struct.unpack_from("<4I", i, 8)), (b"ANDROID!", 4096 * 4, (5000, 0x8000, 10, 0x1000000)))
-        self.assertEqual((i[4096:4097], i[4096 * 3:4096 * 3 + 1], i[64:67]), (b"K", b"R", b"a=b"))
-
-    def test_initramfs_unpacks(self):
-        self.put("r/init", "x", 0o755)
-        os.symlink("init", self.d + "/r/l")
-        names = subprocess.run(["cpio", "-t", "--quiet"], input=bootimage.cpio(self.d + "/r"), capture_output=True, check=True).stdout.split()
-        self.assertEqual(names, [b"init", b"l"])
-
-
-def flash_boot_images(boot):
-    """Which boot artifacts mothership-images records in flash.json, keyed by flash name -> deployed file name.
-       A MIRROR of the boot_images selection in recipes-core/images/mothership-images.bb (kept in step with it):
-       1 image (no boot.el2) ships the port's boot.image as before; 2 images (boot.el2) ship boot.<ext>, plus
-       mothershipos.<ext> when el2.package is "separate". <ext> is the extension of boot.image."""
-    ext = os.path.splitext(boot["image"])[1]
-    el2 = boot.get("el2")
-    if el2:
-        out = {"boot": "boot" + ext}
-        if el2.get("package") == "separate":
-            out["mothershipos"] = "mothershipos" + ext
-        return out
-    return {"boot": boot["image"]}
-
-
-class ElTwoFlag(unittest.TestCase):
-    """The per-device el2 two-image flag: a port without boot.el2 (1 image) and one with it (2 images) both validate."""
-    # the hand-over addresses (entry, load bases) come from mothershipOS's el2-contract.json, not per-device;
-    # boot.el2 carries only packaging + the device RAM map, so payload_base is an optional override, not required.
-    EL2_KEYS = ("stage1_kernel", "autolaunch", "payload_size", "package")
-
-    def test_one_image_port_is_unchanged(self):
-        # no boot.el2 -> exactly today's single boot image, named boot.<image-ext>
-        self.assertEqual(flash_boot_images({"image": "nio-el2.itb"}), {"boot": "nio-el2.itb"})
-        self.assertEqual(flash_boot_images({"image": "polaris-boot.img"}), {"boot": "polaris-boot.img"})
-
-    def test_two_image_combined(self):
-        boot = {"image": "polaris-boot.img", "el2": {"package": "combined", "stage1_kernel": "k.img"}}
-        # combined nests stage-2 inside stage-1: still one flashable boot image
-        self.assertEqual(flash_boot_images(boot), {"boot": "boot.img"})
-
-    def test_two_image_separate(self):
-        boot = {"image": "polaris-boot.img", "el2": {"package": "separate", "stage1_kernel": "k.img"}}
-        self.assertEqual(flash_boot_images(boot), {"boot": "boot.img", "mothershipos": "mothershipos.img"})
-
-    def test_contract_defines_the_entry_point(self):
-        # mothershipOS owns the el2 entry point; the build reads the hand-over base from here, so pin the ABI.
-        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
-        c = bootimage.el2_contract(top)
-        self.assertEqual(c["entry"]["exception_level"], 2)              # KVM needs EL2
-        self.assertEqual(c["entry"]["pc"], "kernel_base")
-        self.assertTrue(c["entry"]["registers"]["x0"].startswith("dtb_base"))
-        for k in ("kernel_base", "dtb_base", "initrd_base"):
-            self.assertEqual(int(c["load"][k], 0) % 0x1000, 0, k)      # page-aligned load addresses
-
-    def test_el2_flag_is_well_formed(self):
-        # synthetic el2 flag (as the contract defines it) and whatever each real device port.json now carries both
-        # pass the same checks: boot.el2 is an object, names its two artifacts, and packages combined or separate.
-        synthetic = {
-            "stage1_kernel": "mship-el2-kernel-polaris.img", "autolaunch": "mship-el2-autolaunch-polaris",
-            "payload_size": "0x3000000",
-            "reserved": [{"name": "removed", "addr": "0x88f00000", "size": "0x1c00000"}], "package": "combined",
-        }
-        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
-        boots = [("<synthetic>", {"image": "polaris-boot.img", "el2": synthetic})]
-        for dev in sorted(os.listdir(top + "/devices")):
-            pj = "%s/devices/%s/port.json" % (top, dev)
-            if os.path.exists(pj):
-                with open(pj) as f:
-                    boots.append((dev, json.load(f)["boot"]))
-        saw_el2 = False
-        for who, boot in boots:
-            plan = flash_boot_images(boot)          # the selection never raises and always ships a boot image
-            self.assertIn("boot", plan, who)
-            el2 = boot.get("el2")
-            if el2 is None:                          # a 1-image device: exactly one boot artifact, no mothershipos
-                self.assertEqual(list(plan), ["boot"], who)
-                continue
-            saw_el2 = True
-            for k in self.EL2_KEYS:
-                self.assertIn(k, el2, "%s: boot.el2 missing %s" % (who, k))
-            self.assertIn(el2["package"], ("combined", "separate"), who)
-            self.assertEqual("mothershipos" in plan, el2["package"] == "separate", who)
-        self.assertTrue(saw_el2, "the synthetic el2 port alone should exercise the 2-image path")
 
 
 if __name__ == "__main__":

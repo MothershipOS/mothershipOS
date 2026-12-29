@@ -25,7 +25,8 @@
     "kernel_base": "0x81c00000",
     "dtb_base": "0x84c00000",
     "initrd_base": "0xa0000000",
-    "comment": "Physical load addresses. The kernel loads at kernel_base and its in-memory size (arm64 Image header image_size, incl. BSS) must fit below dtb_base; the build fails otherwise. initrd_base is the payload window base a port sizes with boot.el2.payload_size. A port may override these in boot.el2 only if its RAM map forces it; the ABI above does not change."
+    "initrd_size": "0x3000000",
+    "comment": "Physical load addresses. The kernel loads at kernel_base and its in-memory size (arm64 Image header image_size, incl. BSS) must fit below dtb_base; the build fails otherwise. initrd_base and initrd_size are the window for the initrd, reserved in the device trees of both stages; the build fails if the initrd is larger."
   },
   "image": {
     "format": "arm64 Image (raw, little-endian, uncompressed)",
@@ -40,7 +41,7 @@
       "a mappable /reserved-memory window covering the initrd payload at load.initrd_base",
       "the device's /reserved-memory no-map regions (locked/firmware RAM, ramoops, etc.) so the kernel does not use them"
     ],
-    "comment": "mothershipOS builds its kernel, initramfs and this dtb to the contract; the el2 stage loads them to the addresses above and jumps to the entry point. The build fills the initrd and reserved nodes from boot.el2 (payload_size, reserved[]) and this contract's initrd_base."
+    "comment": "mothershipOS builds its kernel, initramfs and this dtb to the contract; the el2 stage loads them to the addresses above and jumps to the entry point. The build adds the initrd's window and address, and the command line; the no-map regions are in the phone's own device tree source."
   },
   "handover": {
     "owns_el2": true,

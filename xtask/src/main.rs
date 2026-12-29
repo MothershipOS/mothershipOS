@@ -1,6 +1,8 @@
 //! mothershipOS developer tasks (`cargo xtask <task>`).
 //!
-//! They run in the build image (xtask/docker/Dockerfile: Ubuntu 26.04 with the phone's arm64 libraries), so the
+//! This is the loop for working on the host: a phone's complete images are built with `./build` (yocto/).
+//!
+//! The tasks run in the build image (xtask/docker/Dockerfile: Ubuntu 26.04 with the phone's arm64 libraries), so the
 //! binaries link against exactly what the phone runs.
 //!
 //! - `check`: clippy (warnings are errors) and the tests
@@ -149,8 +151,10 @@ fn main() -> Result<()> {
         "gpu" => gpu::gpu().map(|_| ()),
         "host-kernel" => boot::host_kernel().map(|_| ()),
         "initramfs" => boot::host_kernel().and_then(|k| boot::initramfs(&k.modroot)).map(|_| ()),
-        "boot-image" => handles::with_handles(boot::boot_image).map(|_| ()),
-        "fit" => handles::with_handles(boot::fit).map(|_| ()),
+        "boot-image" | "fit" => {
+            boot::boots_uboot()?;
+            handles::with_handles(boot::fit).map(|_| ())
+        }
         "port-firmware" => boot::port_firmware().map(|f| f.iter().for_each(|(r, p)| println!("{r}  {}", p.display()))),
         "abl-dtb" => boot::abl_dtb(&std::env::args().skip(2).collect::<Vec<_>>()).map(|_| ()),
         "sway" => host::sway().map(|_| ()),
@@ -160,7 +164,7 @@ fn main() -> Result<()> {
         "handle-test" => handletest::package(),
         "" | "help" => {
             println!(
-                "cargo xtask <task>\n  check         clippy (warnings are errors) and the tests\n  gpu           the phone's VMM: crosvm, virglrenderer, minigbm\n  host-kernel   the phone's kernel and modules\n  initramfs     the phone's initramfs (mship-init, busybox, early firmware, the kernel's modules)\n  boot-image    the port's boot image (FIT for the nio's boot_b, or an Android boot image)\n  port-firmware the port's pinned root firmware, fetched and checked\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n  sway          sway-mship and its wlroots\n  vhost-sound   the VMs' sound backend\n  hexagonrpc    the sensor DSP's file server (hexagonrpcd)\n  dist          build for the phone and pack the release tarball (target/dist)\n  handle-test   the handle tests and their test VM (target/handle-test.tar; mship-dev handles install)\n\nboot-image, fit and dist stop when the phone lacks a handle of handles.json; to build without it:\n  --ignore-handles modem:0,audio:*   (or MSHIP_IGNORE_HANDLES); reported as a warning.\n  --release  (or MSHIP_RELEASE=1): also stop on handles whose tests on the phone didn't pass with these sources"
+                "cargo xtask <task>\n  check         clippy (warnings are errors) and the tests\n  gpu           the phone's VMM: crosvm, virglrenderer, minigbm\n  host-kernel   the phone's kernel and modules\n  initramfs     the phone's initramfs (mship-init, busybox, early firmware, the kernel's modules)\n  boot-image    the FIT for u-boot (the nio's boot_b); a phone that boots its EL2 stage: ./build <device>-el2\n  port-firmware the port's pinned root firmware, fetched and checked\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n  sway          sway-mship and its wlroots\n  vhost-sound   the VMs' sound backend\n  hexagonrpc    the sensor DSP's file server (hexagonrpcd)\n  dist          build for the phone and pack the release tarball (target/dist)\n  handle-test   the handle tests and their test VM (target/handle-test.tar; mship-dev handles install)\n\nboot-image, fit and dist stop when the phone lacks a handle of handles.json; to build without it:\n  --ignore-handles modem:0,audio:*   (or MSHIP_IGNORE_HANDLES); reported as a warning.\n  --release  (or MSHIP_RELEASE=1): also stop on handles whose tests on the phone didn't pass with these sources"
             );
             Ok(())
         }

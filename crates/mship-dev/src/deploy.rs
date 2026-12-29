@@ -1,7 +1,7 @@
-//! `deploy [image] [--no-reboot]`: write the port's boot image (`cargo xtask boot-image`) to the running phone's boot
-//! partition (the port's device.json boot.partition, e.g. the nio's boot_b) over the dev link (served over HTTP from
-//! 10.42.0.1, fetched and written by the phone's shell, read back and compared), then reboot. How to recover from an
-//! image that doesn't boot is in the port's boot notes.
+//! `deploy [image] [--no-reboot]`: write a boot image (default: the FIT of `cargo xtask boot-image`) to the running
+//! phone's boot partition (the port's device.json boot.partition, e.g. the nio's boot_b) over the dev link (served over
+//! HTTP from 10.42.0.1, fetched and written by the phone's shell, read back and compared), then reboot. How to recover
+//! from an image that doesn't boot is in the port's boot notes.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -28,7 +28,7 @@ pub fn serve(data: Vec<u8>) -> Result<u16> {
     Ok(port)
 }
 
-/// The port's boot image as `cargo xtask boot-image` writes it (target/boot/ for the default port, target/<port>/boot/
+/// The port's FIT as `cargo xtask boot-image` writes it (target/boot/ for the default port, target/<port>/boot/
 /// for the others).
 pub fn default_image() -> std::path::PathBuf {
     let name = crate::port_json("port.json")["boot"]["image"].as_str().unwrap_or("boot.img").to_string();

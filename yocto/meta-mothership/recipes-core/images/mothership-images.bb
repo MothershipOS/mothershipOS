@@ -1,11 +1,14 @@
-# handles the phone may lack: named for one build (yocto/build.sh --ignore-handles), warned about every time
+# handles the phone may lack: named for one build (./build --ignore-handles), warned about every time
 MSHIP_IGNORE_HANDLES ?= ""
-# 1: a release, only with handles that passed their tests on the phone with these sources (yocto/build.sh --release)
+# 1: a release, only with handles that passed their tests on the phone with these sources (./build --release)
 MSHIP_RELEASE ?= ""
 SUMMARY = "Everything to put on the phone, checked as a whole: boot, system and port, and flash.json"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 inherit deploy nopackages mothership-port
+# the target ./build was given; each has its own folder, and making one leaves the other's in place
+MSHIP_TARGET = "${MACHINE}-${MSHIP_BOOT}"
+SSTATE_MANFILEPREFIX .= "-${MSHIP_BOOT}"
 do_compile[depends] += "mothership-system:do_image_complete mothership-port:do_deploy mship-boot-image:do_deploy virtual/kernel:do_shared_workdir zstd-native:do_populate_sysroot"
 S = "${UNPACKDIR}"
 B = "${WORKDIR}/build"
@@ -49,13 +52,15 @@ python do_compile() {
     provided.pop('_doc', None)
     answers = T.port_answers(tree, {r.get('hardware') for r in required.values()})
     hardware = {} if answers else json.loads(tree.read('/etc/mothership/device.json')).get('hardware', {})
+    known = gaps.get('handles', {})
     ignore = H.names(d.getVar('MSHIP_IGNORE_HANDLES'))
     gone = H.missing(required, provided, hardware, lambda n: tree.exists('/etc/mothership/' + n))
     on = [T.strings(p.get('compatible', b'')) for _, p in T.enabled(nodes)]
     for h, why in H.unproven({h: p for h, p in provided.items() if h not in gone}, on, modules, core).items():
         gone[h] = why
     have = [h for h in required if h not in gone]
-    gone, without_handles = H.split(gone, ignore)
+    stale_handles = [h for h in H.stale(known, gone) if h in required]
+    gone, without_handles = H.split({h: known.get(h, why) for h, why in gone.items()}, ignore + list(known))
     results = json.loads(port_read(d, 'handle-results.json')) if os.path.exists(d.getVar('PORT_DIR') + '/handle-results.json') else {}
     unsure, unsure_ignored = H.split(H.untested(required, have, results, dict(zip(('boot', 'system'), d.getVar('STAMPS').split()))), ignore)
     release = d.getVar('MSHIP_RELEASE') == '1'
@@ -63,7 +68,7 @@ python do_compile() {
         json.dump({'missing': without_handles, 'untested': {**unsure, **unsure_ignored}}, f)
     found = {
         "the port's answers": answers,
-        "handles": H.mistakes(required, provided, ignore) + ["%s: %s" % x for x in gone.items()],
+        "handles": H.mistakes(required, provided, ignore, known) + ["%s: %s" % x for x in gone.items()],
         "handles tested on the phone": ["%s: %s" % x for x in unsure.items()] if release else [],
         "programs": T.started_by_us(tree, programs, without, hardware),
         "libraries": T.libraries(tree),
@@ -72,7 +77,7 @@ python do_compile() {
         "kernel modules": T.module_names(tree, modules),
         "devices without a driver": dt,
         "firmware": fw,
-        "known-gaps.json": ["%s: no longer missing, take it off the list" % x for x in stale_dt + stale_fw],
+        "known-gaps.json": ["%s: no longer missing, take it off the list" % x for x in stale_dt + stale_fw + stale_handles],
     }
     report = "".join("%s: %s\n%s" % (k, "ok" if not v else "%d missing" % len(v), "".join("  - %s\n" % x for x in v)) for k, v in found.items())
     if unsure or unsure_ignored:
@@ -86,24 +91,14 @@ python do_compile() {
         bb.fatal("%s: %d things are missing or wrong; no images made.\n%s%s" % (m, n, report, H.advice({**gone, **(unsure if release else {})}) if gone or (release and unsure) else ""))
     bb.plain("%s: checked\n%s" % (m, report))
 
-    # the boot artifacts mship-boot-image deployed: a 1-image device (no boot.el2) ships boot.image as before;
-    # a 2-image device (boot.el2 present) ships boot.<ext> (stage-1 bring-up with the stage-2 mothershipOS nested
-    # in it, "combined"), plus mothershipos.<ext> as its own artifact when the port asks for "separate".
-    boot = port_json(d)['boot']
-    ext = os.path.splitext(boot['image'])[1]
-    if boot.get('el2'):
-        boot_images = {'boot': 'boot' + ext}
-        if boot['el2'].get('package') == 'separate':
-            boot_images['mothershipos'] = 'mothershipos' + ext
-    else:
-        boot_images = {'boot': boot['image']}
-    images = {**boot_images, 'system': 'mothership-system-%s.rootfs.erofs-lz4hc' % m, 'port': 'mothership-port-%s.erofs' % m}
-    flash = {'machine': m, 'name': port_json(d)['name'], 'release': d.getVar('DISTRO_VERSION'), 'images': {}, 'without': without_handles, 'untested': {**unsure, **unsure_ignored}, 'for_release': release}
+    images = {'boot': 'boot.img' if d.getVar('MSHIP_BOOT') == 'el2' else 'boot.itb',
+              'system': 'mothership-system-%s.rootfs.erofs-lz4hc' % m, 'port': 'mothership-port-%s.erofs' % m}
+    flash = {'machine': m, 'target': d.getVar('MSHIP_TARGET'), 'name': port_json(d)['name'], 'release': d.getVar('DISTRO_VERSION'), 'images': {}, 'without': without_handles, 'untested': {**unsure, **unsure_ignored}, 'for_release': release}
     for k, f in images.items():
         p = os.path.realpath(deploy + '/' + f)
         with open(p, 'rb') as i:
             digest = hashlib.file_digest(i, 'sha256').hexdigest()
-        out = k + (os.path.splitext(f)[1] if k in boot_images else '.erofs')
+        out = f if k == 'boot' else k + '.erofs'
         shutil.copy(p, b + '/' + out)
         flash['images'][k] = {'file': out, 'bytes': os.path.getsize(p), 'sha256': digest}
     with open(b + '/flash.json', 'w') as f:
@@ -122,12 +117,7 @@ do_warn_handles[nostamp] = "1"
 addtask warn_handles after do_compile before do_build
 do_install[noexec] = "1"
 do_deploy() {
-	install -d ${DEPLOYDIR}/mothership-${MACHINE}
-	install -m 0644 ${B}/flash.json ${B}/check.txt ${B}/*.erofs ${B}/boot.* ${DEPLOYDIR}/mothership-${MACHINE}/
-	# a 2-image "separate" device also ships the stage-2 mothershipOS as its own artifact; the glob
-	# matches nothing for nio and for "combined", so guard with if/fi (a bare && would exit 1 under set -e)
-	for f in ${B}/mothershipos.*; do
-		if [ -e "$f" ]; then install -m 0644 "$f" ${DEPLOYDIR}/mothership-${MACHINE}/; fi
-	done
+	install -d ${DEPLOYDIR}/mothership-${MSHIP_TARGET}
+	install -m 0644 ${B}/flash.json ${B}/check.txt ${B}/*.erofs ${B}/boot.* ${DEPLOYDIR}/mothership-${MSHIP_TARGET}/
 }
 addtask deploy after do_compile before do_build

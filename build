@@ -1,0 +1,125 @@
+#!/bin/bash
+# Build mothershipOS's images for a phone. Every devices/<device>/port.json gives two targets, one for each way to boot:
+# <device>-uboot (u-boot in the hypervisor's place) and <device>-el2 (Linux takes EL2 itself: el2/<soc>-EL2).
+#   ./build                                the targets
+#   ./build nio-uboot                      its images (mothership-images)
+#   ./build nio-uboot linux-mothership     one recipe
+#   ./build nio-uboot --shell '<command>'  a command in the build environment
+#   ./build nio-uboot --release            only if every handle passed its tests on the phone with these sources
+#   ./build nio-uboot --ignore-handles modem:0,audio:\*   without these handles (handles.json); warned about
+#   ./build --on <host> nio-uboot ...      on another computer; the images come to out/nio-uboot/. $MSHIP_BUILD_HOST: the default host
+# Needs Docker. MSHIP_YOCTO: where layers, downloads, sstate and build output go (default ~/mothership-yocto).
+set -euo pipefail
+top=$(cd "$(dirname "$0")" && pwd)
+die() { echo "$*" >&2; exit 1; }
+
+# target, phone, whether it boots today, its EL2 stage ("-": not for this target)
+targets() { python3 -I - "$top" <<'P'
+import glob, json, sys
+for p in sorted(glob.glob(sys.argv[1] + "/devices/*/port.json")):
+    with open(p) as f:
+        port = json.load(f)
+    for how in "uboot", "el2":
+        el2 = "el2/%s-EL2" % port["soc"].lower() if how == "el2" else "-"
+        there = how != "el2" or glob.glob("%s/%s/yocto/meta-*/conf/layer.conf" % (sys.argv[1], el2))
+        state = "boots" if port["boot"]["boots"] == how else "builds, doesn't boot yet"
+        print(p.split("/")[-2] + "-" + how, port["name"], state if there else "no %s yet" % el2, el2, sep="\t")
+P
+}
+all=$(targets)
+[ -n "$all" ] || die "no device in devices/: git submodule update --init"
+list() { while IFS=$'\t' read -r name phone state _; do printf '%-14s  %-22s  %s\n' "$name" "$phone" "$state"; done <<< "$all"; }
+known() { [[ $'\n'$all == *$'\n'"$1"$'\t'* ]]; }
+
+[ $# -gt 0 ] || { list; exit; }
+host=
+if [ "$1" = --on ]; then
+	shift; host=${MSHIP_BUILD_HOST:-}
+	known "${1:-}" || { host=${1:-}; shift $(($# > 0)); }
+	[ -n "$host" ] || die "which host? ./build --on <host> <target>, or MSHIP_BUILD_HOST"
+fi
+target=${1:-}
+known "$target" || { echo "no target \"$target\". There are:"; list; exit 1; } >&2
+shift
+device=${target%-*} boot=${target##*-}
+IFS=$'\t' read -r _ _ state el2 < <(grep "^$target	" <<< "$all")
+case $state in no\ *) die "$target can't be built: there is $state (the programs that take EL2 on this phone's SoC)." ;; esac
+
+ignore=${MSHIP_IGNORE_HANDLES:-} release=${MSHIP_RELEASE:-} args=()
+while [ $# -gt 0 ]; do case $1 in
+	--ignore-handles) ignore+=" ${2:?--ignore-handles: which}"; shift 2 ;;
+	--ignore-handles=*) ignore+=" ${1#*=}"; shift ;;
+	--release) release=1; shift ;;
+	*) args+=("$1"); shift ;;
+esac; done
+set -- "${args[@]:-mothership-images}"
+[ "$1" != --shell ] || [ $# = 2 ] || die "--shell '<command>'"
+
+# ---------------------------------------------------------------- on another computer
+if [ -n "$host" ]; then
+	remote() { ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4 "$host" "$@"; }
+	log=mothership-yocto/logs/$target.log done=mothership-yocto/logs/$target.done
+	# the copy waits for a build that runs there: it takes the build's lock
+	code=0; remote 'mkdir -p mothership-yocto/mothershipOS mothership-yocto/logs && flock -n -E 9 mothership-yocto/lock true' || code=$?
+	case $code in 0) ;; 9) echo "waiting for the build that runs on $host" ;; *) exit $code ;; esac
+	rsync -a --delete --rsync-path='flock mothership-yocto/lock rsync' -e 'ssh -o ServerAliveInterval=15' \
+		--exclude .git --exclude /target --exclude /out --exclude /downloads --exclude /docs --exclude '/devices/*/docs' \
+		--exclude '/devices/*/kernel-work' --exclude '/devices/*/reports' --exclude '/devices/*/archive' --exclude '/devices/*/unbrick' \
+		--exclude '/devices/*/fw-re' --exclude '/devices/*/hardware' --exclude '/devices/*/backups' --exclude '/devices/*/boot/u-boot-src' \
+		"$top/" "$host:mothership-yocto/mothershipOS/"
+	# detached: it goes on when the connection drops, and leaves its exit code in $done
+	run="$(printf '%q ' env "MSHIP_IGNORE_HANDLES=$ignore" "MSHIP_RELEASE=$release" mothership-yocto/mothershipOS/build "$target" "$@"); echo \$? > $done"
+	pid=$(remote "rm -f $done; setsid bash -c $(printf %q "$run") > $log 2>&1 < /dev/null & echo \$!")
+	trap 'echo; echo "the build goes on, its log is $host:$log"; exit 130' INT
+	from=+1
+	while :; do
+		code=0; remote "tail -n $from -f --pid=$pid $log; exit \$(cat $done || echo 1)" || code=$?
+		[ $code = 255 ] || break
+		echo "lost the connection to $host, trying again" >&2; from=3; sleep 10
+	done
+	case "$code $* " in "0 "*" mothership-images "* | "0 mothership-images ") ;; *) exit $code ;; esac
+	mkdir -p "$top/out/$target"
+	rsync -a --delete "$host:mothership-yocto/build/tmp/deploy/images/$device/mothership-$target/" "$top/out/$target/"
+	echo "out/$target: $(ls -m "$top/out/$target")"
+	exit
+fi
+
+# ---------------------------------------------------------------- here
+work=${MSHIP_YOCTO:-$HOME/mothership-yocto}
+mkdir -p "$work"/{layers,build/conf,downloads,sstate,ccache}
+# one build at a time in a work directory: the next one waits for it
+exec 9> "$work/lock"; flock -n 9 || { echo "waiting for the build that runs in $work"; flock 9; }
+
+while read -r name url branch rev; do
+	case $name in ''|\#*) continue ;; esac
+	d=$work/layers/$name
+	[ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$rev" ] && continue
+	mkdir -p "$d"; git -C "$d" init -q; git -C "$d" remote remove origin 2>/dev/null || true; git -C "$d" remote add origin "$url"
+	git -C "$d" fetch -q --depth 1 origin "$rev" || git -C "$d" fetch -q origin "$branch"
+	git -C "$d" checkout -q "$rev"
+done < "$top/yocto/layers.lock"
+
+# the phone's layer and, for -el2, its EL2 stage's
+own=; for l in "$top/devices/$device"/yocto/meta-*/ "$top/$el2"/yocto/meta-*/; do
+	[ ! -f "$l/conf/layer.conf" ] || { l=${l%/}; own+=" /mothershipOS${l#"$top"}"; }; done
+cat > "$work/build/conf/bblayers.conf" <<X
+# written by ./build
+POKY_BBLAYERS_CONF_VERSION = "2"
+BBPATH = "\${TOPDIR}"
+BBFILES ?= ""
+BBLAYERS = "/work/layers/openembedded-core/meta /work/layers/meta-openembedded/meta-oe /work/layers/meta-openembedded/meta-python \
+ /work/layers/meta-openembedded/meta-networking /work/layers/meta-openembedded/meta-multimedia /work/layers/meta-openembedded/meta-filesystems \
+ /work/layers/meta-wayland /mothershipOS/yocto/meta-mothership$own"
+X
+cp "$top/yocto/local.conf" "$work/build/conf/local.conf"
+[ ! -f "$work/site.conf" ] || cp "$work/site.conf" "$work/build/conf/site.conf"
+
+docker build -q -t mothership-yocto:24.04 "$top/yocto/docker" >/dev/null
+if [ "$1" = --shell ]; then cmd=$2; else cmd="bitbake $(printf '%q ' "$@")"; fi
+# the images need every handle: say so now, not after hours (mothership-images checks it again, against what was built)
+case " $* " in *" mothership-images "*) cmd="python3 -B /mothershipOS/yocto/meta-mothership/lib/mothership/handles.py check /mothershipOS $device && $cmd" ;; esac
+# BitBake runs its tasks without network in a namespace of their own: Docker's seccomp profile forbids making one
+exec docker run --rm --init --name "mship-yocto-$$" -u "$(id -u):$(id -g)" --security-opt seccomp=unconfined \
+	-v "$top:/mothershipOS:ro" -v "$work:/work" -e HOME=/work/home -e MACHINE="$device" -e MSHIP_BOOT="$boot" \
+	-e MSHIP_IGNORE_HANDLES="$ignore" -e MSHIP_RELEASE="$release" -e BB_ENV_PASSTHROUGH_ADDITIONS="MACHINE MSHIP_BOOT MSHIP_IGNORE_HANDLES MSHIP_RELEASE" \
+	mothership-yocto:24.04 bash -c "mkdir -p /work/home; cd /work/layers/openembedded-core && . ./oe-init-build-env /work/build /work/layers/bitbake >/dev/null && $cmd"

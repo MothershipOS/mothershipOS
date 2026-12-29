@@ -1,5 +1,6 @@
 # mothershipOS: sources and docs only. Build outputs and downloads stay local.
 target/
+/out/
 downloads/
 *.deb
 *.tar

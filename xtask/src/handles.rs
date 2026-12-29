@@ -1,8 +1,8 @@
-//! The handles every phone has to provide (handles.json): what goes on a phone isn't built for one that lacks some, unless
-//! they are named (`--ignore-handles modem:0,audio:*`, or `MSHIP_IGNORE_HANDLES`), and a release (`--release`, or
-//! `MSHIP_RELEASE=1`) isn't built with handles whose tests on the phone didn't pass with these sources. What is ignored or
-//! untested is warned about. The rule is one program, the Yocto images' too:
-//! yocto/meta-mothership/lib/mothership/handles.py.
+//! The handles every phone has to provide (handles.json): what goes on a phone isn't built for one that lacks some. Those
+//! known to be missing are in the port's yocto/known-gaps.json (`handles`); others can be ignored for one build
+//! (`--ignore-handles modem:0,audio:*`, or `MSHIP_IGNORE_HANDLES`). A release (`--release`, or `MSHIP_RELEASE=1`) isn't
+//! built with handles whose tests on the phone didn't pass with these sources. What is ignored or untested is warned
+//! about. The rule is one program, the Yocto images' too: yocto/meta-mothership/lib/mothership/handles.py.
 
 use crate::util::*;
 use anyhow::{Context, Result, bail, ensure};

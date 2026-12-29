@@ -157,13 +157,62 @@ SHELL = set("""if then else elif fi for while until do done case esac in { } ! [
     false getopts kill printf pwd read return set shift test trap true type ulimit umask unset wait local command source function""".split())
 
 
+def closing(text, i):
+    """The index of the ) that ends the ( before i, past quotes and nested ones; len(text) if there is none"""
+    depth, quote = 1, []
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 1
+        elif c == "'" and not quote:
+            i = text.find("'", i + 1)
+            if i < 0:
+                return len(text)
+        elif c == '"':
+            quote.pop() if quote and quote[-1] == depth else quote.append(depth)
+        elif c == "(" and (not quote or quote[-1] < depth or text[i - 1] == "$"):
+            depth += 1
+        elif c == ")" and (not quote or quote[-1] < depth):
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    return len(text)
+
+
+def flatten(text):
+    """(the text with each quoted string, $(...) and $((...)) as one word, [what each $(...) runs])"""
+    out, inner, i, quoted = [], [], 0, False
+    while i < len(text):
+        c = text[i]
+        if text.startswith("$((", i):
+            end = closing(text, i + 2)
+            inner += flatten(text[i + 3:end - 1])[1]        # arithmetic runs nothing itself
+            i, c = end, "" if quoted else "0"
+        elif text.startswith("$(", i):
+            end = closing(text, i + 2)
+            inner.append(text[i + 2:end])
+            i, c = end, "" if quoted else "$q"
+        elif c == "\\":
+            i, c = i + 1, "" if quoted else "q"
+        elif c == '"':
+            quoted, c = not quoted, "" if quoted else '"q"'
+        elif c == "'" and not quoted:
+            i, c = max(i, text.find("'", i + 1)), "'q'"
+        elif quoted:
+            c = ""
+        out.append(c)
+        i += 1
+    return "".join(out), inner
+
+
 def commands(script):
     """The programs a shell script starts (first words of its commands): enough for the ports' small scripts"""
-    text = re.sub(r"(?m)(^|\s)#.*$", r"\1", script)
-    text = re.sub(r"'[^']*'", "'q'", text)
-    text = re.sub(r'"(?:[^"\\$]|\\.|\$(?!\())*"', '"q"', text)
+    text, inner = flatten(re.sub(r"(?m)(^|\s)#.*$", r"\1", script.replace("\\\n", " ")))
     out = set()
-    for part in re.split(r"\$\(|\|\||&&|[;\n|&(){}`]", text):
+    for i in inner:
+        out |= commands(i)
+    for part in re.split(r"\|\||&&|[;\n|&(){}`]", text):
         words = part.split()
         while words and (words[0] in ("if", "then", "else", "elif", "while", "until", "do", "!", "exec", "command") or re.match(r"\w+=", words[0])):
             words.pop(0)
@@ -244,6 +293,9 @@ class Modules:
                 return f.read().splitlines()
         name = lambda p: re.sub(r"\.ko(\..*)?$", "", os.path.basename(p)).replace("-", "_")
         self.files = {name(l.split(":")[0]) for l in lines("modules.dep") if l}
+        if not self.files and any(re.search(r"\.ko(\.\w+)?$", n) for _, _, ns in os.walk(self.dir) for n in ns):
+            raise ValueError("%s/modules.dep is empty though there are modules: depmod could not read them (is kmod-native built with "
+                             "their compression?); the phone would load none" % self.dir)
         self.builtin = {name(l) for l in lines("modules.builtin") if l}
         self.alias, self.info = [], {}
         for l in lines("modules.alias"):

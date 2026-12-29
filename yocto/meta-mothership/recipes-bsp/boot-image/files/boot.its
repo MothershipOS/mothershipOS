@@ -1,0 +1,30 @@
+/* The uboot target's boot image: what u-boot in the hypervisor's place starts at EL2. The build puts the parts beside it. */
+/dts-v1/;
+/ {
+    description = "mothershipOS";
+    #address-cells = <1>;
+    images {
+        kernel {
+            description = "Linux";
+            data = /incbin/("./Image");
+            type = "kernel"; arch = "arm64"; os = "linux"; compression = "none";
+            load = <0xa0000000>; entry = <0xa0000000>;
+        };
+        fdt {
+            description = "the phone's device tree";
+            data = /incbin/("./board.dtb");
+            type = "flat_dt"; arch = "arm64"; compression = "none";
+            load = <0xa4000000>;
+        };
+        ramdisk {
+            description = "initramfs";
+            data = /incbin/("./initramfs.cpio.gz");
+            type = "ramdisk"; arch = "arm64"; os = "linux"; compression = "none";
+            load = <0xa4200000>;
+        };
+    };
+    configurations {
+        default = "conf";
+        conf { description = "mothershipOS"; kernel = "kernel"; fdt = "fdt"; ramdisk = "ramdisk"; };
+    };
+};

@@ -25,12 +25,12 @@ pub fn port_name() -> String {
     }
 }
 
-/// The device's folder (a submodule, its own repository): kernel options, device tree, boot chain, firmware, rootfs
+/// The device's folder (a submodule, its own repository): its part of the kernel, boot chain, firmware, rootfs
 pub fn port() -> PathBuf {
     root().join("devices").join(port_name())
 }
 
-/// The kernel every device is built from: the pinned source, the patch series, the shared options
+/// The stock kernel every device is built from: the pinned version, and the options every phone needs
 pub fn kernel_dir() -> PathBuf {
     root().join("kernel")
 }
@@ -219,12 +219,11 @@ pub fn jobs() -> String {
 }
 
 /// A Linux source tree: the pinned tarball (`src`: version, url, sha256) downloaded once, unpacked, with
-/// `patches_dir` applied in name order; a changed patch set unpacks it again.
-pub fn kernel_tree(work: &Path, src: &serde_json::Value, patches_dir: &Path) -> Result<PathBuf> {
+/// `patches` applied in this order; a changed patch set unpacks it again.
+pub fn kernel_tree(work: &Path, src: &serde_json::Value, patches: &[PathBuf]) -> Result<PathBuf> {
     let (version, url, sum) = (src["version"].as_str().context("version")?, src["url"].as_str().context("url")?, src["sha256"].as_str().context("sha256")?);
-    let patches = patches(patches_dir)?;
     let mut h = sha2::Sha256::new();
-    for p in &patches {
+    for p in patches {
         h.update(std::fs::read(p)?);
     }
     let stamp: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -241,7 +240,7 @@ pub fn kernel_tree(work: &Path, src: &serde_json::Value, patches_dir: &Path) -> 
     tar::Archive::new(xz2::read::XzDecoder::new(std::fs::File::open(&archive)?)).unpack(&staging)?;
     std::fs::rename(staging.join(format!("linux-{version}")), &tree)?;
     std::fs::remove_dir_all(&staging)?;
-    apply(&tree, &patches)?;
+    apply(&tree, patches)?;
     std::fs::write(&applied, stamp)?;
     Ok(tree)
 }

@@ -24,7 +24,7 @@ python () {
                 uris.append("%s;name=%s;subdir=fw;downloadfilename=%s-%s;unpack=0" % (f['url'], name, f['sha256'][:12], name))
                 d.setVarFlag('SRC_URI', name + '.sha256sum', f['sha256'])
             else:
-                uris.append("file://%s;subdir=fw" % port_file(d, f['local']))
+                uris.append("file://%s;subdir=fw;unpack=0" % port_file(d, f['local']))
     d.setVar('SRC_URI', ' '.join(uris))
     d.setVar('SYSTEM_STAMP', port_stamp(d, 'system'))
 }

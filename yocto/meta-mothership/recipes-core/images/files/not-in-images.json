@@ -1,4 +1,5 @@
 {
   "apt-get": "the images are complete: nothing is installed on the phone",
-  "dpkg-query": "the images are complete: nothing is installed on the phone"
+  "dpkg-query": "the images are complete: nothing is installed on the phone",
+  "adb": "OpenEmbedded's adb (5.1) can't reach VMs over vsock. Only the second way to shut Android down: without it a PixelOS that ignores its empty battery is ended like by pulling the plug"
 }

@@ -22,7 +22,7 @@ def port_stamp(d, part):
     """What this tree builds (mothership.handles.stamp): boot or system"""
     H = mothership.handles
     top, device = d.getVar('MOTHERSHIP_DIR'), os.path.basename(d.getVar('PORT_DIR'))
-    for f in H.inputs(top, device, {'boot': H.BOOT, 'system': H.SYSTEM}[part]):
+    for f in H.boot_inputs(top, device) if part == 'boot' else H.inputs(top, device, H.SYSTEM):
         bb.parse.mark_dependency(d, top + '/' + f)
     return H.stamp(top, device)[part]
 

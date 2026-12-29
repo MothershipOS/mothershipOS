@@ -3,7 +3,7 @@ require mothershipos.inc
 inherit systemd useradd features_check
 REQUIRED_DISTRO_FEATURES = "wayland opengl systemd"
 
-DEPENDS = "gtk4 libadwaita libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus"
+DEPENDS = "gtk4 libadwaita libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus gdk-pixbuf"
 
 SBIN = "mothershipd mship-system mship-audio mship-battery mship-bt-bridge mship-camera mship-fingerprint mship-gnss mship-modem \
         mship-net mship-sensors mship-usb mship-wifi-bridge"
@@ -54,7 +54,7 @@ RDEPENDS:${PN} = "sway-mship swaybg swayidle seatd foot ncurses-terminfo ttf-dej
     adwaita-icon-theme-symbolic hicolor-icon-theme \
     networkmanager networkmanager-nmcli networkmanager-wifi wpa-supplicant iw wireless-regdb-static rfkill dnsmasq iptables iptables-modules iproute2 iproute2-tc ethtool kmod bluez5 \
     alsa-utils-amixer alsa-utils-aplay alsa-ucm-conf pipewire pipewire-tools pipewire-alsa pipewire-pulse wireplumber wireplumber-scripts wireplumber-modules-meta pipewire-spa-plugins-meta pipewire-modules-meta pipewire-alsa-card-profile \
-    libcamera libcamera-gst gstreamer1.0 gstreamer1.0-plugins-base gdk-pixbuf-loader-png shared-mime-info \
+    libcamera libcamera-gst gstreamer1.0 gstreamer1.0-plugins-base gdk-pixbuf shared-mime-info \
     curl wget ca-certificates xz zstd tar gzip git python3-core python3-io python3-netclient python3-json f2fs-tools e2fsprogs e2fsprogs-e2fsck e2fsprogs-resize2fs \
     openssh-sshd openssh-ssh openssh-keygen openssh-sftp-server tzdata systemd-networkd util-linux util-linux-runuser util-linux-logger coreutils procps gawk grep sed bash shadow \
     crosvm vhost-device-sound hexagonrpcd mship-busybox"

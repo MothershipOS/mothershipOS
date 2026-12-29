@@ -1,8 +1,9 @@
 """The handles a phone has to provide (handles.json) against what it says it has (its handles.json and device.json) and what
 the handle tests found on it (its handle-results.json, written by `mship-dev handles`).
 
-As a program, for yocto/build.sh and `cargo xtask`: handles.py check|warn|stamp <top> <device>
+As a program, for ./build and `cargo xtask`: handles.py check|warn|stamp <top> <device>
   check   what stops a build, before it starts (exit 1); warn: what is wrong and ignored, or untested
+          (ignored: the device's yocto/known-gaps.json "handles", {handle: why}, and MSHIP_IGNORE_HANDLES)
   stamp   what this tree builds, as `<boot> <system>` (see stamp())
 Environment: MSHIP_IGNORE_HANDLES: handles to do without; MSHIP_RELEASE: 1 for a release, which every handle must have
 been tested for."""
@@ -54,10 +55,16 @@ def unproven(provided, compatibles, modules, driven_by_core=()):
     return out
 
 
-def mistakes(required, provided, ignore):
-    """Names that aren't handles: in the device's list, in what to ignore"""
+def mistakes(required, provided, ignore, gaps=()):
+    """Names that aren't handles: in the device's lists, in what to ignore"""
     return ["the device's handles.json: %s is no handle of handles.json" % h for h in provided if h not in required] + \
-           ["--ignore-handles %s: no such handle (handles.json)" % i for i in ignore if not any(match(i, h) for h in required)]
+           ["--ignore-handles %s: no such handle (handles.json)" % i for i in ignore if not any(match(i, h) for h in required)] + \
+           ["known-gaps.json: %s is no handle of handles.json" % h for h in gaps if h not in required]
+
+
+def stale(gaps, gone):
+    """Known gaps that are none: the phone has the handle"""
+    return [h for h in gaps if h not in gone]
 
 
 def match(pattern, handle):
@@ -85,11 +92,21 @@ def advice(gone):
 
 # ---------------------------------------------------------------- tested on the phone
 
-# what each stamp stands for: (folder, names), the device's under devices/<device>
-BOOT = (("kernel", r"sources\.lock\.json|(patches|configs|drivers)/.*"), ("crates/mship-init", r".*"),
-        ("devices/%s", r"port\.json|kernel/configs/.*-host\.config|kernel/dts/.*|boot/[^/]+\.(its|dtsi?|json|png)"))
+# what each stamp stands for: (folder, names); %s is the device
+BOOT = (("kernel", r"sources\.lock\.json|configs/.*"), ("crates/mship-init", r".*"),
+        ("yocto/meta-mothership/recipes-bsp/boot-image/files", r"boot\.its"),
+        ("devices/%s", r"port\.json|kernel/(patches|configs|drivers|dts)/.*|kernel/stage1\.cmdline|boot/[^/]+\.(dtsi?|json|png)"))
 SYSTEM = ((".", r"Cargo\.(toml|lock)"), ("crates", r"(?!(mship-dev|mship-handle-test|mship-testguest)/).*"), ("dist", r".*"), ("host", r".*"),
           ("devices/%s", r"rootfs/.*|firmware/firmware\.json|yocto/firmware\.json"))
+
+
+def boot_inputs(top, device):
+    """BOOT and, for a device whose SoC has an EL2 stage (el2/<soc>-EL2), that stage. The same for both targets, as the
+    kernel is: it carries the stamp"""
+    with open("%s/devices/%s/port.json" % (top, device)) as f:
+        el2 = "el2/%s-EL2" % json.load(f)["soc"].lower()
+    more = ((el2, r"(?!\.).*"), (".", r"el2-contract\.json")) if os.path.isdir(top + "/" + el2) else ()
+    return inputs(top, device, BOOT + more)
 
 
 def inputs(top, device, part):
@@ -126,9 +143,9 @@ def digest(top, files):
 
 
 def stamp(top, device):
-    """What a build of this tree is, for test results: boot (kernel, device tree, initramfs; the phone says it in
+    """What a build of this tree is, for test results: boot (kernel, device tree, initramfs, EL2 stage; the phone says it in
     /proc/version) and system (the programs and files of the root; /usr/share/mothership/build.json)"""
-    return {"boot": digest(top, inputs(top, device, BOOT)), "system": digest(top, inputs(top, device, SYSTEM))}
+    return {"boot": digest(top, boot_inputs(top, device)), "system": digest(top, inputs(top, device, SYSTEM))}
 
 
 def untested(required, handles, results, now):
@@ -166,7 +183,7 @@ def is_release():
     return os.environ.get("MSHIP_RELEASE") in ("1", "yes", "true")
 
 
-def load_results(path):
+def load_optional(path):
     if not os.path.exists(path):
         return {}
     with open(path) as f:
@@ -181,13 +198,17 @@ def main(what, top, device):
     etc = dev + "/rootfs/etc/mothership/"
     required = load(top + "/handles.json")
     provided = load(dev + "/handles.json") if os.path.exists(dev + "/handles.json") else {}
+    gaps = load_optional(dev + "/yocto/known-gaps.json").get("handles", {})
     with open(etc + "device.json") as f:
         hardware = json.load(f).get("hardware", {})
     ignore = names(os.environ.get("MSHIP_IGNORE_HANDLES"))
-    wrong = mistakes(required, provided, ignore)
+    wrong = mistakes(required, provided, ignore, gaps)
     everything = missing(required, provided, hardware, lambda n: os.path.exists(etc + n))
+    wrong += ["known-gaps.json: %s: no longer missing, take it off the list" % h for h in stale(gaps, everything) if h in required]
+    everything = {h: gaps.get(h, why) for h, why in everything.items()}
+    ignore += gaps
     gone, let = split(everything, ignore)
-    results = load_results(dev + "/handle-results.json")
+    results = load_optional(dev + "/handle-results.json")
     unsure, let2 = split(untested(required, [h for h in required if h not in everything], results, stamp(top, device)), ignore)
     if what == "warn":
         if let:
@@ -197,7 +218,7 @@ def main(what, top, device):
         return 0
     stop = dict(gone)
     if wrong:
-        print("ERROR: " + "\n".join(wrong), file=sys.stderr)
+        print("ERROR: " + "\nERROR: ".join(wrong), file=sys.stderr)
     if gone:
         print("ERROR: %s doesn't provide %d of mothershipOS's handles:\n%s" % (device, len(gone), say(gone)), file=sys.stderr, end="")
     if is_release() and unsure:

@@ -1,8 +1,9 @@
 //! The phone's boot: the host kernel, its initramfs and the boot image, for the device `MSHIP_PORT` names (default nio;
-//! the names come from its port.json, docs/ports.md). kernel/ is mothershipOS's, the same for every device; boot/ and
-//! kernel/dts are the device's.
+//! the names come from its port.json, docs/ports.md). kernel/ is the stock kernel (its version) and the
+//! options every phone needs; the device's patches, drivers, options and device trees are in its kernel/, its boot files
+//! in its boot/.
 //!
-//! - `host-kernel`: the pinned LTS source (kernel/sources.lock.json) with kernel/patches, the
+//! - `host-kernel`: the pinned LTS source (kernel/sources.lock.json) with the device's kernel/patches, the
 //!   arm64 defconfig trimmed to Qualcomm plus kernel/configs/common.config and the device's own options (port.json
 //!   kernel.fragment); every request is checked,
 //!   built in the toolchain of the running kernel (xtask/docker/host-kernel: Ubuntu 24.04, gcc 13.3, so existing
@@ -12,11 +13,10 @@
 //!   (boot/initramfs.json) and the kernel's modules: target/boot/initramfs.cpio.gz. The modules travel
 //!   with the kernel in the FIT; mship-init mounts them on the root's /usr/lib/modules/<release> (nothing on the
 //!   root disk to go stale)
-//! - `boot-image`: the port's boot image (port.json boot.format):
-//!   - `fit` (the nio: u-boot in hyp boots it): boot.its with boot.dts and the initramfs, e.g. target/boot/nio-el2.itb;
-//!     written to the phone with `mship-system boot-image <itb>` (`fit` is the old name of this task)
-//!   - `android` (the phone's own bootloader, e.g. `fastboot boot`): an Android boot image (header v0) with the gzip
-//!     kernel, the upstream board DTB appended (boot.dtb), the initramfs and boot.cmdline
+//! - `boot-image` (or `fit`): the FIT u-boot boots, for a device whose port.json says boot.boots "uboot": the template all
+//!   devices share (yocto/meta-mothership/recipes-bsp/boot-image/files/boot.its) with the kernel, boot.dts and the
+//!   initramfs, e.g. target/boot/nio-el2.itb; written to the phone with `mship-dev deploy`. A device that boots "el2" is
+//!   built with `./build <device>-el2`
 //! - `abl-dtb [--diagnostic] [--dtbo <stock dtbo image>]`: the nio's ABL-path board DTB (kernel/dts) compiled and
 //!   checked against the captured board facts (port.json abl_dtb)
 
@@ -103,12 +103,17 @@ fn check_fragment(config: &str, fragment: &str) -> Result<()> {
 pub struct Kernel {
     pub image: PathBuf,
     pub modroot: PathBuf,
-    /// the in-tree board DTBs (arch/arm64/boot/dts: qcom/<board>.dtb)
-    pub dtbs: PathBuf,
 }
 
-/// The modules built outside the kernel tree for this device: port.json kernel.modules, each `<name>.c` in kernel/drivers.
-/// Only these: a file there is not built just because it exists. Drivers normally belong in the kernel as patches.
+/// The patches of this device's kernel, in name order; a device without the folder gets the stock kernel.
+fn kernel_patches() -> Result<Vec<PathBuf>> {
+    let dir = port().join("kernel/patches");
+    if dir.is_dir() { patches(&dir) } else { Ok(vec![]) }
+}
+
+/// The modules built outside the kernel tree for this device: port.json kernel.modules, each `<name>.c` in the device's
+/// kernel/drivers. Only these: a file there is not built just because it exists. Drivers normally belong in the kernel
+/// as patches.
 fn external_modules() -> Result<Vec<String>> {
     let Some(v) = port_conf()?.pointer("/kernel/modules").cloned() else { return Ok(vec![]) };
     serde_json::from_value(v).context("port.json: kernel.modules is a list of names")
@@ -151,8 +156,12 @@ pub fn host_kernel() -> Result<Kernel> {
     let build_host = format!("KBUILD_BUILD_HOST={}", port_str("kernel/build_host").unwrap_or_else(|_| "mothership-build".into()));
     // /proc/version says which sources the running phone booted (test results: handles.rs)
     let build_user = format!("KBUILD_BUILD_USER=mship-{}", crate::handles::stamp()?.0);
-    let tree = kernel_tree(&work, &host_source()?, &kernel_dir().join("patches"))?;
-    boot_logo(&port().join("boot/splash.png"), &tree.join("drivers/video/logo/logo_mothership_clut224.ppm"))?;
+    let tree = kernel_tree(&work, &host_source()?, &kernel_patches()?)?;
+    // only where patch 0036 brings the logo
+    let logo = tree.join("drivers/video/logo");
+    if std::fs::read_to_string(logo.join("Kconfig"))?.contains("LOGO_MOTHERSHIP_CLUT224") {
+        boot_logo(&port().join("boot/splash.png"), &logo.join("logo_mothership_clut224.ppm"))?;
+    }
     docker(&["build", "-q", "-t", KBUILD_IMAGE, &root().join("xtask/docker/host-kernel").to_string_lossy()])?;
     let user = format!("{}:{}", unsafe { libc::getuid() }, unsafe { libc::getgid() });
     let vol = format!("{}:/k", host_path(&work)?);
@@ -196,21 +205,22 @@ pub fn host_kernel() -> Result<Kernel> {
         println!("note: the resolved defconfig ({}) differs from {}", out.join("defconfig").display(), committed.display());
     }
     // build
-    kmake(&["-j", &jobs(), "Image", "modules", "dtbs"])?;
+    kmake(&["-j", &jobs(), "Image", "modules"])?;
     let modroot = work.join("modroot");
     let _ = std::fs::remove_dir_all(&modroot);
     kmake(&["INSTALL_MOD_PATH=/k/modroot", "INSTALL_MOD_STRIP=1", "modules_install"])?;
-    // the device's modules outside the tree (port.json kernel.modules, from kernel/drivers), one module each, into extra/
+    // the device's modules outside the tree (port.json kernel.modules), one module each, into extra/
     let ext = work.join("ext");
     let _ = std::fs::remove_dir_all(&ext);
     let external = external_modules()?;
     if !external.is_empty() {
         std::fs::create_dir_all(&ext)?;
         let mut kbuild = String::new();
-        let drivers = kernel_dir().join("drivers");
+        let drivers = port().join("kernel/drivers");
         for m in &external {
-            let src = drivers.join(format!("{m}.c"));
-            std::fs::copy(&src, ext.join(format!("{m}.c"))).with_context(|| src.display().to_string())?;
+            let file = format!("{m}.c");
+            let src = drivers.join(&file);
+            std::fs::copy(&src, ext.join(&file)).with_context(|| src.display().to_string())?;
             kbuild += &format!("obj-m += {m}.o\n");
         }
         std::fs::write(ext.join("Kbuild"), kbuild)?;
@@ -220,7 +230,7 @@ pub fn host_kernel() -> Result<Kernel> {
     let image = out.join("arch/arm64/boot/Image");
     let manifest = serde_json::json!({
         "linux": host_source()?,
-        "patches": patches(&kernel_dir().join("patches"))?.iter()
+        "patches": kernel_patches()?.iter()
             .map(|p| Ok(serde_json::json!({"path": p.strip_prefix(root())?.to_string_lossy(), "sha256": sha256(p)?})))
             .collect::<Result<Vec<_>>>()?,
         "image_sha256": sha256(&image)?,
@@ -229,7 +239,7 @@ pub fn host_kernel() -> Result<Kernel> {
     });
     std::fs::write(out.join("build-manifest.json"), serde_json::to_string_pretty(&manifest)? + "\n")?;
     println!("{}\n{}", image.display(), modroot.display());
-    Ok(Kernel { image, modroot, dtbs: out.join("arch/arm64/boot/dts") })
+    Ok(Kernel { image, modroot })
 }
 
 // ---------------------------------------------------------------- initramfs
@@ -409,26 +419,21 @@ fn modules(c: &mut Cpio, modroot: &Path) -> Result<()> {
 
 // ---------------------------------------------------------------- FIT
 
-/// The port's boot image (port.json boot.format).
-pub fn boot_image() -> Result<PathBuf> {
-    match port_str("boot/format")?.as_str() {
-        "fit" => fit(),
-        "android" => android_boot_image(),
-        f => bail!("port.json boot.format {f:?}: fit or android"),
-    }
-}
+/// The FIT's description, the same for every device: includes Image, initramfs.cpio.gz and board.dtb.
+const ITS: &str = "yocto/meta-mothership/recipes-bsp/boot-image/files/boot.its";
 
-fn check_size(out: &Path) -> Result<()> {
-    let size = std::fs::metadata(out)?.len();
-    let max = port_u64("boot/max_size")?;
-    ensure!(size <= max, "{}: {size} B exceeds the boot partition ({max} B, port.json boot.max_size)", out.display());
-    println!("{} {size} B sha256={}", out.display(), &sha256(out)?[..16]);
-    Ok(())
+/// Only a device that boots through u-boot (port.json boot.boots) gets its boot image from here.
+pub fn boots_uboot() -> Result<()> {
+    let name = port_name();
+    match port_str("boot/boots")?.as_str() {
+        "uboot" => Ok(()),
+        "el2" => bail!("{name} boots through its EL2 stage: ./build {name}-el2"),
+        b => bail!("{name}: port.json boot.boots {b:?}: uboot or el2"),
+    }
 }
 
 /// A FIT for u-boot (the nio's: boot_b, booted by u-boot in hyp_b).
 pub fn fit() -> Result<PathBuf> {
-    ensure!(port_str("boot/format")? == "fit", "{}: its boot image is not a FIT (cargo xtask boot-image)", port_name());
     let kernel = host_kernel()?;
     println!("modules for this kernel: {}", kernel.modroot.display());
     let initramfs = initramfs(&kernel.modroot)?;
@@ -436,102 +441,21 @@ pub fn fit() -> Result<PathBuf> {
     let stage = work.join("fit");
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage)?;
-    // the names the .its includes: Image, initramfs.cpio.gz and boot.dtb's name
     std::fs::copy(&kernel.image, stage.join("Image"))?;
     std::fs::copy(&initramfs, stage.join("initramfs.cpio.gz"))?;
     // the board DT (port.json boot.dts; the nio's: the display, audio, USB-C and video additions on top of
     // nio-el2.dts), with this phone's Bluetooth address in it (its /include/s still from the port's boot/)
-    let dts_rel = port_str("boot/dts")?;
-    let dts_name = Path::new(&dts_rel).file_name().context("boot.dts")?.to_string_lossy().into_owned();
-    let dts = with_bd_address(&std::fs::read_to_string(port().join(&dts_rel))?)?;
-    std::fs::write(stage.join(&dts_name), dts)?;
-    run_in(&stage, &["dtc", "-q", "-i", &port().join("boot").to_string_lossy(), "-I", "dts", "-O", "dtb", "-o", &port_str("boot/dtb")?, &dts_name])?;
-    let out = work.join(port_str("boot/image")?);
+    let dts = with_bd_address(&std::fs::read_to_string(port().join(port_str("boot/dts")?))?)?;
+    std::fs::write(stage.join("board.dts"), dts)?;
+    run_in(&stage, &["dtc", "-q", "-i", &port().join("boot").to_string_lossy(), "-I", "dts", "-O", "dtb", "-o", "board.dtb", "board.dts"])?;
     // dtc resolves /incbin/ next to the .its, so it goes beside the files
-    let its_rel = port_str("boot/its")?;
-    let its_name = Path::new(&its_rel).file_name().context("boot.its")?.to_string_lossy().into_owned();
-    std::fs::copy(port().join(&its_rel), stage.join(&its_name))?;
-    run_in(&stage, &["mkimage", "-q", "-f", &its_name, &out.to_string_lossy()])?;
-    check_size(&out)?;
+    std::fs::copy(root().join(ITS), stage.join("boot.its")).context(ITS)?;
+    let out = work.join(port_str("boot/image")?);
+    run_in(&stage, &["mkimage", "-q", "-f", "boot.its", &out.to_string_lossy()])?;
+    let (size, max) = (std::fs::metadata(&out)?.len(), port_u64("boot/max_size")?);
+    ensure!(size <= max, "{}: {size} B exceeds the boot partition ({max} B, port.json boot.max_size)", out.display());
+    println!("{} {size} B sha256={}", out.display(), &sha256(&out)?[..16]);
     Ok(out)
-}
-
-/// An Android boot image, header version 0 (what mkbootimg writes): the bootloader (ABL) loads the kernel, the
-/// ramdisk and the tags (the DTB, here appended to the gzip kernel as ABL takes it on the phones of that time) at
-/// base + offset and boots the kernel at EL1 with the image's command line plus its own androidboot.* settings.
-pub fn android_boot_image() -> Result<PathBuf> {
-    ensure!(port_u64("boot/header_version")? == 0, "port.json boot.header_version: only 0 is built");
-    let kernel = host_kernel()?;
-    let initramfs = std::fs::read(initramfs(&kernel.modroot)?)?;
-    let dtb_rel = port_str("boot/dtb")?;
-    let dtb = std::fs::read(kernel.dtbs.join(&dtb_rel)).with_context(|| format!("{dtb_rel}: not built by the kernel (port.json boot.dtb)"))?;
-    // Image.gz-dtb
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(&std::fs::read(&kernel.image)?)?;
-    let mut kimg = gz.finish()?;
-    kimg.extend(&dtb);
-    let cmdline = port_str("boot/cmdline")?;
-    let img = bootimg_v0(&kimg, &initramfs, &BootImgLayout {
-        base: port_u64("boot/base")? as u32,
-        kernel_offset: port_u64("boot/kernel_offset")? as u32,
-        ramdisk_offset: port_u64("boot/ramdisk_offset")? as u32,
-        tags_offset: port_u64("boot/tags_offset")? as u32,
-        page_size: port_u64("boot/page_size")? as u32,
-        cmdline: &cmdline,
-    })?;
-    let out = port_target().join("boot").join(port_str("boot/image")?);
-    std::fs::write(&out, img)?;
-    check_size(&out)?;
-    Ok(out)
-}
-
-pub struct BootImgLayout<'a> {
-    pub base: u32,
-    pub kernel_offset: u32,
-    pub ramdisk_offset: u32,
-    pub tags_offset: u32,
-    pub page_size: u32,
-    pub cmdline: &'a str,
-}
-
-/// boot_img_hdr_v0 (AOSP system/tools/mkbootimg) + kernel + ramdisk, each padded to the page size; no second stage.
-pub fn bootimg_v0(kernel: &[u8], ramdisk: &[u8], l: &BootImgLayout) -> Result<Vec<u8>> {
-    use sha1::Digest as _;
-    ensure!(l.cmdline.len() < 512 + 1024, "boot command line longer than 1535 bytes");
-    let mut h = Vec::with_capacity(l.page_size as usize);
-    let u32le = |h: &mut Vec<u8>, v: u32| h.extend(v.to_le_bytes());
-    h.extend(b"ANDROID!");
-    for v in [kernel.len() as u32, l.base + l.kernel_offset, ramdisk.len() as u32, l.base + l.ramdisk_offset, 0, 0, l.base + l.tags_offset,
-              l.page_size, 0, 0] {
-        u32le(&mut h, v);
-    }
-    h.extend([0u8; 16]); // name
-    let cmd = l.cmdline.as_bytes();
-    let (main, extra) = cmd.split_at(cmd.len().min(511));
-    let mut field = [0u8; 512];
-    field[..main.len()].copy_from_slice(main);
-    h.extend(field);
-    // id: SHA-1 over each part and its size (mkbootimg); the bootloader may compare it
-    let mut sha = sha1::Sha1::new();
-    for part in [kernel, ramdisk, &[]] {
-        sha.update(part);
-        sha.update((part.len() as u32).to_le_bytes());
-    }
-    let mut id = [0u8; 32];
-    id[..20].copy_from_slice(&sha.finalize());
-    h.extend(id);
-    let mut field = [0u8; 1024];
-    field[..extra.len()].copy_from_slice(extra);
-    h.extend(field);
-    let page = l.page_size as usize;
-    let pad = |v: &mut Vec<u8>| v.resize(v.len().div_ceil(page) * page, 0);
-    pad(&mut h);
-    let mut img = h;
-    img.extend(kernel);
-    pad(&mut img);
-    img.extend(ramdisk);
-    pad(&mut img);
-    Ok(img)
 }
 
 // ---------------------------------------------------------------- the port's root firmware
@@ -599,7 +523,7 @@ pub fn abl_dtb(args: &[String]) -> Result<PathBuf> {
     let diagnostic = args.iter().any(|a| a == "--diagnostic");
     let dtbo = args.iter().position(|a| a == "--dtbo").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     let work = port_target().join("host-kernel");
-    let tree = kernel_tree(&work, &host_source()?, &kernel_dir().join("patches"))?;
+    let tree = kernel_tree(&work, &host_source()?, &kernel_patches()?)?;
     let base = port_str("abl_dtb/variant").context("this port has no ABL-path board DTB")?;
     let variant = if diagnostic { format!("{base}-diagnostic") } else { base.clone() };
     let out = port_target().join(if diagnostic { "abl-dtb-diagnostic" } else { "abl-dtb" });
@@ -735,18 +659,18 @@ mod tests {
         assert!(check_fragment(cfg, frag).is_err());
     }
 
+    /// Every device says what boots it, and the FIT's template includes what fit() puts beside it
     #[test]
-    fn bootimg_header_v0() {
-        let l = BootImgLayout { base: 0, kernel_offset: 0x8000, ramdisk_offset: 0x100_0000, tags_offset: 0x100, page_size: 4096, cmdline: "console=tty0" };
-        let img = bootimg_v0(&[1; 5000], &[2; 10], &l).unwrap();
-        assert_eq!(&img[..8], b"ANDROID!");
-        let u = |o: usize| u32::from_le_bytes(img[o..o + 4].try_into().unwrap());
-        assert_eq!((u(8), u(12), u(16), u(20), u(32), u(36), u(40)), (5000, 0x8000, 10, 0x100_0000, 0x100, 4096, 0));
-        assert_eq!(&img[64..76], b"console=tty0");
-        // header page, two kernel pages, one ramdisk page
-        assert_eq!(img.len(), 4 * 4096);
-        assert_eq!(img[4096], 1);
-        assert_eq!(img[3 * 4096], 2);
+    fn the_boot_keys() {
+        for d in std::fs::read_dir(root().join("devices")).unwrap().flatten() {
+            let Ok(port) = std::fs::read_to_string(d.path().join("port.json")) else { continue };
+            let boot = &serde_json::from_str::<serde_json::Value>(&port).unwrap()["boot"];
+            assert!(["uboot", "el2"].contains(&boot["boots"].as_str().unwrap_or_default()), "{}: boot.boots", d.path().display());
+        }
+        let its = std::fs::read_to_string(root().join(ITS)).expect(ITS);
+        for f in ["Image", "board.dtb", "initramfs.cpio.gz"] {
+            assert!(its.contains(&format!("/incbin/(\"./{f}\")")) || its.contains(&format!("/incbin/(\"{f}\")")), "{ITS}: {f}");
+        }
     }
 
     #[test]

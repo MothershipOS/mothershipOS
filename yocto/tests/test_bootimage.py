@@ -1,5 +1,4 @@
-"""The el2 two-image nesting, on a synthetic boot image: python3 -m unittest discover yocto/tests"""
-import gzip
+"""The boot images, from made-up parts: python3 -m unittest discover yocto/tests"""
 import os
 import shutil
 import struct
@@ -9,8 +8,20 @@ import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../meta-mothership/lib"))
+TOP = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+sys.path.insert(0, TOP + "/yocto/meta-mothership/lib")
 from mothership import bootimage
+
+BOOT = {"page_size": 4096, "base": "0x0", "kernel_offset": "0x8000", "ramdisk_offset": "0x10000000", "tags_offset": "0x100", "cmdline": "a=b c,d quiet"}
+LOAD = {"kernel_base": 0x81c00000, "dtb_base": 0x84c00000, "initrd_base": 0xa0000000, "initrd_size": 0x3000000}
+
+
+def arm64_image(size):
+    """An arm64 Image's header: the magic and how much memory it takes"""
+    h = bytearray(64)
+    struct.pack_into("<I", h, 0x38, 0x644D5241)
+    struct.pack_into("<Q", h, 0x10, size)
+    return bytes(h)
 
 
 class Case(unittest.TestCase):
@@ -19,109 +30,89 @@ class Case(unittest.TestCase):
         self.addCleanup(t.cleanup)
         self.d = t.name
 
-    def put(self, path, data=b""):
+    def put(self, path, data, mode=0o644):
         p = "%s/%s" % (self.d, path)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "wb") as f:
-            f.write(data if isinstance(data, bytes) else data.encode())
+            f.write(data)
+        os.chmod(p, mode)
+        return p
 
-    def stage1(self, boot, ramdisk):
-        """A synthetic stage-1 Android image: a named kernel and a gzip-compressed ramdisk"""
-        return bootimage.android_v0(b"STAGE1-KERNEL+DTB", gzip.compress(ramdisk), boot)
+    def board(self):
+        for t in ("dtc", "fdtput", "fdtget"):
+            if not shutil.which(t):
+                self.skipTest("no " + t)
+        dts = b"/dts-v1/; / { #address-cells = <2>; #size-cells = <2>; reserved-memory { #address-cells = <2>; #size-cells = <2>; ranges; }; };"
+        return self.put("board.dtb", subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb"], input=dts, capture_output=True, check=True).stdout)
 
-    def placeholder_ramdisk(self):
-        """A valid newc archive carrying the four entries the nesting replaces (plus dirs)"""
-        for name in ("payload/Image", "payload/initrd", "payload/dtb", "bin/autolaunch"):
-            self.put("s1/" + name, "PLACEHOLDER:" + name)
-        self.put("s1/etc/keep", "untouched")
-        return bootimage.cpio(self.d + "/s1")
+    def get(self, *a):
+        return subprocess.run(["fdtget", *a], capture_output=True, text=True).stdout.strip()
 
-    BOOT = {"page_size": 2048, "base": "0x0", "kernel_offset": "0x8000",
-            "ramdisk_offset": "0x1000000", "tags_offset": "0x100", "cmdline": "stage1 console=tty0 ro"}
+    def test_android_image(self):
+        i = bootimage.android_v0(b"K" * 5000, b"R" * 10, BOOT, "x=y")
+        self.assertEqual((i[:8], len(i), struct.unpack_from("<4I", i, 8)), (b"ANDROID!", 4096 * 4, (5000, 0x8000, 10, 0x10000000)))
+        self.assertEqual((i[4096:4097], i[4096 * 3:4096 * 3 + 1], i[64:68]), (b"K", b"R", b"x=y\0"))
+        with self.assertRaises(AssertionError):
+            bootimage.android_v0(b"K", b"R", BOOT, "x" * 512)
 
-    def test_nest_replaces_the_four_entries(self):
-        stage1 = self.stage1(self.BOOT, self.placeholder_ramdisk())
-        image, initrd, dtb, auto = b"MSHIP-IMAGE", b"MSHIP-INITRD-DATA", b"STAGE2-DTB", b"AUTOLAUNCH-BIN"
-        # identity compressor keeps the test off zstd; android_v0 embeds the ramdisk verbatim
-        out = bootimage.nest(stage1, image, initrd, dtb, auto, compress=lambda b: b)
+    def test_cpio(self):
+        self.put("r/init", b"x", 0o755)
+        self.put("r/data", b"y", 0o640)
+        os.symlink("init", self.d + "/r/l")
+        out = subprocess.run(["cpio", "-tvn", "--quiet"], input=bootimage.cpio(self.d + "/r"), capture_output=True, check=True).stdout.decode()
+        rows = [l.split() for l in out.splitlines()]
+        self.assertEqual([(r[0], r[2], r[3]) for r in rows], [("-rw-r--r--", "0", "0"), ("-rwxr-xr-x", "0", "0"), ("lrwxrwxrwx", "0", "0")])
 
-        self.assertEqual(out[:8], b"ANDROID!")
-        p = bootimage.parse_android_boot(out)
-        # stage-1's kernel, cmdline and load addresses are kept verbatim
-        self.assertEqual(p["kernel"], b"STAGE1-KERNEL+DTB")
-        self.assertEqual(p["cmdline"], "stage1 console=tty0 ro")
-        self.assertEqual((p["page_size"], p["kernel_addr"], p["ramdisk_addr"], p["tags_addr"]),
-                         (2048, 0x8000, 0x1000000, 0x100))
-        # exactly the four payload entries swapped; everything else survives
-        entries = bootimage.cpio_entries(p["ramdisk"])
-        self.assertEqual(entries["payload/Image"], image)
-        self.assertEqual(entries["payload/initrd"], initrd)
-        self.assertEqual(entries["payload/dtb"], dtb)
-        self.assertEqual(entries["bin/autolaunch"], auto)
-        self.assertEqual(entries["etc/keep"], b"untouched")
+    def test_command_line_in_the_device_tree(self):
+        p = self.board()
+        bootimage.edit_dtb(p, "a=b c,d quiet")
+        self.assertEqual(self.get(p, "/chosen", "bootargs"), "a=b c,d quiet")
+        self.assertEqual(self.get("-l", p, "/reserved-memory"), "")
+        with open(p, "rb") as f:
+            before = f.read()
+        bootimage.edit_dtb(p)
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), before)
 
-    def test_nest_output_is_a_valid_android_image(self):
-        stage1 = self.stage1(self.BOOT, self.placeholder_ramdisk())
-        out = bootimage.nest(stage1, b"I", b"R", b"D", b"A", compress=lambda b: b)
-        # the header's sizes match what the parser slices back out (self-consistent image)
-        ksize, _, rsize = struct.unpack_from("<3I", out, 8)
-        p = bootimage.parse_android_boot(out)
-        self.assertEqual((ksize, rsize), (len(p["kernel"]), len(p["ramdisk"])))
-        self.assertEqual(len(out) % p["page_size"], 0)
+    def test_el2_image(self):
+        if not shutil.which("zstd"):
+            self.skipTest("no zstd")
+        dtb, initrd = self.board(), bootimage.log_handoff() + b"INITRAMFS"
+        self.put("root/bin/autolaunch", b"A", 0o755)
+        kernel = arm64_image(0x2A00000)
+        i = bootimage.el2_image(self.d + "/root", kernel, initrd, dtb, b"STAGE1", "s=1", BOOT, LOAD)
+        ksize, kaddr, rsize, raddr = struct.unpack_from("<4I", i, 8)
+        self.assertEqual((kaddr, raddr, i[64:68], i[4096:4096 + ksize]), (0x8000, 0x10000000, b"s=1\0", b"STAGE1"))
+        os.makedirs(self.d + "/out")
+        raw = subprocess.run(["zstd", "-dqc"], input=i[8192:8192 + rsize], capture_output=True, check=True).stdout
+        subprocess.run(["cpio", "-idm", "--quiet"], input=raw, cwd=self.d + "/out", check=True)
+        for name, data in (("payload/Image", kernel), ("payload/initrd", initrd), ("bin/autolaunch", b"A")):
+            with open(self.d + "/out/" + name, "rb") as f:
+                self.assertEqual(f.read(), data, name)
+        p = self.d + "/out/payload/dtb"
+        self.assertEqual(self.get(p, "/chosen", "bootargs"), BOOT["cmdline"])
+        self.assertEqual(self.get("-t", "x", p, "/reserved-memory/memory@a0000000", "reg"), "0 a0000000 0 3000000")
+        self.assertEqual([self.get("-t", "x", p, "/chosen", "linux,initrd-" + e) for e in ("start", "end")], ["a0000000", "%x" % (0xa0000000 + len(initrd))])
 
-    def test_gzip_ramdisk_is_accepted(self):
-        stage1 = self.stage1(self.BOOT, self.placeholder_ramdisk())
-        out = bootimage.nest(stage1, b"I", b"R", b"D", b"A", compress=lambda b: gzip.compress(b))
-        entries = bootimage.cpio_entries(gzip.decompress(bootimage.parse_android_boot(out)["ramdisk"]))
-        self.assertEqual((entries["payload/Image"], entries["bin/autolaunch"]), (b"I", b"A"))
+    def test_el2_image_overlaps(self):
+        make = lambda image, initrd: bootimage.el2_image(self.d, image, initrd, None, b"", "", BOOT, LOAD)
+        with self.assertRaisesRegex(ValueError, "over the device tree"):
+            make(arm64_image(0x3000001), b"")
+        with self.assertRaisesRegex(ValueError, "over its window"):
+            make(arm64_image(0x1000), bytes(0x3000001))
+        with self.assertRaisesRegex(ValueError, "not an arm64 Image"):
+            make(bytes(64), b"")
 
-    def test_missing_placeholder_is_an_error(self):
-        # a stage-1 whose ramdisk lacks bin/autolaunch must fail loudly, never ship an empty entry
-        for name in ("payload/Image", "payload/initrd", "payload/dtb"):
-            self.put("bad/" + name, "x")
-        bad = self.stage1(self.BOOT, bootimage.cpio(self.d + "/bad"))
-        with self.assertRaises(ValueError):
-            bootimage.nest(bad, b"I", b"R", b"D", b"A", compress=lambda b: b)
+    def test_log_handoff(self):
+        h = bootimage.log_handoff()
+        self.assertEqual((h[0x80:0x87], len(h) % 512), (b"MSLOG1 ", 0))
+        self.assertEqual(subprocess.run(["cpio", "-t", "--quiet"], input=h, capture_output=True, check=True).stdout, b"stage1-handoff\n")
 
-    def test_cpio_replace_reports_unknown_names(self):
-        raw = self.placeholder_ramdisk()
-        with self.assertRaises(ValueError):
-            bootimage.cpio_replace(raw, {"no/such/entry": b"x"})
-
-    def test_parse_android_boot_rejects_non_android(self):
-        with self.assertRaises(ValueError):
-            bootimage.parse_android_boot(b"NOPE" + bytes(100))
-
-    def test_dtb_payload_edits(self):
-        if not shutil.which("dtc") or not shutil.which("fdtput"):
-            self.skipTest("no dtc/fdtput")
-        dts = b"/dts-v1/; / { #address-cells = <2>; #size-cells = <2>; chosen { }; };"
-        blob = subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb"], input=dts, capture_output=True, check=True).stdout
-        out = bootimage.dtb_payload_edits(blob, "0xa0000000", "0x3000000",
-                                          [{"name": "removed", "addr": "0x88f00000", "size": "0x1c00000"}], 0x1000)
-        txt = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts"], input=out, capture_output=True, check=True).stdout.decode()
-        self.assertIn("memory@a0000000", txt)        # the mappable payload window
-        self.assertIn("removed@88f00000", txt)       # a no-map reserved region
-        self.assertIn("no-map", txt)
-        self.assertIn("linux,initrd-start", txt)
-        self.assertIn("linux,initrd-end", txt)
-        # /reserved-memory must carry the cells + ranges, else its reg wouldn't parse (fdtput -p omits them)
-        self.assertIn("#address-cells = <0x02>", txt)
-        self.assertIn("#size-cells = <0x02>", txt)
-        self.assertRegex(txt, r"reserved-memory\s*{[^}]*ranges;")
-
-    def _arm64_image(self, image_size):
-        # a minimal arm64 Image header: magic 0x644d5241 at 0x38, image_size (u64) at 0x10
-        h = bytearray(64)
-        struct.pack_into("<I", h, 0x38, 0x644D5241)
-        struct.pack_into("<Q", h, 0x10, image_size)
-        return bytes(h)
-
-    def test_arm64_image_size(self):
-        self.assertEqual(bootimage.arm64_image_size(self._arm64_image(0x2A40000)), 0x2A40000)
-        self.assertEqual(bootimage.arm64_image_size(self._arm64_image(0)), 0)       # unset is allowed
-        with self.assertRaises(ValueError):
-            bootimage.arm64_image_size(b"not an Image" + bytes(64))
+    def test_contract(self):
+        load = bootimage.el2_layout(TOP)
+        self.assertEqual(sorted(load), sorted(LOAD))
+        for k, v in load.items():
+            self.assertEqual(v % 0x1000, 0, k)
 
 
 if __name__ == "__main__":
