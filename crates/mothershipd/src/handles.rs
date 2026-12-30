@@ -1,6 +1,6 @@
 //! The handle registry: every handle the device services publish (mship_core::handle, /run/mothership/handles) and
 //! mothershipd's own (the screen, the buttons, the external display, the GPU), grouped into what the
-//! user assigns. Re-read every policy tick; a change is published on the `handles` topic.
+//! user assigns. Re-read when a service writes its file or ends (events.rs); a change is published on the `handles` topic.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -22,17 +22,22 @@ fn builtins() -> Vec<Handle> {
         Handle::new("display-power:panel0", "mship.display-power", "Screen power", "video-display-symbolic", Direction::Out, "display").while_shown(),
         Handle::new("touch:panel0", "mship.touch", "Touchscreen", "input-touchpad-symbolic", Direction::In, "display")
             .while_shown()
-            .caps(json!({"width": w, "height": h, "max_contacts": 10})),
+            .version("1.1")
+            .caps(json!({"width": w, "height": h, "max_contacts": 10, "wake_gestures": mship_core::gesture::offered()})),
         Handle::new("keys:power", "mship.keys", "Power key", "system-shutdown-symbolic", Direction::In, "display")
             .while_shown()
             .caps(json!({"keys": [116, 143]})),
         Handle::new("keys:volume", "mship.keys", "Volume buttons", "audio-volume-high-symbolic", Direction::In, "buttons")
             .while_shown()
             .caps(json!({"keys": [114, 115]})),
-        Handle::new("display:dp0", "mship.display", "External display (USB-C)", "video-joined-displays-symbolic", Direction::Out, "display-ext"),
+        Handle::new("display:dp0", "mship.display", "External display (USB-C)", "video-joined-displays-symbolic", Direction::Out, "display-ext").needs_guest(),
         Handle::new("gpu:0", "mship.gpu", "GPU", "video-display-symbolic", Direction::Both, "").every_vm(None)
-            .caps(json!({"context_types": ["drm", "cross-domain", "virgl", "gfxstream-gles", "gfxstream-composer"]})),
+            .caps(json!({"context_types": ["drm", "cross-domain", "virgl"]})),
+        crate::alarm::handle(),
     ]
+    .into_iter()
+    .map(|h| h.by_port(mship_core::device::conf()))
+    .collect()
 }
 
 #[derive(Default)]
@@ -70,7 +75,11 @@ fn groups(handles: &[HandleInfo]) -> Vec<GroupInfo> {
                 label: main.label.clone(),
                 icon: main.icon.clone(),
                 lend: main.lend,
-                summary: main.summary(),
+                needs_guest: hs.iter().any(|h| h.needs_guest),
+                summary: match hs.iter().filter_map(|h| h.wake.as_ref()).find(|w| !w.works) {
+                    Some(w) => format!("{} · can't wake the sleeping phone: {}", main.summary(), w.why),
+                    None => main.summary(),
+                },
                 handles: hs.iter().map(|h| h.id.clone()).collect(),
                 present: hs.iter().any(|h| h.present),
             }
@@ -81,6 +90,12 @@ fn groups(handles: &[HandleInfo]) -> Vec<GroupInfo> {
 }
 
 impl Registry {
+    #[cfg(test)]
+    pub fn of(handles: Vec<Handle>) -> Self {
+        let handles: Vec<HandleInfo> = handles.into_iter().map(|h| HandleInfo { service: "test".into(), handle: h }).collect();
+        Self { list: Mutex::new(HandleList { groups: groups(&handles), handles }), pids: Mutex::default() }
+    }
+
     /// Read the published handles again.
     pub fn refresh(&self) -> Changes {
         let mut handles: Vec<HandleInfo> = builtins().into_iter().map(|h| HandleInfo { service: SELF.into(), handle: h }).collect();
@@ -104,6 +119,11 @@ impl Registry {
         let list = *l != new;
         *l = new;
         Changes { list, started }
+    }
+
+    /// The publishing services' processes.
+    pub fn pids(&self) -> std::collections::BTreeSet<i32> {
+        self.pids.lock().unwrap().values().map(|p| *p as i32).collect()
     }
 
     /// The services whose handles make up a group.

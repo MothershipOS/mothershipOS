@@ -57,6 +57,9 @@ struct Held<'a> {
 }
 
 impl Ctx for Held<'_> {
+    fn ported(&self, id: &str) -> bool {
+        self.ctx.ported(id)
+    }
     fn handles(&self, class: &str) -> Vec<Value> {
         self.ctx.handles(class)
     }
@@ -81,6 +84,9 @@ impl Ctx for Held<'_> {
     fn holder(&mut self, group: &str) -> Result<String, String> {
         self.ctx.holder(group)
     }
+    fn state(&mut self, group: &str) -> Result<mship_core::handle::Report, String> {
+        self.ctx.state(group)
+    }
     fn host_default(&mut self, group: &str) -> Result<String, String> {
         self.ctx.host_default(group)
     }
@@ -89,6 +95,9 @@ impl Ctx for Held<'_> {
     }
     fn kill_vm(&mut self) -> Result<(), String> {
         self.ctx.kill_vm()
+    }
+    fn kill_launcher(&mut self) -> Result<(), String> {
+        self.ctx.kill_launcher()
     }
     fn start_vm(&mut self) -> Result<(), String> {
         self.ctx.start_vm()
@@ -199,7 +208,9 @@ fn restarted(ctx: &mut dyn Ctx, group: Option<&str>, services: &[String], cases:
         let t = Instant::now();
         let e = loop {
             match proof(ctx, cases, &held) {
-                Outcome::Fail { .. } if t.elapsed() < BACK => std::thread::sleep(Duration::from_secs(1)),
+                // (not offered: the service hasn't said yet what there is)
+                Outcome::Fail { .. } | Outcome::NotHere { .. } if t.elapsed() < BACK => std::thread::sleep(Duration::from_secs(1)),
+                Outcome::NotHere { why } => return Err(fail(format!("{} s after mship-{} restarted: {why}; it was there before", t.elapsed().as_secs(), services.join(", mship-")), HOLD)),
                 o => break step(&format!("{} s after mship-{} restarted", t.elapsed().as_secs(), services.join(", mship-")), o)?,
             }
         };
@@ -223,6 +234,9 @@ struct Target {
     absent: Option<String>,
 }
 
+/// How often a VM is killed and started: what goes wrong between an end and a start does so only now and then.
+const KILLS: usize = 20;
+
 /// Everything lent, the VM's process killed: each group back with the host; the VM started again: each group lent
 /// again on its own (assigned groups are), with data.
 fn killed(ctx: &mut dyn Ctx, targets: &[Target]) -> Vec<Outcome> {
@@ -244,10 +258,24 @@ fn killed(ctx: &mut dyn Ctx, targets: &[Target]) -> Vec<Outcome> {
             out[*i] = step("after the VM was killed", o).err();
         }
     }
-    if let Err(e) = ctx.start_vm() {
-        return whole(out, format!("the VM didn't start again after it was killed: {e}"), "the VM's qemu.log and kernel.log");
+    for n in 1..=KILLS {
+        if let Err(e) = ctx.start_vm() {
+            return whole(out, format!("the VM didn't start again after it was killed (time {n} of {KILLS}): {e}"), "journalctl -u mothershipd; the VM's qemu.log and kernel.log");
+        }
+        // now its launcher, which then can't clean up, now its crosvm
+        if n < KILLS && let Err(e) = if n % 2 == 1 { ctx.kill_launcher() } else { ctx.kill_vm() } {
+            return whole(out, format!("the VM couldn't be killed (time {} of {KILLS}): {e}", n + 1), "crosvm, mship-launch");
+        }
     }
     let held: Vec<String> = groups.iter().map(|g| g.1.clone()).collect();
+    // the screen is lent once the VM shows its first picture: an OS draws by itself, this guest when it is told
+    if held.iter().any(|g| g == "display")
+        && let Err(o) = crate::classes::display::first_picture(ctx)
+    {
+        for (i, _) in groups.iter().filter(|(_, g)| g == "display") {
+            out[*i] = step("the VM started again", o.clone()).err();
+        }
+    }
     let t = Instant::now();
     for (i, target) in targets.iter().enumerate().filter(|(i, _)| out[*i].is_none()).collect::<Vec<_>>() {
         let r = (|| {
@@ -404,7 +432,7 @@ pub fn jobs(l: &HandleList, monitor: bool) -> Vec<Job> {
             level: Level::Lifecycle,
             rows,
             own: false,
-            limit: Duration::from_secs(120 + 20 * n),
+            limit: Duration::from_secs(120 + 20 * n + 10 * KILLS as u64),
             run: Box::new(move |ctx| {
                 let t: Vec<Target> = targets.iter().zip(&away).map(|((c, g), a)| Target {
                     group: (!g.is_empty()).then(|| g.clone()),
@@ -530,6 +558,13 @@ mod tests {
         let mut p = phone("");
         assert!(matches!(restarted(&mut p, Some("wire"), &s, &cases()), Outcome::Pass { .. }));
         assert_eq!((p.restarts, p.attaches), (1, 1), "the proof must run on the attachment from before the restart");
+        // the service publishes again a moment after its restart
+        static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let late = [Case { name: "n", what: "w", level: Level::Data, run: |_| match ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            1 => Outcome::NotHere { why: "not offered".into() },
+            _ => Outcome::Pass { evidence: "there".into() },
+        } }];
+        assert!(matches!(restarted(&mut phone(""), Some("wire"), &s, &late), Outcome::Pass { .. }));
     }
 
     #[test]
@@ -563,7 +598,7 @@ mod tests {
         let h = |id: &str, contract: &str, group: &str| Handle::new(id, contract, "l", "", Direction::Both, group);
         let info = |service: &str, handle: Handle| HandleInfo { service: service.into(), handle };
         let g = |name: &str, handles: &[&str]| GroupInfo {
-            name: name.into(), label: name.into(), icon: String::new(), lend: Lend::WhileRunning, summary: String::new(),
+            name: name.into(), label: name.into(), icon: String::new(), lend: Lend::WhileRunning, needs_guest: false, summary: String::new(),
             handles: handles.iter().map(|s| s.to_string()).collect(), present: true,
         };
         let l = HandleList {

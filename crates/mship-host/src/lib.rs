@@ -12,22 +12,28 @@ pub mod vm;
 pub mod vmnet;
 pub mod wifi;
 
-use mship_core::status::{GuardState, HostStatus, SshSummary};
+use mship_core::status::{GuardState, HostStatus, SshSummary, WifiStatus};
+
+/// The part of the host status that other programs (NetworkManager, systemd) are asked for.
+#[derive(Debug, Clone)]
+pub struct Network {
+    pub wifi: WifiStatus,
+    pub ssh: SshSummary,
+}
+
+pub fn network() -> Network {
+    let wifi = wifi::status();
+    Network { ssh: ssh::summary(wifi.ip.as_deref()), wifi }
+}
 
 /// The home screen's summary.
-pub fn host_status(guard: Option<&GuardState>) -> HostStatus {
-    let ssh = ssh::status();
+pub fn host_status(net: Network, guard: Option<&GuardState>) -> HostStatus {
     HostStatus {
-        wifi: wifi::status(),
+        wifi: net.wifi,
         owners: wifi::owners(),
         cpu: cpu::status(guard),
         brightness: power::brightness(),
         battery: power::battery_status(),
-        ssh: SshSummary {
-            enabled: ssh.conf.enabled,
-            active: ssh.active,
-            listen: ssh.conf.listen.clone(),
-            addresses: ssh.addresses,
-        },
+        ssh: net.ssh,
     }
 }

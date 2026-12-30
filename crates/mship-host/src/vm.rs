@@ -2,12 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use mship_core::vmm;
+use mship_core::{crosvm, vmm};
 
-use crate::util::{Result, alive, fail, load_value, run, sleep_s};
+use crate::util::{Result, alive, fail, load_value, sleep_s};
 
-pub const VMS: &str = "/var/lib/mothership/vms";
-const CROSVM: &str = "/opt/mship-gpu/bin/crosvm";
+pub use mship_core::vmdata::VMS;
 
 /// A VM directory under /var/lib/mothership/vms (by name or path).
 pub fn vm_dir(vm: &str) -> Result<PathBuf> {
@@ -29,6 +28,16 @@ pub fn names() -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     v.sort();
+    v
+}
+
+/// Every VM's folder, also a broken one's without a vm.json: what the user sees, and can remove.
+pub fn all() -> Vec<String> {
+    let mut v = names();
+    v.extend(std::fs::read_dir(VMS).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok()).filter(|n| mship_core::vmdata::valid(n)));
+    v.sort();
+    v.dedup();
     v
 }
 
@@ -94,46 +103,35 @@ pub fn stop(d: &Path) -> Result<Stopped> {
     let Some(pid) = pid(d) else { return end(d, Stopped::Clean) }; // at most a crosvm left behind
     let conf = load_value(d.join("vm.json")).unwrap_or_default();
     let platform = conf["platform"]["id"].as_str().unwrap_or("cuttlefish-arm64");
-    let clean = if platform.starts_with("cuttlefish") { ask_android(d, &conf, pid) } else { ask_linux(d, pid) };
+    let clean = if platform.starts_with("cuttlefish") { ask_android(d, pid) } else { ask_linux(d, pid) };
     if clean {
         return end(d, Stopped::Clean);
     }
-    crosvm("stop", d);
+    let _ = crosvm::stop(&socket(d));
     gone(pid, 10);
     end(d, Stopped::Unplugged)
 }
 
-fn socket(d: &Path) -> String {
-    d.join("crosvm.sock").to_string_lossy().into_owned()
-}
-
-fn crosvm(cmd: &str, d: &Path) -> bool {
-    run("timeout", &["10", CROSVM, cmd, &socket(d)]).ok()
+/// Its crosvm's control socket (mship_core::crosvm).
+pub fn socket(d: &Path) -> PathBuf {
+    d.join("crosvm.sock")
 }
 
 /// Linux guests: their power button (the guest's power key).
 fn ask_linux(d: &Path, pid: i32) -> bool {
-    crosvm("powerbtn", d) && gone(pid, 60)
+    crosvm::power_button(&socket(d)).is_ok() && gone(pid, 60)
 }
 
 /// Android: its battery reads empty and off the charger, so it shuts down by itself, in order and without asking
 /// (BatteryService: ACTION_REQUEST_SHUTDOWN). Needs nothing from the guest but its battery (crosvm's goldfish battery,
-/// the health HAL): no adb key it trusts, nothing on its screen. The faked battery wins over the phone's live one.
-/// Without that battery (another crosvm): over adb.
-fn ask_android(d: &Path, conf: &serde_json::Value, pid: i32) -> bool {
-    let empty = run("timeout", &["10", CROSVM, "battery", "goldfish", "set_fake_bat_config", "0", &socket(d)]);
-    if empty.ok() && gone(pid, 60) {
+/// the health HAL): nothing on its screen. The faked battery wins over the phone's live one.
+fn ask_android(d: &Path, pid: i32) -> bool {
+    let empty = crosvm::fake_battery(&socket(d), 0);
+    if empty.is_ok() && gone(pid, 60) {
         return true;
     }
-    eprintln!("{}: did not shut down on an empty battery, trying adb {}", d.display(), empty.stderr.trim());
-    let serial = format!("vsock:{}:5555", conf["cid"].as_u64().unwrap_or(3));
-    run("timeout", &["10", "adb", "connect", &serial]);
-    let asked = run("timeout", &["15", "adb", "-s", &serial, "shell", "reboot", "-p"]);
-    let refused = ["offline", "not found", "unauthorized", "adb: "].iter().any(|e| asked.stderr.contains(e)) || asked.code == 127;
-    if refused {
-        eprintln!("{}: no shutdown over adb: {}", d.display(), asked.stderr.trim());
-    }
-    !refused && gone(pid, 60)
+    eprintln!("{}: did not shut down on an empty battery {}", d.display(), empty.err().map(|e| e.to_string()).unwrap_or_default());
+    false
 }
 
 /// The launcher and crosvm gone for certain, whatever the guest did: the launcher asked first (its cleanup ends

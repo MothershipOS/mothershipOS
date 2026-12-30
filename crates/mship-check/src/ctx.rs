@@ -35,10 +35,6 @@ impl Vm {
         let slots = m.data.get("slots").and_then(Value::as_object);
         slots.into_iter().flat_map(|s| s.values()).filter_map(|s| s["contract"].as_str()).map(String::from).collect()
     }
-
-    pub fn platform(&self) -> &str {
-        self.manifest.as_ref().map_or("", |m| m.platform().0)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -93,7 +89,7 @@ struct User {
 }
 
 /// The device services asked for their status.
-const ASKED: &[&str] = &["modem", "gnss", "camera", "sensors", "fingerprint"];
+const ASKED: &[&str] = &["modem", "gnss", "camera", "sensors", "fingerprint", "nfc"];
 
 impl Ctx {
     pub fn live() -> Self {
@@ -203,12 +199,15 @@ impl Ctx {
             For::Every => vec![],
             For::Slot(contract) => ids(&|v| v.contracts().contains(*contract)),
             For::Given(groups) => ids(&|v| groups.iter().any(|g| v.groups.contains(*g))),
-            For::Platform(p) => ids(&|v| v.platform() == *p),
         }
     }
 
     pub fn uid(&self) -> Option<u32> {
         self.user.as_ref().map(|u| u.uid)
+    }
+
+    pub fn gid(&self) -> Option<u32> {
+        self.user.as_ref().map(|u| u.gid)
     }
 
     pub fn in_group(&self, g: &str) -> bool {

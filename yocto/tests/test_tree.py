@@ -50,6 +50,12 @@ class Case(unittest.TestCase):
             self.assertIn(want, r)
         self.assertEqual(len(r.splitlines()), 4, r)
 
+    def test_a_service_of_something_put_on_later(self):
+        self.put("system/usr/lib/systemd/system/t.service", "[Unit]\nConditionPathExists=/var/lib/t\n[Service]\nExecStart=/var/lib/t --restore\n")
+        self.assertEqual(T.units(self.tree()), [])
+        self.put("system/usr/lib/systemd/system/t.service", "[Unit]\nConditionPathExists=/var/lib/u\n[Service]\nExecStart=/var/lib/t\n")
+        self.assertEqual(len(T.units(self.tree())), 1)
+
     def test_scripts(self):
         self.put("system/bin/sh")
         self.put("system/usr/bin/cut")
@@ -92,6 +98,8 @@ class Case(unittest.TestCase):
         self.put("port/etc/mothership/device.json", json.dumps(bad))
         self.assertEqual(len(T.port_answers(self.tree())), 4)
         self.assertEqual(len(T.port_answers(self.tree(), {"location", "wifi"})), 2)
+        self.put("port/etc/mothership/device.json", json.dumps(dict(good, data={"wifi/mac": "its address", "/abs": "x", "mship-images/state": "x", "a": ""})))
+        self.assertEqual([p.split(":")[1] for p in T.port_answers(self.tree())], [" data./abs", " data.mship-images/state", " data.a"])
         self.put("port/etc/mothership/device.json", "{,}")
         self.assertIn("not JSON", T.port_answers(self.tree())[0])
 
@@ -104,6 +112,13 @@ class Case(unittest.TestCase):
         self.assertEqual([sorted(x) for x in H.split(gone, H.names("a:*,k:0"))], [["g:0"], ["a:0", "k:0"]])
         self.assertEqual(H.split(gone, ["*"])[0], {})
         self.assertEqual(len(H.mistakes(need, {"zz:0": {}}, ["a:*", "mic"])), 2)
+
+    def test_what_wakes_it_is_said(self):
+        need = {"w:0": {"hardware": "wifi", "wake": "network"}, "k:0": {"wake": "key"}, "m:0": {"hardware": "cellular", "wake": "call"}}
+        ask = lambda wake: H.unsaid(need, {"wifi": True, "cellular": "none"}, wake)
+        self.assertEqual(ask({"network": "not shown yet", "key": True}), [])  # a phone without a modem needn't say
+        for bad in ({"key": True}, {"network": " ", "key": True}, {"network": False, "key": True}, {"network": True, "key": True, "keys": True}):
+            self.assertEqual(len(ask(bad)), 1, bad)
 
     def test_handles_are_proven(self):
         class Kernel:
@@ -132,28 +147,26 @@ class Case(unittest.TestCase):
         self.assertEqual(r(row("host", c="b", level="host"), row("data", c="b"), h=["b:0"]), {})
 
     def test_known_gaps(self):
-        """A device's list lets handles be missing; it may name no other, and none the phone has"""
+        """What device.json gives a reason for may be missing; no answer, or a bare no, stops the build"""
         self.put("handles.json", json.dumps({"a:0": {"contract": "mship.a", "hardware": "audio"}, "t:0": {"contract": "mship.t"}}))
         self.put("devices/p/port.json", '{"soc": "S1"}')
         self.put("devices/p/handles.json", '{"t:0": {"driver": "x"}}')
-        self.put("devices/p/rootfs/etc/mothership/device.json", '{"hardware": {}}')
 
-        def check(gaps, what="check"):
-            self.put("devices/p/yocto/known-gaps.json", json.dumps({"handles": gaps}))
+        def check(hardware, what="check"):
+            self.put("devices/p/rootfs/etc/mothership/device.json", json.dumps({"hardware": hardware}))
             r = subprocess.run([sys.executable, "-B", H.__file__, what, self.d, "p"], capture_output=True, text=True,
                                env={k: v for k, v in os.environ.items() if not k.startswith("MSHIP_")})
             return r.returncode, r.stderr
-        self.assertEqual(check({})[0], 1)
-        self.assertEqual(check({"a:0": "no sound yet"}), (0, ""))
-        self.assertIn("a:0: no sound yet", check({"a:0": "no sound yet"}, "warn")[1])
-        self.assertIn("t:0: no longer missing", check({"a:0": "x", "t:0": "x"})[1])
-        self.assertIn("zz is no handle", check({"a:0": "x", "zz": "x"})[1])
+        for bad in ({}, {"audio": False}, {"audio": " "}, {"audio": True}):  # the last: nothing provides it
+            self.assertEqual(check(bad)[0], 1, bad)
+        self.assertEqual(check({"audio": "no sound yet"}), (0, ""))
+        self.assertIn("a:0: no sound yet", check({"audio": "no sound yet"}, "warn")[1])
 
     def test_stamps(self):
         its = "yocto/meta-mothership/recipes-bsp/boot-image/files/boot.its"
         for f in ("kernel/sources.lock.json", "kernel/README.md", "crates/x/src/a.rs", "crates/mship-dev/src/a.rs", "crates/mship-init/m.rs", its,
                   "devices/p/boot/a.dts", "devices/p/boot/bd-address", "devices/p/kernel/patches/1.patch", "devices/q/kernel/patches/1.patch", "devices/p/kernel-work/huge.c",
-                  "devices/p/rootfs/etc/x", "devices/q/rootfs/etc/x", "el2/s2-EL2/a.c", "el2/s2-EL2/README.md", "el2/s2-EL2/.git", "el2-contract.json", "Cargo.lock", "README.md"):
+                  "devices/p/rootfs/etc/x", "devices/q/rootfs/etc/x", "el2/s2-EL2/a.c", "el2/s2-EL2/README.md", "el2/s2-EL2/.git", "el2-contract.json", "Cargo.lock", "host-layout.json", "README.md"):
             self.put(f, f)
         self.put("devices/p/port.json", '{"soc": "S1"}')
         self.put("devices/q/port.json", '{"soc": "S2"}')
@@ -162,7 +175,7 @@ class Case(unittest.TestCase):
         shared = ["crates/mship-init/m.rs", "kernel/sources.lock.json", its]
         self.assertEqual(H.boot_inputs(self.d, "p"), sorted(shared + ["devices/p/boot/a.dts", "devices/p/kernel/patches/1.patch", "devices/p/port.json"]))
         self.assertEqual(H.boot_inputs(self.d, "q"), sorted(shared + ["devices/q/kernel/patches/1.patch", "devices/q/port.json", "el2-contract.json", "el2/s2-EL2/a.c"]))
-        self.assertEqual(H.inputs(self.d, "p", H.SYSTEM), ["Cargo.lock", "crates/mship-init/m.rs", "crates/x/src/a.rs", "devices/p/rootfs/etc/x"])
+        self.assertEqual(H.inputs(self.d, "p", H.SYSTEM), ["Cargo.lock", "crates/mship-init/m.rs", "crates/x/src/a.rs", "devices/p/rootfs/etc/x", "host-layout.json"])
         p, q, both = [("p", "boot")], [("q", "boot")], [("p", "boot"), ("q", "boot")]
         for f, changed in (("kernel/README.md", []), ("devices/q/rootfs/etc/x", [("q", "system")]), ("crates/mship-dev/src/a.rs", []), ("devices/p/boot/a.dts", p),
                            ("crates/x/src/a.rs", [("p", "system"), ("q", "system")]), ("devices/q/kernel/patches/1.patch", q), ("el2/s2-EL2/a.c", q), ("el2/s2-EL2/README.md", []),
@@ -185,21 +198,86 @@ class Case(unittest.TestCase):
         top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
         need = H.load(top + "/handles.json")
         for c in os.listdir(top + "/docs/contracts") if os.path.isdir(top + "/docs/contracts") else []:
-            # power: the VMs' votes, no part of the phone
+            # power: what the VMs and mothershipd agree on, no part of the phone
             if c.startswith("mship.") and c != "mship.power-1.md":
                 self.assertIn(c.rsplit("-", 1)[0], {r["contract"] for r in need.values()})
         for d in os.listdir(top + "/devices"):
             if os.path.exists("%s/devices/%s/port.json" % (top, d)):
-                gaps = H.load_optional("%s/devices/%s/yocto/known-gaps.json" % (top, d)).get("handles", {})
-                self.assertEqual(H.mistakes(need, H.load("%s/devices/%s/handles.json" % (top, d)), [], gaps), [])
+                dev, etc = "%s/devices/%s" % (top, d), "%s/devices/%s/rootfs/etc/mothership/" % (top, d)
+                provided, hardware = H.load(dev + "/handles.json"), H.load(etc + "device.json")["hardware"]
+                self.assertEqual(H.mistakes(need, provided, []), [])
+                self.assertEqual(H.unsaid(need, hardware, H.load(etc + "device.json").get("wake", {})), [], d)
+                gone = H.missing(need, provided, hardware, lambda n: os.path.exists(etc + n))
+                self.assertEqual(set(gone), set(H.known(need, hardware)), d)
+                self.assertNotIn("handles", H.load_optional(dev + "/yocto/known-gaps.json"))
+
+    LAYOUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../host-layout.json")
+
+    def layout(self):
+        with open(self.LAYOUT) as f:
+            return T.port_layout(T.Tree(self.d + "/system"), T.Tree(self.d + "/port"), json.load(f))
+
+    def test_a_port_cannot_change_the_system(self):
+        self.put("system/usr/lib/systemd/system/mship-x.service", "[Service]\nExecStart=/x\n")
+        self.put("system/etc/bluetooth/main.conf")
+        self.put("system/usr/bin/x")
+        ok = {"etc/mothership/device.json": "{}", "usr/lib/firmware/a/b.bin": "", "etc/systemd/system/own.service": "[Service]\nExecStart=/y\n",
+              "etc/systemd/system/multi-user.target.wants/own.service": "", "usr/local/lib/mothership/own": "", "etc/udev/rules.d/71-own.rules": "",
+              "etc/systemd/system/mship-x.service.d/order.conf": "# why\n[Unit]\nAfter=own.service \\\n  b.service\nConditionPathExists=/y\n",
+              "etc/systemd/system/own.service.d/x.conf": "[Service]\nExecStart=/z\n"}
+        for p, t in ok.items():
+            self.put("port/" + p, t)
+        self.assertEqual(self.layout(), [])
+        for p, t, why in (("etc/fstab", "", "mship-init mounts"), ("usr/bin/x", "", "replaces"), ("etc/bluetooth/main.conf", "", "replaces"),
+                          ("etc/systemd/system/mship-x.service", "", "replaces"), ("opt/x", "", "no place"), ("lib/firmware/x", "", "no place"),
+                          ("etc/mothership/power.json", "{}", "owner"), ("etc/passwd", "", "no place"), ("etc/udev/udev.conf", "", "no place"),
+                          ("etc/systemd/system/mship-x.service.d/env.conf", "[Service]\nEnvironment=A=1\n", "Environment changes")):
+            self.put("port/" + p, t)
+            r = self.layout()
+            self.assertEqual(len(r), 1, r)
+            self.assertIn(why, r[0])
+            self.assertTrue(r[0].startswith("/" + p))
+            os.remove(self.d + "/port/" + p)
+
+    def test_the_ports_as_they_stand(self):
+        """Their rootfs over the units of dist/rootfs (which the images have in /usr/lib)"""
+        top = os.path.join(os.path.dirname(self.LAYOUT))
+        shutil.copytree(top + "/dist/rootfs", self.d + "/system")
+        os.makedirs(self.d + "/system/usr/lib/systemd", exist_ok=True)
+        os.rename(self.d + "/system/etc/systemd/system", self.d + "/system/usr/lib/systemd/system")
+        for d in glob.glob(top + "/devices/*/rootfs"):
+            shutil.rmtree(self.d + "/port", ignore_errors=True)
+            shutil.copytree(d, self.d + "/port", symlinks=True)
+            self.assertEqual(self.layout(), [], d)
+
+    def test_one_system_for_every_phone(self):
+        r = self.d + "/record.json"
+        self.assertEqual(T.same_system(r, "s1", "a", "11"), [])
+        self.assertEqual(T.same_system(r, "s1", "b", "11"), [])
+        self.assertEqual(T.same_system(r, "s1", "b", "22"), ["a"])
+        # other sources: only what was made of them counts
+        self.assertEqual(T.same_system(r, "s2", "b", "33"), [])
+        self.assertEqual(T.same_system(r, "s2", "a", "33"), [])
+
+    def test_the_shared_sources(self):
+        for f in ("Cargo.lock", "host-layout.json", "crates/x/src/a.rs", "dist/a", "yocto/layers.lock", "yocto/meta-mothership/r.bb", "yocto/tests/t.py", "devices/p/rootfs/etc/x"):
+            self.put(f, f)
+        first = H.shared_sources(self.d)
+        for f, same in (("devices/p/rootfs/etc/x", True), ("yocto/tests/t.py", True), ("host-layout.json", False), ("yocto/meta-mothership/r.bb", False), ("dist/a", False)):
+            self.put(f, "changed")
+            now = H.shared_sources(self.d)
+            self.assertEqual(now == first, same, f)
+            first = now
 
     def test_programs_of_the_sources(self):
-        rs = 'pub const PROGRAMS: &[(&str, &str)] = &[\n ("ip", "iproute2"), ("cam", "libcamera-tools"),\n ("iw", "iw"), ("apt-get", "apt"), ("tar", "tar"),\n];\npub const HARDWARE_PACKAGES: &[(&str, &str)] = &[("libcamera-tools", "cameras")];'
+        rs = 'pub const PROGRAMS: &[&str] = &[\n    "ip", "iw",\n    "tar",\n];\npub const HARDWARE_PROGRAMS: &[(&str, &str)] = &[("cam", "cameras")];'
         self.put("system/usr/sbin/ip")
         self.put("system/usr/bin/tar")
-        self.assertEqual(T.started_by_us(self.tree(), rs, {"apt-get": "why", "tar": "why"}, {"cameras": "not ported"}),
-                         ["mothershipOS starts iw, which is missing", "not-in-images.json: tar is in the images, take it off the list"])
-        self.assertIn("mothershipOS starts cam, which is missing", T.started_by_us(self.tree(), rs, {}, {"cameras": True}))
+        self.assertEqual(T.started_by_us(self.tree(), rs, {"cameras": "not ported"}), ["mothershipOS starts iw, which is missing"])
+        self.assertIn("mothershipOS starts cam, which is missing", T.started_by_us(self.tree(), rs, {"cameras": True}))
+        # the list as it stands can be read
+        with open(os.path.dirname(self.LAYOUT) + "/crates/mship-core/src/programs.rs") as f:
+            self.assertGreater(len(T.started_by_us(T.Tree(self.d + "/none"), f.read(), {})), 50)
 
     def modules(self):
         m = "initramfs/lib/modules/6/"
@@ -241,6 +319,15 @@ class Case(unittest.TestCase):
         named = [("/soc/x", {"acme,cal": b"acme/cal.bin\0", "label": b"front/left\0"})]
         self.assertEqual(T.firmware(named, self.tree(), ini, {})[0], ["/soc/x: wants the firmware acme/cal.bin, which is missing"])
 
+    def test_firmware_from_the_phones_own_partitions(self):
+        nodes, ini = [("/fp", {"firmware-name": b"cmn.mdt\0app.mdt\0"})], T.Tree(self.d + "/initramfs")
+        self.assertEqual(len(T.firmware(nodes, self.tree(), ini, {})[0]), 2)
+        self.put("port/etc/mothership/reader.json", '{"firmware": {"cmn.mdt": {"partition": "cmn_a"}}}')
+        # said, but nothing fetches it
+        self.assertEqual(len(T.firmware(nodes, self.tree(), ini, {})[0]), 2)
+        self.put("port/etc/systemd/system/own.service", "[Service]\nExecStartPre=/usr/local/sbin/mship-reader firmware\nExecStart=/x\n")
+        self.assertEqual(T.firmware(nodes, self.tree(), ini, {})[0], ["/fp: wants the firmware app.mdt, which is missing"])
+
     def test_core_list_follows_the_options(self):
         text = "# c\nsimple-bus\nacme,gpu CONFIG_GPU  # no alias\nacme,tbu CONFIG_TBU\n"
         self.assertEqual(T.core_list(text, "CONFIG_GPU=m\n# CONFIG_TBU is not set\nCONFIG_TBUX=y\n"), ["simple-bus", "acme,gpu"])
@@ -251,6 +338,33 @@ class Case(unittest.TestCase):
         fw = b"acme/nv.bin\0"
         self.assertEqual(T.firmware([("/bt", {"compatible": b"qcom,wcn3990-bt\0", "firmware-name": fw})], self.tree(), ini, {})[0], [])
         self.assertEqual(len(T.firmware([("/x", {"compatible": b"acme,x\0", "firmware-name": fw})], self.tree(), ini, {})[0]), 1)
+
+    def test_firmware_of_the_initramfs_is_in_the_images_too(self):
+        self.put("initramfs/lib/firmware/qcom/gpu.fw")
+        self.put("initramfs/lib/firmware/qcom/zap.b00")
+        self.put("port/usr/lib/firmware/qcom/zap.b00.zst")
+        self.put("port/usr/lib/firmware/other.bin")
+        kept = T.firmware_kept(self.tree(), T.Tree(self.d + "/initramfs"))
+        self.assertEqual([k.split(":")[0] for k in kept], ["qcom/gpu.fw"])
+
+    def test_camera_plugins(self):
+        for n in ("libcamera", "coreelements"):
+            self.put("system/usr/lib/gstreamer-1.0/libgst%s.so" % n)
+        self.assertEqual([p.split(":")[0] for p in T.camera_plugins(self.tree())], ["/usr/lib/gstreamer-1.0/libgstvideo4linux2.so"])
+
+    def test_camera_tuning(self):
+        d, so = "port/usr/share/libcamera/ipa/simple/", "system/usr/lib/libcamera/ipa/ipa_soft_simple.so"
+        yaml = "%YAML 1.1\n---\nversion: 1\nalgorithms:\n  - BlackLevel:\n      blackLevel: 4096\n  # - Gone:\n  - Ccm:\n      ccms:\n        - ct: 6500\n  - Adjust:\n...\n"
+        self.assertEqual(T.camera_tuning(self.tree()), [])
+        self.put(d + "a.yaml", yaml)
+        self.assertEqual(len(T.camera_tuning(self.tree())), 1)
+        built = "".join("\0N9libcamera3ipa16AlgorithmFactoryINS0_4soft10algorithms%d%sEEE\0" % (len(n), n) for n in ("BlackLevel", "Ccm", "%s"))
+        self.put(so, built.replace("2%s", "3Lut"))
+        self.assertEqual([p.split(": ")[1].split(" (")[0] for p in T.camera_tuning(self.tree())], ["this libcamera has no algorithm Adjust"])
+        self.put(so, built.replace("2%s", "6Adjust"))
+        self.assertEqual(T.camera_tuning(self.tree()), [])
+        self.put(d + "b.yaml", "version: 1\n")
+        self.assertEqual(len(T.camera_tuning(self.tree())), 1)
 
     def test_module_names(self):
         m = self.modules()
@@ -274,6 +388,23 @@ class Case(unittest.TestCase):
                 fragment = json.load(f)["kernel"]["fragment"]
             with open("%s/devices/%s/%s" % (top, d, fragment)) as f:
                 self.assertEqual(kernel.contradictions(common, f.read()), [], d)
+
+
+class CargoSources(unittest.TestCase):
+    def test_every_file_the_crates_compile_in_is_copied(self):
+        """include_str!/include_bytes! of a file outside crates/ and xtask/: mothershipos.inc has to copy it."""
+        import re
+        from pathlib import Path
+        top = Path(__file__).resolve().parents[2]
+        inc = (top / "yocto/meta-mothership/recipes-core/mothershipos/mothershipos.inc").read_text()
+        copied = {top / f for f in re.findall(r"file://([^;\s]+);subdir=src", inc)}
+        found = 0
+        for rs in [*top.glob("crates/*/**/*.rs"), *top.glob("xtask/**/*.rs")]:
+            for f in re.findall(r'include(?:_str|_bytes)?!\(\s*"([^"]+)"', rs.read_text()):
+                f = (rs.parent / f).resolve()
+                found += 1
+                self.assertTrue(any(f.is_relative_to(c) for c in copied), f"{rs.relative_to(top)} compiles in {f.relative_to(top)}: add it to SRC_URI in mothershipos.inc")
+        self.assertGreater(found, 3)
 
 
 if __name__ == "__main__":

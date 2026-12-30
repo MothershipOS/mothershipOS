@@ -6,15 +6,18 @@
 //! - [`ctx`]: what is looked at, read once: the installed VMs, their hardware, the units, the port's device.json.
 //!
 //! Read-only: nothing is started, repaired or installed. The only programs run are one `systemctl show` and one
-//! `systemctl list-units`; the device services are asked for their status on their control sockets.
+//! `systemctl list-units`, and `journalctl` for what sway said of its configuration; the device services are asked for their status on their control sockets.
 //!
 //! Hardware the phone doesn't have is not an error: a port says so in device.json `hardware` (docs/ports.md), a
 //! device service by publishing its handle as not present.
 
 pub mod ctx;
 mod elf;
+mod installed;
+mod layout;
 pub mod list;
 mod probes;
+mod session;
 mod vms;
 
 use std::time::Instant;
@@ -68,10 +71,6 @@ pub fn report(c: &Ctx) -> Report {
 fn item(c: &Ctx, k: &Check) -> Item {
     let vms = c.asking(&k.when);
     let found = k.hardware.and_then(|h| c.not_here(h)).unwrap_or_else(|| look(c, &k.need));
-    let fix = match (&k.need, k.fix) {
-        (Need::Program(p), "") => programs::fix(p),
-        (_, f) => f.into(),
-    };
     Item {
         id: k.id.into(),
         area: k.area.into(),
@@ -81,17 +80,14 @@ fn item(c: &Ctx, k: &Check) -> Item {
         blocks: k.blocks && found.state == State::Missing && (matches!(k.when, For::Every) || !vms.is_empty()),
         state: found.state,
         detail: found.detail,
-        fix,
+        fix: k.fix.into(),
         vms,
     }
 }
 
 fn need_text(n: &Need) -> String {
     match n {
-        Need::Program(p) => match programs::package(p) {
-            Some(k) => format!("the program {p} (package {k})"),
-            None => format!("the program {p}"),
-        },
+        Need::Program(p) => format!("the program {p}"),
         Need::Exec(p, _) => format!("the program {p} and the libraries it loads"),
         Need::File(p) => format!("the file {p}"),
         Need::Dir(p) => format!("the folder {p}"),

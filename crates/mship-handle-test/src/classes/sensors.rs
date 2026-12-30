@@ -324,10 +324,10 @@ fn hz(e: &Value) -> f64 {
     if span > 0.0 { (num(&e["n"]) - 1.0) / span } else { 0.0 }
 }
 
-/// The rate must be what was asked: at most once per interval (the service allows a tenth less), and not below 80 %.
+/// The rate must be what was asked, on average: whatever rates the DSP has (a stream at the asked rate may run a few % slow).
 fn at_rate(e: &Value, name: &str, delay: u64) -> Result<f64, Outcome> {
     let (got, asked) = (hz(e), 1000.0 / delay as f64);
-    if !(asked * 0.8..=asked * 1.15).contains(&got) {
+    if !(asked * 0.9..=asked * 1.15).contains(&got) {
         return fail(format!("{name}: {got:.1} Hz, asked for {asked:.1} ({delay} ms)"), "sensors/main.rs: update (the DSP's rate) and Peer::sample (each guest's)");
     }
     Ok(got)
@@ -533,7 +533,7 @@ mod tests {
                 _ => Ok(Value::Null),
             }
         });
-        let c = FakeCtx { w: w.clone(), handles: vec![handle()], guest, attach_fails: false };
+        let c = FakeCtx { w: w.clone(), handles: vec![handle()], guest, attach_fails: false, ported: true, keeps: false };
         let mut p = FakePhone::new(&w);
         p.dsp = vec!["accel", "gyro", "mag", "proximity", "ambient_light"];
         p.recording = Recording::from([

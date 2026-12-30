@@ -1,4 +1,4 @@
-//! The VM's console slots (mship.bt, mship.gnss, mship.sensors, ...): hot-pluggable for the VM's whole life.
+//! The VM's console slots (mship.bt, mship.gnss, mship.nfc, mship.sensors, ...): hot-pluggable for the VM's whole life.
 //!
 //! crosvm connects a slot's virtio-console to `<vm dir>/slot-<name>.sock` once, at start, and never reconnects. The
 //! launcher holds that socket and relays it to the device service's socket for the VM, connecting whenever the
@@ -18,6 +18,9 @@ use crate::{Res, Vm, err};
 const HELD: usize = 64 * 1024;
 /// how often a missing service is tried
 const RETRY: Duration = Duration::from_secs(1);
+/// a service still missing after this long (the phone may not have one) is tried every RETRY_LATE
+const LATE: Duration = Duration::from_secs(60);
+const RETRY_LATE: Duration = Duration::from_secs(10);
 
 fn poll(fds: &[RawFd], timeout: Duration) -> Vec<RawFd> {
     let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
@@ -62,9 +65,14 @@ fn relay(name: &str, mut guest: UnixStream, service: &Path) {
     let mut svc: Option<UnixStream> = None;
     let mut held: Vec<u8> = vec![];
     let mut last_try = Instant::now() - RETRY;
+    let mut missing_since = Instant::now();
     let mut buf = vec![0u8; 65536];
     loop {
-        if svc.is_none() && last_try.elapsed() >= RETRY {
+        if svc.is_some() {
+            missing_since = Instant::now();
+        }
+        let retry = if missing_since.elapsed() < LATE { RETRY } else { RETRY_LATE };
+        if svc.is_none() && last_try.elapsed() >= retry {
             last_try = Instant::now();
             if let Some(mut s) = connect(service) {
                 println!("slot {name}: connected to {}", service.display());
@@ -77,7 +85,7 @@ fn relay(name: &str, mut guest: UnixStream, service: &Path) {
         }
         let mut fds = vec![guest.as_raw_fd()];
         fds.extend(svc.as_ref().map(|s| s.as_raw_fd()));
-        let ready = poll(&fds, if svc.is_some() { Duration::from_secs(10) } else { RETRY });
+        let ready = poll(&fds, if svc.is_some() { Duration::from_secs(10) } else { retry });
         if ready.contains(&guest.as_raw_fd()) {
             match guest.read(&mut buf) {
                 Ok(0) => return, // the VM is gone

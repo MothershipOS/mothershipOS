@@ -2,7 +2,8 @@
 //! stock Android keeps an offset in time_daemon). Same scheme here: wall time = RTC + offset, with the offset
 //! (seconds) stored on the rootfs.
 //!
-//! - `restore` (boot): the system clock from RTC + saved offset
+//! - `restore` (boot): the system clock from RTC + saved offset; never before the images were built (a new phone has no
+//!   offset, and certificates aren't valid yet in the past)
 //! - `save` (once the clock is known good: time sync, shutdown): offset = now - RTC
 //! - `show`
 
@@ -22,6 +23,17 @@ fn rtc() -> Res<i64> {
 
 fn offset() -> Option<i64> {
     std::fs::read_to_string(STATE).ok()?.trim().parse().ok()
+}
+
+/// When the phone's images were built (/usr/share/mothership/build.json)
+fn built() -> i64 {
+    let v = std::fs::read_to_string("/usr/share/mothership/build.json").ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    v.and_then(|v| v["built"].as_i64()).unwrap_or(0)
+}
+
+/// The time at start: what the RTC says with the saved offset, else the system's, and at least `built`
+fn at_start(rtc: Option<i64>, offset: Option<i64>, system: i64, built: i64) -> i64 {
+    rtc.zip(offset).map_or(system, |(r, o)| r + o).max(built)
 }
 
 pub fn save() -> Res<()> {
@@ -44,13 +56,10 @@ pub fn save() -> Res<()> {
 pub fn main(cmd: &str) -> Res<()> {
     match cmd {
         "restore" => {
-            let raw = rtc()?;
-            let Some(off) = offset() else {
-                println!("no saved RTC offset yet (set after the first time sync)");
-                return Ok(());
-            };
-            set_clock(raw + off)?;
-            println!("clock set from RTC + offset: {}", raw + off);
+            let off = offset();
+            let t = at_start(rtc().ok(), off, now(), built());
+            set_clock(t)?;
+            println!("clock set to {t}{}", if off.is_some() { "" } else { ": no saved RTC offset yet (made at the first time sync)" });
             Ok(())
         }
         "save" => save(),
@@ -62,5 +71,16 @@ pub fn main(cmd: &str) -> Res<()> {
             Ok(())
         }
         _ => Err("usage: mship-system rtc restore|save|show".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_clock_never_starts_before_the_images() {
+        let t = super::at_start;
+        assert_eq!(t(Some(50), Some(1000), 7, 900), 1050);
+        assert_eq!(t(Some(50), Some(1000), 7, 2000), 2000);
+        assert_eq!((t(Some(50), None, 7, 900), t(None, Some(1), 950, 900)), (900, 950));
     }
 }

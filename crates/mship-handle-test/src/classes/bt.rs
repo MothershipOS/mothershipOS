@@ -74,7 +74,7 @@ fn here(c: &dyn Ctx) -> Step<(Value, u16)> {
 fn read(h: &mut dyn Host, dev: u16) -> Step<Controller> {
     let c = h.controller(dev).map_err(|e| fail(format!("the handle is published, but the phone's Bluetooth has no controller hci{dev}: {e}"), HOST_STACK))?;
     if hci::no_address(&c.address) {
-        return Err(fail(format!("hci{dev} has no address of its own ({})", c.address), HOST_STACK));
+        return Err(fail(format!("hci{dev} has no address of its own"), HOST_STACK));
     }
     Ok(c)
 }
@@ -87,7 +87,7 @@ fn controller(c: &mut dyn Ctx, h: &mut dyn Host) -> Step<String> {
     }
     let v = h.raw(dev, READ_VERSION).map_err(|e| fail(format!("hci{dev} is powered but doesn't answer Read Local Version: {e}"), HOST_STACK))?;
     let v = version(&v).ok_or_else(|| fail(format!("hci{dev} refuses Read Local Version: {}", hex(&v)), HOST_STACK))?;
-    Ok(format!("hci{dev} {}, HCI version {}, manufacturer {}, answers", k.address, v.0, v.1))
+    Ok(format!("hci{dev}: an address of its own, HCI version {}, manufacturer {}, answers", v.0, v.1))
 }
 
 fn caps(c: &mut dyn Ctx, h: &mut dyn Host) -> Step<String> {
@@ -100,14 +100,14 @@ fn caps(c: &mut dyn Ctx, h: &mut dyn Host) -> Step<String> {
         wrong.push(format!("transport: \"h4\" expected, {} given", caps["transport"]));
     }
     if !caps["address"].as_str().is_some_and(|a| a.eq_ignore_ascii_case(&k.address)) {
-        wrong.push(format!("address: \"{}\" expected, {} given", k.address, caps["address"]));
+        wrong.push(format!("address: the controller's expected, {} given", if caps["address"].is_null() { "none" } else { "another" }));
     }
     let mut given: Vec<&str> = caps["features"].as_array().into_iter().flatten().filter_map(|f| f.as_str()).collect();
     given.sort();
     if given != features {
         wrong.push(format!("features: {features:?} expected, {} given", caps["features"]));
     }
-    if wrong.is_empty() { Ok(format!("{caps}")) } else { Err(fail(wrong.join("; "), "the handle's caps in bt.rs (serve)")) }
+    if wrong.is_empty() { Ok(format!("transport h4, features {}, the controller's address", caps["features"])) } else { Err(fail(wrong.join("; "), "the handle's caps in bt.rs (serve)")) }
 }
 
 // ---------------------------------------------------------------- the guest's side
@@ -173,7 +173,8 @@ fn host_default(h: &mut dyn Host, dev: u16, before: &Controller) -> Step<String>
         }
     });
     if !ok {
-        return Err(fail(format!("10 s after the release the phone's Bluetooth should be {} (powered: {}) again; kernel: {now:?}, BlueZ: {bluez:?}", before.address, before.powered),
+        return Err(fail(format!("10 s after the release the phone's Bluetooth should be as before (powered: {}); kernel: {now:?}, BlueZ: {:?}", before.powered,
+                                bluez.map(|(a, p)| (if a == before.address { "the same address" } else { "another address" }, p))),
                         "bt.rs release; journalctl -u bluetooth"));
     }
     if !before.powered {
@@ -199,12 +200,12 @@ fn identity(c: &mut dyn Ctx, h: &mut dyn Host, dev: u16, before: &Controller) ->
     if before.address.is_empty() {
         // lent by the harness beforehand: nothing of the host's to compare with
         if hci::no_address(&addr) {
-            return Err(fail(format!("the guest reads the address {addr}"), HOST_STACK));
+            return Err(fail("the guest reads no address", HOST_STACK));
         }
-        return Ok(format!("the controller answers the guest: {addr}, HCI version {ver}, manufacturer {man}"));
+        return Ok(format!("the controller answers the guest: an address, HCI version {ver}, manufacturer {man}"));
     }
     if addr != before.address {
-        return Err(fail(format!("the guest should read the phone's address {}; it reads {addr}", before.address), "the driver's set_bdaddr when the user channel opens; the port's address service"));
+        return Err(fail("the guest reads another address than the phone's", "the driver's set_bdaddr when the user channel opens; the port's address service"));
     }
     // the kernel knows the version once the controller has been powered
     if before.version != 0 && (ver, man) != (before.version, before.manufacturer) {
@@ -213,7 +214,7 @@ fn identity(c: &mut dyn Ctx, h: &mut dyn Host, dev: u16, before: &Controller) ->
     if commands.as_ref().is_some_and(|k| *k != l) {
         return Err(fail(format!("Read Local Supported Commands: the host got {}, the guest {}", hex(&commands.unwrap()), hex(&l)), RELAY));
     }
-    Ok(format!("the guest reads {addr}, HCI version {ver}, manufacturer {man} and the {}-byte command list, as the host does", l.len()))
+    Ok(format!("the guest reads the phone's address, HCI version {ver}, manufacturer {man} and the {}-byte command list, as the host does", l.len()))
 }
 
 fn stream(c: &mut dyn Ctx, _: &mut dyn Host, _: u16, _: &Controller) -> Step<String> {

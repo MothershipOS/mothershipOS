@@ -15,7 +15,7 @@ that introduces the version ships.
 | [mship.display-power](mship.display-power-1.md) | the guest turns its screen off/on (Cuttlefish kmsg lines) |
 | [mship.touch](mship.touch-1.md) | the touchscreen as a virtio-input multi-touch device |
 | [mship.keys](mship.keys-1.md) | volume and power keys as a virtio-input keyboard |
-| [mship.gpu](mship.gpu-1.md) | virtio-gpu 3D: DRM native context, cross-domain, virgl, gfxstream |
+| [mship.gpu](mship.gpu-1.md) | virtio-gpu 3D: DRM native context, cross-domain, virgl |
 | [mship.net-shared](mship.net-shared-1.md) | internet through the host's uplink (NAT), group `internet` |
 | [mship.wifi](mship.wifi-1.md) | native Wi-Fi, one band per handle; broken: recovery from a firmware crash |
 | [mship.bt](mship.bt-1.md) | the Bluetooth controller at the HCI level (H4) |
@@ -25,6 +25,8 @@ that introduces the version ships.
 | [mship.camera](mship.camera-1.md) | the cameras as V4L2 capture devices (virtio-media) |
 | [mship.audio](mship.audio-1.md) | speaker, earpiece, headset and mics as the guest's own devices (virtio-snd, one stream each, jacks) |
 | [mship.gnss](mship.gnss-1.md) | the GNSS receiver: NMEA epochs, the guest starts and stops it (virtio-console) |
+| [mship.nfc](mship.nfc-1.md) | the NFC reader: the guest's own NFC stack over NCI, filtered by the host (virtio-console) |
 | [mship.sensors](mship.sensors-1.md) | accelerometer, gyroscope, magnetometer, proximity, light for every VM at once (virtio-console) |
-| [mship.power](mship.power-1.md) | system power votes: sleep permission and clock floors (vsock); implemented, not yet in the registry |
+| [mship.power](mship.power-1.md) | the guest suspends itself, the host resumes it for what is for it; votes on sleep and clock floors |
+| [mship.alarm](mship.alarm-1.md) | a real-time clock whose alarm wakes the VM and the phone |
 | [mship.fingerprint](mship.fingerprint-1.md) | a fingerprint reader for one VM (enrol/match in the host's secure world, vsock 9700); non-crypto unlock |

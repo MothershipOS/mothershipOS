@@ -9,6 +9,8 @@ S = "${CARGO_VENDORING_DIRECTORY}/vhost-device-sound-${PV}"
 python () {
     import glob, json
     base = d.getVar('MOTHERSHIP_DIR') + '/host/vm-sound'
+    for p in ('/source.json', '/patches'):  # the folder: a patch added or taken away
+        bb.parse.mark_dependency(d, base + p)
     with open(base + '/source.json') as f:
         s = json.load(f)
     if s['version'] != d.getVar('PV'):

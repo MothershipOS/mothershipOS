@@ -26,16 +26,20 @@
 | Mobile data, SMS | Works | Needs work |
 | Sound of calls | Not implemented | Not implemented |
 | Speaker, microphones | Works | Not implemented |
-| Cameras | Works | Not implemented |
+| Cameras | Works | Works |
 | Video decoding | Works | Not verified |
 | Charging | Works | Needs work |
 | Sensors | Works | Needs work |
-| Location | Needs work | Not implemented |
+| Location | Needs work | Needs work |
 | Fingerprint | Needs work | Not implemented |
-| USB devices for VMs | Works | Not implemented |
+| NFC (reading tags) | Not verified | Not verified |
+| USB devices for VMs | Works | Not verified |
+| Sleep with PixelOS running, alarms wake it | Works | Works |
+| Messages over Wi-Fi wake it | Needs work, off by default | Not verified, off by default |
+| Battery use asleep | Needs work | Needs work |
 
 - **Broken:** when the nio's Wi-Fi firmware crashes, Wi-Fi is gone until a restart.
-- **Not verified:** VMs on the nio with the current kernel, Linux 7.3.
+- **Needs work:** asleep, neither phone's chip reaches its deepest sleep state.
 - **Not implemented:** a release ([what is missing](docs/compat.md)).
 
 Details per phone: [nio](https://github.com/MothershipOS/motorola_nio/blob/main/README.md),
@@ -71,7 +75,7 @@ Each step with its commands: [Support a new device](docs/new-device.md).
 - **One per phone**, called a port, in `devices/`: [nio](https://github.com/MothershipOS/motorola_nio),
   [polaris](https://github.com/MothershipOS/xiaomi_polaris) (the Mi MIX 2S).
 - **One per chip that needs a first Linux**, in `el2/` ([what it must do](docs/el2-contract.md)).
-- **One per VM**, next to this one: [Android](https://github.com/MothershipOS/pixelOS_16_VM),
+- **One per VM**, next to this one: [Android](https://github.com/MothershipOS/pixelOS_17_VM),
   [Ubuntu](https://github.com/MothershipOS/ubuntu_26.04_desktop_VM). The [VM store](https://github.com/MothershipOS/vmstore)
   serves finished ones.
 
@@ -82,7 +86,7 @@ Each step with its commands: [Support a new device](docs/new-device.md).
   [images](yocto/README.md), [guest drivers](guest/README.md)
 - **Linux on Snapdragon hardware:** the [nio's notes](https://github.com/MothershipOS/motorola_nio/tree/main/docs) on its
   modem, cameras, audio, video and more, with what failed and why
-- **Android on real hardware:** [the Android VM](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/docs/android-vm.md)
+- **Android on real hardware:** [the Android VM](https://github.com/MothershipOS/pixelOS_17_VM/blob/main/docs/android-vm.md)
 - **For AI agents:** [llms.txt](llms.txt), a map of the whole project
 
 Reuse anything here. A new phone or a new VM is the contribution that helps most.

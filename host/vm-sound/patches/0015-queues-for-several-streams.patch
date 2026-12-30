@@ -1,0 +1,92 @@
+mothershipOS: --queue-size, the most entries of a virtqueue (upstream's 64 without it). Every stream of a direction uses
+the same virtqueue, and a guest period takes three entries in it (crosvm offers no indirect descriptors): with the
+phone's three outputs (or three inputs) in use 64 are full after 21 periods. Linux' virtio-snd then drops the period
+("failed to send I/O message"), and the guest's stream stops with an error. mship-launch gives this program and crosvm
+the same number; a program without the option refuses it, and the VM starts without sound.
+
+--- a/src/args.rs
++++ b/src/args.rs
+@@ -15,6 +15,14 @@
+     #[clap(long)]
+     #[clap(value_enum)]
+     pub backend: BackendType,
++    /// most entries of a virtqueue; the VMM must not offer more
++    #[clap(long, default_value_t = 64, value_parser = queue_size)]
++    pub queue_size: u16,
++}
++
++fn queue_size(s: &str) -> Result<u16, String> {
++    let n: u16 = s.parse().map_err(|e| format!("{e}"))?;
++    if n.is_power_of_two() && n <= 32768 { Ok(n) } else { Err("a power of two, at most 32768".into()) }
+ }
+ 
+ #[derive(ValueEnum, Clone, Copy, Default, Debug, Eq, PartialEq)]
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -246,13 +246,15 @@
+     multi_thread: bool,
+     /// audio backend variant
+     audio_backend: BackendType,
++    /// most entries of a virtqueue
++    queue_size: u16,
+ }
+ 
+ impl From<args::SoundArgs> for SoundConfig {
+     fn from(cmd_args: args::SoundArgs) -> Self {
+-        let args::SoundArgs { socket, backend } = cmd_args;
++        let args::SoundArgs { socket, backend, queue_size } = cmd_args;
+ 
+-        Self::new(socket, false, backend)
++        Self { queue_size, ..Self::new(socket, false, backend) }
+     }
+ }
+ 
+@@ -264,6 +266,7 @@
+             socket,
+             multi_thread,
+             audio_backend,
++            queue_size: 64,
+         }
+     }
+ 
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -36,6 +36,7 @@
+         let args = SoundArgs {
+             socket: PathBuf::from("/tmp/vhost-sound.socket"),
+             backend: BackendType::default(),
++            queue_size: 64,
+         };
+         let config = SoundConfig::from(args);
+ 
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -592,6 +592,7 @@
+     pub threads: Vec<RwLock<VhostUserSoundThread>>,
+     virtio_cfg: VirtioSoundConfig,
+     pub exit_event: EventFd,
++    queue_size: u16,
+     audio_backend: RwLock<Box<dyn AudioBackend + Send + Sync>>,
+ }
+ 
+@@ -687,6 +688,7 @@
+                 controls: 0.into(),
+             },
+             exit_event: EventFd::new(EFD_NONBLOCK).map_err(Error::EventFdCreate)?,
++            queue_size: config.queue_size,
+             audio_backend: RwLock::new(audio_backend),
+         })
+     }
+@@ -708,8 +710,10 @@
+         // The linux kernel driver does no checks for queue length and fails silently if
+         // a queue is filled up. In this case, adding an element to the queue
+         // returns ENOSPC and the element is not queued for a later attempt and
+-        // is lost. `64` is a "good enough" value from our observations.
+-        64
++        // is lost. A period of audio takes 3 entries (crosvm offers no indirect descriptors), and all streams of a
++        // direction share a queue: 64, upstream's value, is full with three streams of 8 periods.
++        // mothershipOS: --queue-size
++        self.queue_size.into()
+     }
+ 
+     fn features(&self) -> u64 {

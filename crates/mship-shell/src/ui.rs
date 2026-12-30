@@ -10,10 +10,21 @@ pub fn esc(s: &str) -> String {
     glib::markup_escape_text(s).to_string()
 }
 
+include!(concat!(env!("OUT_DIR"), "/icons.rs"));
+
+/// An icon by a name that comes from elsewhere (mothershipd): one the shell has (icons/), whatever the name is.
+pub fn icon(name: &str) -> gtk::Image {
+    let known = HAVE.contains(&name);
+    if !known {
+        eprintln!("no icon {name} (crates/mship-shell/icons)");
+    }
+    gtk::Image::from_icon_name(if known { name } else { "application-x-addon-symbolic" })
+}
+
 pub fn row(title: &str, subtitle: &str, icon: Option<&str>, activatable: bool) -> adw::ActionRow {
     let r = adw::ActionRow::builder().title(esc(title)).subtitle(esc(subtitle)).build();
     if let Some(i) = icon {
-        r.add_prefix(&gtk::Image::from_icon_name(i));
+        r.add_prefix(&self::icon(i));
     }
     if activatable {
         r.set_activatable(true);

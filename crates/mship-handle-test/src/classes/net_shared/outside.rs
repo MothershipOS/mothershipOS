@@ -51,8 +51,25 @@ pub enum Role {
     Echo(usize),
     /// read a stream of the seed's pattern to its end
     Sink(u64),
-    /// send the seed's pattern for this long
-    Source(u64, Duration),
+    /// send the seed's pattern, this much of it
+    Source(u64, Length),
+}
+
+/// How much of a stream is sent, in blocks of 64 KiB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Length {
+    /// as much as goes through in this time: what a speed is measured over
+    Time(Duration),
+    Bytes(u64),
+}
+
+impl Length {
+    fn over(self, sent: u64, since: Instant) -> bool {
+        match self {
+            Self::Time(d) => since.elapsed() >= d,
+            Self::Bytes(n) => sent >= n,
+        }
+    }
 }
 
 /// Listening sockets somewhere the guest can reach.
@@ -246,9 +263,9 @@ fn play(mut s: TcpStream, peer: SocketAddr, role: Role) -> Result<Seen, String> 
                 }
             }
         }
-        Role::Source(seed, d) => {
+        Role::Source(seed, length) => {
             let mut p = Pattern::new(seed);
-            while start.elapsed() < d {
+            while !length.over(seen.bytes, start) {
                 p.fill(&mut b);
                 s.write_all(&b).map_err(|e| format!("after {} bytes: {e}", seen.bytes))?;
                 seen.bytes += b.len() as u64;

@@ -55,12 +55,13 @@ fn sysctl(key: &str, v: &str) {
 
 /// A VM's cards, blank, before its launcher starts; recorded for the launcher and the services.
 pub fn up(vm: &str, conf: &serde_json::Value) -> Result<VmNet> {
-    let net = vmnet::plan_for(vm, conf);
+    // one at a time: two VMs starting together must not both find the same number free
+    static STARTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = STARTS.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(vmnet::STATE_DIR)?;
-    // a CID taken by another running VM would give two VMs the same cards
-    if let Some(other) = vmnet::all().into_iter().find(|o| o.cid == net.cid && o.vm != vm) {
-        return fail(format!("{vm}: vsock CID {} is {}'s (vm.json \"cid\" must differ)", net.cid, other.vm));
-    }
+    let running: Vec<VmNet> = vmnet::all().into_iter().filter(|o| o.vm != vm).collect();
+    let Some(cid) = vmnet::allocate(conf, &running) else { return fail(format!("{vm}: every vsock CID is taken")) };
+    let net = vmnet::plan_for(vm, conf["platform"]["id"].as_str().unwrap_or(""), cid);
     for n in &net.nics {
         tap(&n.tap)?;
         // no IPv6 on the host side: a blank card must not autoconfigure or answer anything

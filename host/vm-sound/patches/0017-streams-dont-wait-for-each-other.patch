@@ -1,0 +1,79 @@
+mothershipOS: streams don't wait for each other. All streams are behind one lock, and it was held while a capture stream
+waited in snd_pcm_readi for the rest of a period, and while a stream's device was opened (up to 100 ms): playback ran
+dry each time the guest recorded or opened a stream. A capture stream reads what has been recorded, a device is opened
+without the lock. A failed read is recovered at once, as a failed write is; it stopped the stream for 500 ms.
+
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -234,7 +234,7 @@
+ }
+ 
+ /// Stream params
+-#[derive(Debug)]
++#[derive(Clone, Debug)]
+ pub struct PcmParams {
+     /// size of hardware buffer in bytes
+     pub buffer_bytes: Le32,
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -91,8 +91,11 @@
+     streams: &RwLock<Vec<Stream>>,
+ ) -> AResult<()> {
+     *pcm_.lock().unwrap() = {
+-        let streams = streams.read().unwrap();
+-        let s = &streams[stream_id];
++        // mothershipOS: a copy, not the lock: opening takes up to 100 ms, and the other streams play on meanwhile
++        let s = {
++            let streams = streams.read().unwrap();
++            Stream { direction: streams[stream_id].direction, params: streams[stream_id].params.clone(), ..Stream::default() }
++        };
+         let pcm = PCM::new(name, s.direction.into(), false)?;
+ 
+         {
+@@ -452,29 +455,29 @@
+         stream.requests.pop_front();
+         return Ok(false);
+     }
+-    let mut frames_read = 0;
+ 
+     // We can't access the descriptor memory region as a slice (see
+     // [`vm_memory::volatile_memory::VolatileSlice`]) and we can't use alsa's readi
+     // without a slice: use an intermediate buffer and copy it to the
+     // descriptor.
+-    let mut intermediate_buf = vec![0; request.len() - request.pos];
+-    while let Some(frames) = io
+-        .readi(&mut intermediate_buf[0..(request.len() - request.pos)])
+-        .map(std::num::NonZeroUsize::new)?
+-        .map(std::num::NonZeroUsize::get)
+-    {
+-        frames_read += frames;
+-        let n_bytes =
+-            usize::try_from(p.frames_to_bytes(frames.try_into().unwrap())).unwrap_or_default();
+-        if request
+-            .write_input(&intermediate_buf[0..n_bytes])
+-            .expect("Could not write data to guest memory")
+-            == 0
+-        {
+-            break;
++    //
++    // mothershipOS: only what has been recorded already. More would wait for the device, a period long, with the lock of
++    // all streams: the others' playback ran dry meanwhile
++    let room = usize::try_from(p.frames_to_bytes(avail)).unwrap_or_default();
++    let mut buf = vec![0; std::cmp::min(room, request.len() - request.pos)];
++    let frames_read = match io.readi(&mut buf) {
++        Ok(f) => f,
++        Err(err) => {
++            log::trace!("Recovering from {err}");
++            p.recover(err.errno() as std::os::raw::c_int, true)?;
++            p.start()?;
++            return Ok(true);
+         }
+-    }
++    };
++    let n_bytes = usize::try_from(p.frames_to_bytes(frames_read.try_into().unwrap())).unwrap_or_default();
++    request
++        .write_input(&buf[..n_bytes])
++        .expect("Could not write data to guest memory");
+ 
+     let bytes_read = p.frames_to_bytes(frames_read.try_into().unwrap());
+     if request.pos >= request.len() || bytes_read == 0 {

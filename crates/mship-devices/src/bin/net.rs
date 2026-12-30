@@ -8,15 +8,15 @@
 //! empty at boot by mship-vm-net).
 //!
 //! Control: datagrams on /run/mothership/net.sock, one reply each: `attach <vm>` (by its directory name),
-//! `detach <vm> [user|screen|stop|revoked|gone]`, `status`.
+//! `detach <vm> [user|screen|stop|revoked|gone]`, `state <vm>` (mship_core::handle::Report), `status`.
 
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::Command;
 
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_core::vmnet;
-use mship_devices::{for_session, fresh, log, publish_handles};
+use mship_devices::{for_session, fresh, log, publish_handles, rd};
 use serde_json::json;
 
 const CTL: &str = "/run/mothership/net.sock";
@@ -45,9 +45,21 @@ fn stop_dhcp(vm: &str) {
     let _ = std::fs::remove_file(pidfile(vm));
 }
 
+/// the guest's lease, there once it took its address
+fn leases(vm: &str) -> String {
+    format!("/run/mothership/net-{vm}.leases")
+}
+
+/// frames the guest sent on its card
+fn sent(tap: &str) -> u64 {
+    rd(format!("/sys/class/net/{tap}/statistics/rx_packets")).parse().unwrap_or(0)
+}
+
 struct Net {
     /// the VM holding the handle, and its card
     holder: Option<(String, String)>,
+    /// [`sent`] at the attach
+    before: u64,
 }
 
 impl Net {
@@ -75,18 +87,22 @@ impl Net {
         run(IPT, &["-A", "MSHIP_VM", "-o", tap, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
         run(IPT, &["-t", "nat", "-A", "MSHIP_VM", "-s", &subnet, "!", "-d", &subnet, "-j", "MASQUERADE"]);
         stop_dhcp(vm);
+        let _ = std::fs::remove_file(leases(vm)); // from before: proves nothing about this attach
+        self.before = sent(tap);
         let ok = run("dnsmasq", &[
             "--conf-file=/dev/null", &format!("--pid-file={}", pidfile(vm)), "--bind-interfaces", "--except-interface=lo",
             &format!("--interface={tap}"), &format!("--dhcp-range={tap},{guest},{guest},12h"),
             &format!("--dhcp-host={},{guest}", card.mac), &format!("--dhcp-option={tap},6,{DNS}"),
+            &format!("--dhcp-leasefile={}", leases(vm)),
             &format!("--log-facility=/run/mothership/net-{vm}.dnsmasq.log"),
         ]);
-        if !ok {
-            log(format!("{vm}: dnsmasq did not start"));
-        }
         // for the host's status (the Wi-Fi page: "lent to")
         let _ = mship_host::wifi::owner_set("wifi", &format!("vm:{}/{vm}", mship_host::vm::VMS));
         self.holder = Some((vm.into(), card.tap.clone()));
+        if !ok {
+            self.detach(vm, "gone");
+            return Err("the DHCP server (dnsmasq) did not start".into());
+        }
         log(format!("{vm}: attached ({tap}: host {host}, guest {guest})"));
         Ok(())
     }
@@ -105,6 +121,16 @@ impl Net {
         log(format!("{vm}: released ({reason})"));
     }
 
+    /// How far the internet got in the VM it is lent to.
+    fn state(&self, vm: &str) -> Report {
+        match self.holder.as_ref().filter(|(h, _)| h == vm) {
+            None => Report::new(Progress::Refused, "not lent"),
+            Some(_) if std::fs::metadata(leases(vm)).is_ok_and(|m| m.len() > 0) => Report::new(Progress::Working, ""),
+            Some((_, tap)) if sent(tap) > self.before => Report::new(Progress::Ready, "the VM hasn't asked for an address yet"),
+            Some(_) => Report::new(Progress::Lent, ""),
+        }
+    }
+
     fn control(&mut self, msg: &str) -> String {
         let w: Vec<&str> = msg.split_whitespace().collect();
         match w.as_slice() {
@@ -116,8 +142,9 @@ impl Net {
                 self.detach(vm, rest.first().copied().unwrap_or("user"));
                 "ok".into()
             }
+            ["state", vm] => self.state(vm).reply(),
             ["status", ..] => json!({"holder": self.holder.as_ref().map(|h| &h.0), "card": self.holder.as_ref().map(|h| &h.1)}).to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -133,7 +160,7 @@ fn serve() -> std::io::Result<()> {
                                          Direction::Both, "internet")
         .caps(json!({"ipv4": true}))
         .control(CTL, None)]);
-    let mut n = Net { holder: None };
+    let mut n = Net { holder: None, before: 0 };
     log(format!("serving {CTL}"));
     let mut m = [0u8; 512];
     loop {

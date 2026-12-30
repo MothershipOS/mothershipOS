@@ -1,0 +1,98 @@
+mothershipOS: playback after an underrun. The device was left stopped with its last delay, so requests written before
+counted as "still to be played" for ever and the guest's stream failed (EIO). An underrun means all of them were
+played: they complete at once. And playback starts with the device's buffer full (or with all there is), not empty at
+START or at the first write, which may be a single frame: that made the next underrun.
+
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -225,6 +225,13 @@
+             // Read more at https://www.alsa-project.org/wiki/FramesPeriods.
+ 
+             pcm.hw_params(&hwp)?;
++            // mothershipOS: playback never starts by itself at the first write, which may be a frame long: the worker
++            // starts it with its buffer full, or with all there is (write_samples_io)
++            if matches!(s.direction, Direction::Output) {
++                let swp = pcm.sw_params_current()?;
++                swp.set_start_threshold(swp.get_boundary()?)?;
++                pcm.sw_params(&swp)?;
++            }
+             mtrace!("stream {stream_id}: device period {:?} buffer {:?} (guest period {} buffer {} bytes)",
+                 hwp.get_period_size(), hwp.get_buffer_size(), u32::from(s.params.period_bytes), u32::from(s.params.buffer_bytes));
+         }
+@@ -321,6 +328,16 @@
+     }
+ }
+ 
++/// mothershipOS: after an underrun the device has played all it had: every request written to it is done. It is stopped
++/// now, so its delay says nothing and would keep them, and with them the guest, waiting for ever.
++fn underrun(p: &alsa::PCM, stream: &mut Stream, err: &alsa::Error) -> AResult<()> {
++    log::trace!("Recovering from {err}");
++    p.recover(err.errno() as std::os::raw::c_int, true)?;
++    stream.inflight.clear();
++    stream.written = 0;
++    Ok(())
++}
++
+ // Returns `Ok(true)` if the function should be called again, because there are
+ // are more data left to write.
+ fn write_samples_io(
+@@ -332,12 +349,7 @@
+     let avail = match p.avail_update() {
+         Ok(n) => n,
+         Err(err) => {
+-            log::trace!("Recovering from {err}");
+-            p.recover(err.errno() as std::os::raw::c_int, true)?;
+-            if let Err(err) = p.start() {
+-                log::error!("Could not restart stream {stream_id}; ALSA returned: {err}");
+-                return Err(err);
+-            }
++            underrun(p, &mut streams.write().unwrap()[stream_id], &err)?;
+             p.avail_update()?
+         }
+     };
+@@ -377,10 +389,8 @@
+         let frames = match io.writei(&buf[..read_bytes]) {
+             Ok(f) => f,
+             Err(err) => {
+-                drop(lck);
+                 mtrace!("stream {stream_id}: write: {err}, recovering");
+-                log::trace!("Recovering from {err}");
+-                p.recover(err.errno() as std::os::raw::c_int, true)?;
++                underrun(p, stream, &err)?;
+                 return Ok(true);
+             }
+         };
+@@ -392,12 +402,20 @@
+                 stream.inflight.push_back((done, end));
+             }
+         }
+-    } else {
++    } else if !matches!(p.state(), State::Prepared) {
+         return Ok(false);
+     }
+ 
+     match p.state() {
+-        State::Suspended | State::Running | State::Prepared => Ok(false),
++        State::Prepared => {
++            let more = !streams.read().unwrap()[stream_id].requests.is_empty();
++            if more && p.avail_update()? > 0 {
++                return Ok(true);
++            }
++            p.start()?;
++            Ok(more)
++        }
++        State::Suspended | State::Running => Ok(false),
+         State::XRun => Ok(true), // Recover from this in next round
+         n => panic!("Unexpected pcm state {n:?}"),
+     }
+@@ -657,7 +675,9 @@
+         }
+         let pcm = &self.pcms[stream_id as usize];
+         let lck = pcm.lock().unwrap();
+-        if !matches!(lck.state(), State::Running) {
++        // mothershipOS: playback is started by the worker, once there is something to play
++        let playback = matches!(self.streams.read().unwrap()[stream_id as usize].direction, Direction::Output);
++        if !playback && !matches!(lck.state(), State::Running) {
+             // Fail gracefully if Start does not succeed.
+             if let Err(err) = lck.start() {
+                 log::error!("Could not start stream {stream_id}; ALSA returned: {err}");

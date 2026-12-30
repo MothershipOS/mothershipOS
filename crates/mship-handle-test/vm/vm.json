@@ -90,8 +90,18 @@
       "version": "1.0",
       "required": false
     },
+    "nfc": {
+      "contract": "mship.nfc",
+      "version": "1.0",
+      "required": false
+    },
     "sensors": {
       "contract": "mship.sensors",
+      "version": "1.0",
+      "required": false
+    },
+    "alarm": {
+      "contract": "mship.alarm",
       "version": "1.0",
       "required": false
     },

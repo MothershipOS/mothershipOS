@@ -1,6 +1,6 @@
 [Unit]
 Description=mothershipOS boot came up (the initramfs's boot counter starts again)
-After=multi-user.target ssh.service
+After=multi-user.target
 
 [Service]
 Type=oneshot

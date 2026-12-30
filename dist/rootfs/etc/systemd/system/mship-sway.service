@@ -18,7 +18,8 @@ Environment=LIBSEAT_BACKEND=seatd
 ExecStartPre=+/usr/local/sbin/mship-system session-setup
 EnvironmentFile=-/run/mothership/sway/env
 ExecStartPre=+/usr/local/sbin/mship-system splash-out
-ExecStart=/usr/bin/sway
+# sway with the lease_output command (host/sway), on mothershipOS's own configuration and no other
+ExecStart=/usr/local/bin/sway-mship -c /usr/share/mothership/sway.conf
 ExecStartPost=+/usr/local/sbin/mship-system splash-in
 # VMs started from the shell run in this unit; the kernel OOM-killing one must not stop the whole session
 OOMPolicy=continue

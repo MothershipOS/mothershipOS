@@ -1,7 +1,6 @@
 {
   "schema": 1,
   "name": "Handle test (Linux)",
-  "cid": 77,
   "min_mothership": "2026.1",
   "platform": {
     "id": "efi-virt-arm64",

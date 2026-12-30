@@ -15,7 +15,7 @@ const READ_INFO: u16 = 0x0004;
 const GET_CONNECTIONS: u16 = 0x0015;
 
 /// The controller as the kernel has it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Controller {
     pub address: String,
     pub version: u8,
@@ -23,6 +23,14 @@ pub struct Controller {
     pub powered: bool,
     pub br_edr: bool,
     pub le: bool,
+}
+
+/// Without the address: results are kept and passed on, and it identifies the phone.
+impl std::fmt::Debug for Controller {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} address, version {}, manufacturer {}, powered {}, br-edr {}, le {}", if no_address(&self.address) { "no" } else { "an" },
+               self.version, self.manufacturer, self.powered, self.br_edr, self.le)
+    }
 }
 
 /// The address of a controller that has none of its own.

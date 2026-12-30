@@ -1,0 +1,145 @@
+mothershipOS: a recording goes on in real time while its device delivers nothing: Linux fails a read (EIO) after 100 ms
+without a period. The phone's microphone starts late, and PipeWire gets over an overrun by starting the DSP's stream
+again. What is missing is silence, one period each period once a period and 50 ms passed without any sound, and the log
+says how much. It ends after 2 s: a device that is dead still fails.
+
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -199,8 +199,11 @@
+     pub inflight: VecDeque<(Request, u64)>,
+     /// frames written to the device since it was prepared
+     pub written: u64,
+-    /// mothershipOS: when a playback request was last completed, or there was none to complete
++    /// mothershipOS: when a playback request was last completed, or there was none to complete; when a recording last
++    /// got something, or went on with silence
+     pub moved: std::time::Instant,
++    /// mothershipOS: how long a recording has had silence in place of what its device didn't deliver
++    pub silent: std::time::Duration,
+ }
+ 
+ impl Default for Stream {
+@@ -218,6 +221,7 @@
+             inflight: VecDeque::new(),
+             written: 0,
+             moved: std::time::Instant::now(),
++            silent: std::time::Duration::ZERO,
+         }
+     }
+ }
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -459,6 +459,40 @@
+     }
+ }
+ 
++/// mothershipOS: how long a recording whose device delivers nothing goes on with silence. After that it stops, and the
++/// guest's read fails: a microphone that is dead is not a quiet one
++const SILENCE: Duration = Duration::from_secs(2);
++
++/// mothershipOS: the request in front, `period` long, is due as silence: the device has completed none for `still`, and
++/// `silent` was filled in since it last did
++fn due_as_silence(still: Duration, period: Duration, silent: Duration) -> bool {
++    still >= period + STANDSTILL && silent < SILENCE
++}
++
++/// mothershipOS: a recording goes on in real time while its device stands still (the phone's microphone is starting, or
++/// PipeWire is getting over an overrun, which on a DSP is a new start): what is missing is silence
++fn record_silence(p: &alsa::PCM, stream: &mut Stream, stream_id: usize) {
++    if !matches!(stream.state, PCMState::Start) {
++        return;
++    }
++    while let Some(request) = stream.requests.front_mut() {
++        let period = plays(p, request.len());
++        if period.is_zero() || !due_as_silence(stream.moved.elapsed(), period, stream.silent) {
++            return;
++        }
++        if stream.silent.is_zero() {
++            log::warn!("stream {stream_id}: the device delivers nothing, recording silence");
++        }
++        let rest = vec![0; request.len() - request.pos];
++        if let Err(err) = request.write_input(&rest) {
++            log::error!("Could not write silence to the guest: {err}");
++        }
++        stream.requests.pop_front();
++        stream.moved += period; // the next one is due a period later: real time
++        stream.silent += period;
++    }
++}
++
+ // Returns `Ok(true)` if the function should be called again, because there are
+ // are more data left to read.
+ fn read_samples_io(
+@@ -479,10 +513,11 @@
+             p.avail_update()?
+         }
+     };
++    let stream = &mut streams.write().unwrap()[stream_id];
+     if avail == 0 {
++        record_silence(p, stream, stream_id);
+         return Ok(false);
+     }
+-    let stream = &mut streams.write().unwrap()[stream_id];
+     let Some(request) = stream.requests.front_mut() else {
+         return Ok(false);
+     };
+@@ -514,6 +549,15 @@
+         .write_input(&buf[..n_bytes])
+         .expect("Could not write data to guest memory");
+ 
++    if n_bytes != 0 {
++        // it delivers, be it less than a period
++        stream.moved = Instant::now();
++        if !stream.silent.is_zero() {
++            log::warn!("stream {stream_id}: the device delivers again, {} ms were recorded as silence", stream.silent.as_millis());
++            stream.silent = Duration::ZERO;
++        }
++    }
++
+     let bytes_read = p.frames_to_bytes(frames_read.try_into().unwrap());
+     if request.pos >= request.len() || bytes_read == 0 {
+         stream.requests.pop_front();
+@@ -600,8 +644,8 @@
+                     std::thread::sleep(std::time::Duration::from_millis(2));
+                     continue 'empty_buffers;
+                 }
+-                // playback: woken in time to see a device that stands still (write_samples_io)
+-                alsa::poll::poll(&mut fds, if matches!(direction, Direction::Output) { 20 } else { 100 })?;
++                // woken in time to see a device that stands still (write_samples_io, record_silence)
++                alsa::poll::poll(&mut fds, 20)?;
+                 let lck = pcm.lock().unwrap();
+                 let _ = lck.revents(&fds);
+             }
+@@ -715,7 +759,12 @@
+         let pcm = &self.pcms[stream_id as usize];
+         let lck = pcm.lock().unwrap();
+         // mothershipOS: playback is started by the worker, once there is something to play
+-        let playback = matches!(self.streams.read().unwrap()[stream_id as usize].direction, Direction::Output);
++        let playback = {
++            let stream = &mut self.streams.write().unwrap()[stream_id as usize];
++            stream.moved = Instant::now();
++            stream.silent = Duration::ZERO;
++            matches!(stream.direction, Direction::Output)
++        };
+         if !playback && !matches!(lck.state(), State::Running) {
+             // Fail gracefully if Start does not succeed.
+             if let Err(err) = lck.start() {
+@@ -873,6 +922,19 @@
+     use crate::{stream::PcmParams, virtio_sound::*};
+ 
+     #[test]
++    fn test_due_as_silence() {
++        let ms = Duration::from_millis;
++        // a device that works completes a period every period, now and then two late
++        assert!(!due_as_silence(ms(10), ms(10), ms(0)));
++        assert!(!due_as_silence(ms(30), ms(10), ms(0)));
++        // before the guest gives up (100 ms), and period after period
++        assert!(due_as_silence(ms(60), ms(10), ms(0)));
++        assert!(due_as_silence(ms(60), ms(10), ms(600)));
++        // a dead device ends it
++        assert!(!due_as_silence(ms(60), ms(10), ms(2000)));
++    }
++
++    #[test]
+     fn test_device_buffer() {
+         // a guest's 10 ms periods and 80 ms: a graph's cycle of 1024 or 2048 frames finds enough
+         assert_eq!(device_buffer(240, 3840), 3840);

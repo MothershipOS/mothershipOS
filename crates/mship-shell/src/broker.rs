@@ -1,6 +1,10 @@
 //! mothershipd on the GLib main loop: one connection, requests with callbacks, subscribed topics kept current
 //! (pushed by the daemon on every change) and passed to listeners; reconnects when the daemon restarts (the state
 //! is then empty and listeners get None).
+//!
+//! While nobody sees the shell ([`Broker::hold`]: a VM has the display, or the screen is off) topics are kept but
+//! listeners hear of them only once it is seen again, and the topics mothershipd has to read for us ([`READ`]) are not
+//! subscribed: nothing is asked and nothing drawn behind a VM.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,6 +15,9 @@ use gtk::{gio, glib};
 use mship_core::api::{Message, Op, Request, SOCKET, Topic};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+/// what mothershipd reads again and again while someone subscribes
+const READ: &[Topic] = &[Topic::Host, Topic::Cpu];
 
 type Reply = Box<dyn FnOnce(Result<Value, String>)>;
 type Listener = Rc<dyn Fn(Option<&Value>)>;
@@ -23,6 +30,11 @@ struct Inner {
     out: RefCell<Option<gio::OutputStream>>,
     pending: RefCell<HashMap<u64, Reply>>,
     next: Cell<u64>,
+    held: Cell<bool>,
+    /// topics that changed while held
+    missed: RefCell<Vec<Topic>>,
+    /// called with every change of a topic, held or not
+    always: RefCell<Option<Rc<dyn Fn(Topic)>>>,
 }
 
 #[derive(Clone)]
@@ -67,6 +79,8 @@ impl Broker {
 
     fn lost(&self) {
         *self.0.out.borrow_mut() = None;
+        self.0.held.set(false);
+        self.0.missed.borrow_mut().clear();
         self.0.state.borrow_mut().clear();
         let topics = self.0.topics.borrow().clone();
         for t in topics {
@@ -82,7 +96,18 @@ impl Broker {
         match serde_json::from_str::<Message>(line) {
             Ok(Message::Event(e)) => {
                 self.0.state.borrow_mut().insert(e.event, e.data);
-                self.emit(e.event);
+                let always = self.0.always.borrow().clone();
+                if let Some(f) = always {
+                    f(e.event);
+                }
+                if self.0.held.get() && e.event != Topic::Keys {
+                    let mut m = self.0.missed.borrow_mut();
+                    if !m.contains(&e.event) {
+                        m.push(e.event);
+                    }
+                } else {
+                    self.emit(e.event);
+                }
             }
             Ok(Message::Reply(r)) => {
                 let cb = r.id.and_then(|id| self.0.pending.borrow_mut().remove(&id));
@@ -100,6 +125,30 @@ impl Broker {
         for f in ls {
             f(st.as_ref());
         }
+    }
+
+    /// f with every change of a topic, also while held.
+    pub fn always(&self, f: impl Fn(Topic) + 'static) {
+        *self.0.always.borrow_mut() = Some(Rc::new(f));
+    }
+
+    pub fn held(&self) -> bool {
+        self.0.held.get()
+    }
+
+    /// Nobody sees the shell (or someone does again: what was missed is passed on). True if that is new.
+    pub fn hold(&self, on: bool) -> bool {
+        if self.0.held.replace(on) == on {
+            return false;
+        }
+        let topics: Vec<Topic> = self.0.topics.borrow().iter().copied().filter(|t| READ.contains(t)).collect();
+        self.request(if on { Op::Unsubscribe { topics } } else { Op::Subscribe { topics } }, |_| {});
+        if !on {
+            for t in self.0.missed.take() {
+                self.emit(t);
+            }
+        }
+        true
     }
 
     pub fn connected(&self) -> bool {

@@ -7,16 +7,15 @@
 //!   IMEI (`+CGSN`), the packet-data commands (contexts are the host's: each is a QMI session routed to the VM's
 //!   data NIC), SMS delivery (`+CNMI` / `+CNMA`: incoming SMS come over QMI WMS);
 //! - **unsolicited** results from the modem's indications: registration, technology, signal, physical channels
-//!   (`%CGFPCCFG`: an NR secondary next to LTE is 5G NSA), incoming SMS (`+CMT`), call events (`RING`,
-//!   `NO CARRIER`);
+//!   (`%CGFPCCFG`: an NR secondary next to LTE is 5G NSA), incoming SMS (`+CMT`), call events (`RING`);
 //! - **everything else is standard 27.007** (SIM access, PIN, calls, DTMF, USSD, supplementary services, SMS send,
 //!   network selection) and goes to the modem's AT port as is; its unsolicited results that are ours to give are
-//!   dropped there (`modem_line`).
+//!   dropped there (`modem_line`), its answers get the simulator's form (`wire`).
 //!
 //! A VM that doesn't hold the handle talks to an **empty slot**: a modem without a SIM card and without service
 //! (`empty_slot`), so its radio stack settles instead of retrying.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::nas::{Net, Rat, Reg};
 
@@ -59,6 +58,8 @@ pub enum Route {
     Modem(Vec<u8>),
     /// start data on these contexts (answer: OK / ERROR)
     Activate(Vec<u8>),
+    /// Android 17: `AT+CGCONTRDP` starts the context (answer: Radio::details, or an error)
+    Details(u8),
     /// end the VM's data on these contexts (none: all); answer OK
     Deactivate(Vec<u8>),
     /// the incoming SMS delivered last: received (true) or refused; answer OK
@@ -95,11 +96,21 @@ pub struct Radio {
     /// the context defined last (`ATD*99***1#` dials it, as the simulator's RIL expects)
     defined: Option<u8>,
     told: Option<Told>,
+    /// The guest is Android 17's radio HAL (goldfish), not the older reference RIL: it alone sends `AT+CEREG=`. It differs in
+    /// what the simulator and the RIL read differently: `+CTEC`'s technology is a bit (LTE 32), not an index (5); it never
+    /// asks for the registration, only listens; `AT+CGDCONT` and `AT+CGCONTRDP` alone start a data call.
+    hal: bool,
+    /// tell it everything again, changed or not
+    retell: bool,
+    /// it has just connected (see RESTARTED)
+    connected: bool,
+    /// contexts it defined anew for another APN: it ended the call there without a word
+    redefined: BTreeSet<u8>,
 }
 
 impl Default for Radio {
     fn default() -> Self {
-        Self { creg: 0, cgreg: 0, cereg: 0, preferred: DEFAULT_PREFERRED, contexts: BTreeMap::new(), defined: None, told: None }
+        Self { creg: 0, cgreg: 0, cereg: 0, preferred: DEFAULT_PREFERRED, contexts: BTreeMap::new(), defined: None, told: None, hal: false, retell: false, connected: false, redefined: BTreeSet::new() }
     }
 }
 
@@ -114,15 +125,21 @@ impl Radio {
         let Some(cmd) = t.strip_prefix("AT") else { return Route::Modem(unit.to_vec()) };
         match cmd {
             "+CSQ" => return ok([csq(net)]),
-            "+CTEC?" => return ok([format!("+CTEC: {},{:x}", tech(net.rat).unwrap_or(5), self.preferred)]),
+            "+CTEC?" => return ok([format!("+CTEC: {},{:x}", self.tech(net.rat).unwrap_or(self.lte()), self.preferred)]),
             "+CTEC=?" => return ok([TECHS.to_string()]),
             "+CREG?" => return ok([format!("+CREG: {},{}", self.creg, reg_body(self.creg, net.cs, net, net.rat))]),
             // the simulator details the data registration by the voice registration's mode (its RIL reads the
             // data technology from there)
             "+CGREG?" => return ok([format!("+CGREG: {},{}", self.cgreg, reg_body(self.creg, net.ps, net, net.rat))]),
             "+CEREG?" => return ok([format!("+CEREG: {},{}", self.cereg, reg_body(self.creg, net.ps, net, net.rat))]),
-            "+COPS?" => return ok([cops(net, 0)]),
-            "+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?" => return ok([cops(net, 0), cops(net, 1), cops(net, 2)]),
+            "+COPS?" => return ok([cops(net, 2).unwrap_or_else(|| NO_OPERATOR.into())]),
+            OPERATOR => {
+                return match (0..3).map(|f| cops(net, f)).collect::<Option<Vec<_>>>() {
+                    Some(l) => ok(l),
+                    None => Route::Reply(vec![NO_SERVICE.into()]),
+                };
+            }
+            "+CGSN=2" => return ok([ids.imei.clone().unwrap_or_else(|| NO_IMEI.into())]),
             "+CICCID" => {
                 return match &ids.iccid {
                     Some(i) => ok([i.clone()]),
@@ -155,9 +172,15 @@ impl Radio {
             "+CMOD=0" | "+CMUT=0" | "+CSSN=0,1" | "+COLP=0" | "+CSCS=\"HEX\"" | "+CCWA=1" | "+CUSD=1" | "+CMGF=0" => return ok([]),
             _ => {}
         }
+        if let Some(l) = simulated(cmd) {
+            return ok([l.to_string()]);
+        }
         // radio off: only the radio (4), never minimum functionality (0), which also powers the SIM down; this
         // firmware's SIM init does not survive that (the card is gone until the modem restarts). Android's RIL
         // starts with AT+CFUN=0.
+        if cmd == "+CFUN=1" {
+            self.retell = self.hal; // it took itself for not registered when it switched the radio off
+        }
         if cmd == "+CFUN=0" {
             return Route::Modem(b"AT+CFUN=4\r".to_vec());
         }
@@ -181,6 +204,7 @@ impl Radio {
         }
         if let Some(n) = cmd.strip_prefix("+CEREG=") {
             self.cereg = n.trim().parse().unwrap_or(0);
+            (self.hal, self.retell, self.connected) = (true, true, true);
             return ok([]);
         }
         if let Some(rest) = cmd.strip_prefix("+CTEC=") {
@@ -200,7 +224,10 @@ impl Radio {
             return match f.first().and_then(|c| c.parse::<u8>().ok()) {
                 Some(cid) if cid > 0 => {
                     let ctx = Context { pdp: f.get(1).unwrap_or(&"IP").to_string(), apn: f.get(2).unwrap_or(&"").to_string() };
-                    self.contexts.insert(cid, ctx);
+                    let apn = ctx.apn.clone();
+                    if self.contexts.insert(cid, ctx).is_some_and(|old| !old.apn.eq_ignore_ascii_case(&apn)) && self.hal {
+                        self.redefined.insert(cid);
+                    }
                     self.defined = Some(cid);
                     ok([])
                 }
@@ -227,6 +254,9 @@ impl Radio {
         }
         if let Some(rest) = cmd.strip_prefix("+CGCONTRDP=") {
             let cid: u8 = rest.trim().parse().unwrap_or(0);
+            if self.hal && self.contexts.contains_key(&cid) {
+                return Route::Details(cid);
+            }
             return match (active.get(&cid), self.contexts.get(&cid)) {
                 (Some(a), Some(c)) => ok([format!("+CGCONTRDP: {cid},5,{},{},{},{}", c.apn, a.address, a.gateway, a.dns.join(" "))]),
                 _ => Route::Reply(vec!["+CME ERROR: 21".into()]), // invalid index
@@ -245,6 +275,36 @@ impl Radio {
         Route::Modem(unit.to_vec())
     }
 
+    /// The answer to Android 17's `AT+CGCONTRDP=<cid>` once the context is active: the APN in quotes, one DNS server (it takes
+    /// the rest of the line for one address).
+    pub fn details(&self, cid: u8, a: &Active) -> Vec<String> {
+        let apn = self.contexts.get(&cid).map_or("", |c| c.apn.as_str());
+        vec![format!("+CGCONTRDP: {cid},5,\"{apn}\",{},{},{}", a.address, a.gateway, a.dns.first().map_or("", String::as_str)), "OK".into()]
+    }
+
+    /// Did the guest define this context anew, so that a call on it is over? Asked once.
+    pub fn redefined(&mut self, cid: u8) -> bool {
+        self.redefined.remove(&cid)
+    }
+
+    /// Why Android 17 doesn't get a call on this context. It has one network card for all of them: a second call would take the
+    /// first one's address away. The phone's modem has no IMS.
+    pub fn refused(&self, cid: u8, active: &BTreeMap<u8, Active>) -> Option<&'static str> {
+        let apn = |c: &u8| self.contexts.get(c).map_or("", |x| x.apn.as_str());
+        if apn(&cid).eq_ignore_ascii_case("ims") {
+            return Some("no IMS");
+        }
+        active.keys().any(|c| *c != cid && !apn(c).eq_ignore_ascii_case(apn(&cid))).then_some("another call is up")
+    }
+
+    fn tech(&self, rat: Option<Rat>) -> Option<u8> {
+        tech(rat).map(|t| if self.hal { 1 << t } else { t })
+    }
+
+    fn lte(&self) -> u8 {
+        if self.hal { 32 } else { 5 }
+    }
+
     /// The unsolicited results for what changed since the VM was last told. The first time only the signal and the
     /// physical channels: the RIL queries registration itself, but Android waits for signal reports. While the
     /// guest's screen is off (`AT+CREG=1`) signal and channels are not reported: they would only wake it.
@@ -255,11 +315,21 @@ impl Radio {
             ps: (net.ps, net.area, net.cell, net.rat),
             rat: net.rat,
             csq: csq(net),
-            channels: channels(net, active),
+            channels: channels(net, active, self.hal),
         };
         if !awake && let Some(old) = &self.told {
             now.csq = old.csq.clone();
             now.channels = old.channels.clone();
+        }
+        if std::mem::take(&mut self.retell) {
+            let mut out: Vec<String> = if std::mem::take(&mut self.connected) { RESTARTED.map(Into::into).to_vec() } else { vec![] };
+            out.extend([format!("+CREG: {}", reg_body(2, net.cs, net, net.rat)), format!("+CGREG: {}", reg_body(2, net.ps, net, net.rat)),
+                        format!("+CEREG: {}", reg_body(2, net.ps, net, net.rat))]);
+            out.extend(self.tech(net.rat).map(|t| format!("+CTEC: {t}")));
+            out.push(now.csq.clone());
+            out.extend(now.channels.clone());
+            self.told = Some(now);
+            return out;
         }
         let Some(old) = self.told.replace(now.clone()) else { return [vec![now.csq], now.channels].concat() };
         let mut out = vec![];
@@ -275,7 +345,7 @@ impl Radio {
             }
         }
         if old.rat != now.rat
-            && let Some(t) = tech(net.rat)
+            && let Some(t) = self.tech(net.rat)
         {
             out.push(format!("+CTEC: {t}"));
         }
@@ -294,10 +364,64 @@ impl Radio {
     }
 }
 
+/// the operator in all three formats, as both of Android's radio stacks ask for it
+const OPERATOR: &str = "+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?";
+/// To Android 17's HAL when it connects, as if the modem had restarted: it looks at the SIM again only when the radio's state
+/// changes, and connects anew when the modem was lent to its VM or taken away. Its setup ends with `AT+CFUN?`, so it learns the
+/// real state after this.
+const RESTARTED: [&str; 2] = ["+CFUN: 0", "+CFUN: 1"];
+const NO_OPERATOR: &str = "+COPS: 0,0,0";
+const NO_SERVICE: &str = "+CME ERROR: 30";
+/// Android 17's radio HAL takes no error for the IMEI
+const NO_IMEI: &str = "000000000000000";
+
+/// What the simulator answers and a real modem may refuse. Android 17's radio HAL takes only the value for these.
+fn simulated(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        "+CCSS?" => "+CCSS: 0",
+        "+WRMP?" => "+WRMP: 0",
+        "+CUSATD?" => "+CUSATD: 0,1",
+        _ if cmd.starts_with("+CUSATE=") => "+CUSATE: 0",
+        _ if cmd.starts_with("+CUSATT=") => "+CUSATT: 0",
+        _ => return None,
+    })
+}
+
+/// Answers and unsolicited lines as they go to a guest: every line ends with one CR, nothing in front, no empty lines. The
+/// simulator writes them so. Android 17's radio HAL (goldfish) looks for "\rOK\r": with a modem's CR LF it takes no value
+/// that comes before an OK, and hangs. Android 16's RIL takes either. In the same way it knows no final result but OK and
+/// the simulator's `+CME ERROR`s, and values without quotes.
+pub fn wire(text: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for l in text.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()) {
+        out += &line(l);
+        out.push('\r');
+    }
+    out.into_bytes()
+}
+
+fn line(l: &str) -> String {
+    // the CME errors the HAL knows
+    const CME: &[&str] = &["3", "4", "10", "11", "12", "14", "16", "20", "21", "22", "27", "30", "32", "50", "53", "56"];
+    let (name, value) = l.split_once(':').map_or((l, ""), |(n, v)| (n, v.trim()));
+    match name {
+        ">" => "> ".into(), // the prompt for an SMS PDU
+        "ERROR" => "+CME ERROR: 4".into(),
+        "NO CARRIER" | "BUSY" | "NO ANSWER" | "NO DIALTONE" => NO_SERVICE.into(),
+        "+CME ERROR" if !CME.contains(&value) => "+CME ERROR: 4".into(),
+        "+CFUN" if value.starts_with('4') => "+CFUN: 0".into(), // the radio off (see Radio::command)
+        "+CCHO" => value.into(),
+        "+CPINR" => format!("{name}: {}", value.replace(", ", ",")),
+        "+CLCC" => format!("{name}: {}", value.replace('"', "").split(',').take(7).collect::<Vec<_>>().join(",")),
+        "+CRSM" | "+CSIM" | "+CGLA" | "+CSCA" => format!("{name}: {}", value.replace('"', "")),
+        _ => l.into(),
+    }
+}
+
 /// The answer of an empty slot (a modem with no SIM card, no service, no calls) to one command unit.
 pub fn empty_slot(unit: &[u8]) -> Vec<String> {
     const NO_SIM: &[&str] = &["+CPIN", "+CRSM", "+CSIM", "+CLCK", "+CIMI", "+CICCID", "+CCHO", "+CCHC", "+CGLA", "+CPWD",
-                              "+CPINR", "+CNUM", "+CMGS", "+CMGW", "+CUSD=", "+CCFC", "+CCWA=", "+CLIR=", "^MBAU"];
+                              "+CPINR", "+CNUM", "+CMGS", "+CMGW", "+CUSD=", "+CCFC", "+CCWA=", "+CLIR", "+CLIP", "+CGCONTRDP", "^MBAU"];
     let t = String::from_utf8_lossy(unit).trim().to_ascii_uppercase();
     if unit.last().is_some_and(|c| *c == 0x1a || *c == 0x1b) {
         return vec!["+CME ERROR: 10".into()];
@@ -311,12 +435,18 @@ pub fn empty_slot(unit: &[u8]) -> Vec<String> {
         "+CREG?" => Some("+CREG: 0,0".into()),
         "+CGREG?" => Some("+CGREG: 0,0".into()),
         "+CEREG?" => Some("+CEREG: 0,0".into()),
-        "+COPS?" => Some("+COPS: 0".into()),
-        "+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?" => return vec!["+COPS: 0".into(), "+COPS: 0".into(), "+COPS: 0".into(), "OK".into()],
-        _ => None,
+        "+COPS?" => Some(NO_OPERATOR.into()),
+        OPERATOR => return vec![NO_SERVICE.into()],
+        "+CGSN=2" => Some(NO_IMEI.into()),
+        "+CSCA?" => Some("+CSCA: ,129".into()),
+        _ if cmd.starts_with("+CTEC=") => Some("+CTEC: DONE".into()),
+        _ => simulated(cmd).map(Into::into),
     };
     if let Some(l) = line {
         return vec![l, "OK".into()];
+    }
+    if cmd.starts_with("+CEREG=") {
+        return RESTARTED.into_iter().chain(["+CREG: 0", "+CGREG: 0", "+CEREG: 0", "OK"]).map(Into::into).collect();
     }
     // the notifications goldfish's radio HAL switches on at setup (it gives up on anything but OK): no SIM needed
     if cmd == "+CUSD=1" || cmd == "+CCWA=1" {
@@ -326,7 +456,7 @@ pub fn empty_slot(unit: &[u8]) -> Vec<String> {
         return vec!["+CME ERROR: 10".into()]; // SIM not inserted
     }
     if cmd.starts_with('D') || cmd == "A" || cmd.starts_with("+CGACT=1") || cmd.starts_with("+CGDATA") {
-        return vec!["NO CARRIER".into()];
+        return vec![NO_SERVICE.into()];
     }
     vec!["OK".into()] // settings, queries with nothing to list (calls, contexts)
 }
@@ -374,17 +504,16 @@ fn reg_body(n: u8, stat: Reg, net: &Net, rat: Option<Rat>) -> String {
     }
 }
 
-/// `+COPS:` in format 0 (long name), 1 (short name), 2 (numeric).
-fn cops(net: &Net, format: u8) -> String {
-    let Some(p) = net.plmn.as_ref().filter(|_| net.cs.registered() || net.ps.registered()) else { return "+COPS: 0".into() };
+/// `+COPS:` in format 0 (long name), 1 (short name), 2 (numeric), without quotes, as the simulator says it. None: no service.
+fn cops(net: &Net, format: u8) -> Option<String> {
+    let p = net.plmn.as_ref().filter(|_| net.cs.registered() || net.ps.registered())?;
     let name = match format {
         0 if !p.long.is_empty() => p.long.clone(),
         1 if !p.short.is_empty() => p.short.clone(),
         0 | 1 if !p.short.is_empty() || !p.long.is_empty() => if p.long.is_empty() { p.short.clone() } else { p.long.clone() },
         _ => p.numeric(),
     };
-    let format = if name == p.numeric() { 2 } else { format };
-    format!("+COPS: 0,{format},\"{name}\"")
+    Some(format!("+COPS: 0,{format},{name}"))
 }
 
 /// The simulator's `+CSQ`: gsm_rssi, gsm_ber, cdma_dbm, cdma_ecio, evdo_dbm, evdo_ecio, evdo_snr, lte_rssi,
@@ -425,20 +554,16 @@ pub fn csq(net: &Net) -> String {
 
 /// Physical channel configurations (`%CGFPCCFG: <status>,<bandwidth>,<technology>,<frequency range>,<cid>`) per
 /// active context: the serving cell (1 = primary), and with EN-DC the NR cell (2 = secondary). Bandwidth and
-/// frequency range are not known here (0).
-fn channels(net: &Net, active: &BTreeMap<u8, Active>) -> Vec<String> {
+/// frequency range are not known here (0). The technology is a bit (LTE 32), for Android 17's HAL (`hal`) an index (5).
+fn channels(net: &Net, active: &BTreeMap<u8, Active>, hal: bool) -> Vec<String> {
     let Some(rat) = net.rat.filter(|_| net.ps.registered()) else { return vec![] };
-    let primary = match rat {
-        Rat::Gsm => 1,
-        Rat::Umts => 2,
-        Rat::Lte => 32,
-        Rat::Nr => 64,
-    };
+    let form = |r| tech(Some(r)).map_or(0, |t| if hal { t } else { 1 << t });
+    let (primary, nr) = (form(rat), form(Rat::Nr));
     let mut out = vec![];
     for cid in active.keys() {
         out.push(format!("%CGFPCCFG: 1,0,{primary},0,{cid}"));
         if net.endc() {
-            out.push(format!("%CGFPCCFG: 2,0,64,0,{cid}"));
+            out.push(format!("%CGFPCCFG: 2,0,{nr},0,{cid}"));
         }
     }
     out
@@ -452,27 +577,23 @@ fn mode_preference(mask: u32) -> u16 {
 }
 
 /// The +CMT unsolicited result (PDU mode) for a 3GPP TPDU as WMS gives it (no SMSC address): the PDU gets an empty
-/// SMSC address ("00"), the length counts the TPDU only.
+/// SMSC address ("00"). `0` as the simulator says it, not 27.005's `,<length>`: Android 17's HAL wants one number there and
+/// drops the message otherwise.
 pub fn cmt(tpdu: &[u8]) -> Option<String> {
     if tpdu.is_empty() {
         return None;
     }
     let hex: String = tpdu.iter().map(|b| format!("{b:02X}")).collect();
-    Some(format!("+CMT: ,{}\r\n00{hex}", tpdu.len()))
+    Some(format!("+CMT: 0\r\n00{hex}"))
 }
 
 /// The result for a QMI VOICE All Call Status "Call Information" (count, then per call: id, state, type, direction,
-/// mode, multipart, ALS): RING while a call is incoming or waiting, NO CARRIER when one ended.
+/// mode, multipart, ALS): RING while a call is incoming or waiting, and when one ended: for both of Android's radio stacks it
+/// means "look at the calls again" (`NO CARRIER` is no word of the simulator's; Android 17's HAL chokes on it).
 pub fn call_event(info: &[u8]) -> Option<&'static str> {
     let n = *info.first()? as usize;
     let states: Vec<u8> = info.get(1..1 + 7 * n)?.chunks(7).map(|c| c[1]).collect();
-    if states.iter().any(|s| *s == 0x02 || *s == 0x07) {
-        Some("RING")
-    } else if states.contains(&0x09) {
-        Some("NO CARRIER")
-    } else {
-        None
-    }
+    states.iter().any(|s| matches!(s, 0x02 | 0x07 | 0x09)).then_some("RING")
 }
 
 #[cfg(test)]
@@ -519,7 +640,12 @@ mod tests {
         assert_eq!(q("AT+CGREG?", &mut r)[0], "+CGREG: 0,1,\"2a3b\",\"1234567\",7"); // detailed by +CREG's mode
         assert_eq!(q("AT+CTEC?", &mut r)[0], "+CTEC: 5,63");
         assert_eq!(q("AT+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?", &mut r),
-                   ["+COPS: 0,0,\"O2 - SK\"", "+COPS: 0,1,\"O2\"", "+COPS: 0,2,\"23106\"", "OK"]);
+                   ["+COPS: 0,0,O2 - SK", "+COPS: 0,1,O2", "+COPS: 0,2,23106", "OK"]);
+        assert_eq!(q("AT+COPS?", &mut r), ["+COPS: 0,2,23106", "OK"]);
+        // out of service
+        let out = Net { cs: Reg::Searching, ps: Reg::Searching, ..lte() };
+        assert_eq!(reply(r.command(b"AT+COPS?\r", &out, &ids, &none)), ["+COPS: 0,0,0", "OK"]);
+        assert_eq!(reply(r.command(b"AT+COPS=3,0;+COPS?;+COPS=3,1;+COPS?;+COPS=3,2;+COPS?\r", &out, &ids, &none)), ["+CME ERROR: 30"]);
         assert_eq!(q("AT+CICCID", &mut r), ["+CME ERROR: 10"]);
         assert_eq!(r.command(b"AT+CPIN?\r", &net, &ids, &none), Route::Modem(b"AT+CPIN?\r".to_vec()));
     }
@@ -536,6 +662,53 @@ mod tests {
         assert_eq!(reply(r.command(b"AT+CGCONTRDP=3", &net, &ids, &act))[0], "+CGCONTRDP: 3,5,o2internet,10.0.0.2/30,10.0.0.1,1.1.1.1 8.8.8.8");
         assert_eq!(r.command(b"AT+CGACT=0,3", &net, &ids, &act), Route::Deactivate(vec![3]));
         assert_eq!(reply(r.command(b"AT+CGACT=1,0", &net, &ids, &act)), ["OK"]);
+    }
+
+    /// Android 17's radio HAL with the modem lent to it (goldfish hals/radio: RadioNetwork, RadioData).
+    #[test]
+    fn android_17() {
+        let (mut r, mut net, ids) = (Radio::default(), lte(), Ids::default());
+        let mut act = BTreeMap::new();
+        r.command(b"ATE0Q0V1\r", &net, &ids, &act);
+        r.changes(&net, &act);
+        for c in ["AT+CREG=2\r", "AT+CGREG=2\r", "AT+CEREG=2\r"] {
+            assert_eq!(reply(r.command(c.as_bytes(), &net, &ids, &act)), ["OK"]);
+        }
+        // it never asks for the registration: it is told
+        let c = r.changes(&net, &act);
+        assert_eq!(c[..2], ["+CFUN: 0", "+CFUN: 1"]);
+        let c = &c[2..];
+        assert_eq!(c[..4], ["+CREG: 1,\"2a3b\",\"1234567\",7", "+CGREG: 1,\"2a3b\",\"1234567\",7", "+CEREG: 1,\"2a3b\",\"1234567\",7", "+CTEC: 32"]);
+        assert!(c[4].starts_with("+CSQ: "));
+        assert!(r.changes(&net, &act).is_empty());
+        assert_eq!(reply(r.command(b"AT+CTEC?\r", &net, &ids, &act))[0], "+CTEC: 32,63");
+        net.rat = Some(Rat::Umts);
+        assert!(r.changes(&net, &act).contains(&"+CTEC: 2".to_string()));
+        // the radio off and on, the network the same
+        r.command(b"AT+CFUN=1\r", &net, &ids, &act);
+        assert!(r.changes(&net, &act)[0].starts_with("+CREG: 1,"));
+
+        // a data call
+        assert_eq!(reply(r.command(b"AT+CGDCONT=1,\"IPV4V6\",\"o2internet\",,0,0\r", &net, &ids, &act)), ["OK"]);
+        assert_eq!(r.command(b"AT+CGCONTRDP=1\r", &net, &ids, &act), Route::Details(1));
+        assert_eq!(r.refused(1, &act), None);
+        let a = Active { address: "10.0.0.2/30".into(), gateway: "10.0.0.1".into(), dns: vec!["1.1.1.1".into(), "8.8.8.8".into()] };
+        assert_eq!(r.details(1, &a), ["+CGCONTRDP: 1,5,\"o2internet\",10.0.0.2/30,10.0.0.1,1.1.1.1", "OK"]);
+        act.insert(1, a);
+        net.rat = Some(Rat::Lte);
+        assert!(r.changes(&net, &act).contains(&"%CGFPCCFG: 1,0,5,0,1".to_string()));
+        // one more beside it
+        r.command(b"AT+CGDCONT=2,\"IP\",\"mms\",,0,0\r", &net, &ids, &act);
+        assert!(r.refused(2, &act).is_some());
+        r.command(b"AT+CGDCONT=3,\"IP\",\"IMS\",,0,0\r", &net, &ids, &act);
+        assert_eq!(r.refused(3, &BTreeMap::new()), Some("no IMS"));
+        // the same again: the call goes on; another APN in its place: it is over
+        r.command(b"AT+CGDCONT=1,\"IPV4V6\",\"O2internet\",,0,0\r", &net, &ids, &act);
+        assert!(!r.redefined(1));
+        r.command(b"AT+CGDCONT=1,\"IP\",\"mms\",,0,0\r", &net, &ids, &act);
+        assert!(r.redefined(1) && !r.redefined(1));
+        r.reset();
+        assert_eq!(reply(r.command(b"AT+CTEC?\r", &net, &ids, &act))[0], "+CTEC: 5,63"); // Android 16's RIL: an index
     }
 
     #[test]
@@ -571,7 +744,38 @@ mod tests {
         assert_eq!(empty_slot(b"AT+CREG?\r"), ["+CREG: 0,0", "OK"]);
         assert_eq!(empty_slot(b"ATE0Q0V1\r"), ["OK"]);
         assert_eq!(empty_slot(b"AT+CLCC\r"), ["OK"]);
-        assert_eq!(empty_slot(b"ATD112;\r"), ["NO CARRIER"]);
+        assert_eq!(empty_slot(b"ATD112;\r"), ["+CME ERROR: 30"]);
+    }
+
+    /// The bytes Android 17's radio HAL takes (goldfish hals/radio, AtResponse::parse and the filters of its requests).
+    #[test]
+    fn what_android_17_takes() {
+        // its parser: a value of several lines, or without a name, ends at "\rOK\r"; any other line at its CR
+        let value = |b: &[u8]| {
+            let s = String::from_utf8(b.to_vec()).unwrap();
+            let multi = ["+COPS:", "+CLCC:", "+CCFCU:", "+CGDCONT:"].iter().any(|p| s.starts_with(p)) || !s.starts_with(['+', '%', '^', 'O', '>']);
+            s.find(if multi { "\rOK\r" } else { "\r" }).map(|i| s[..i].to_string())
+        };
+        let empty = |c: &str| value(&wire(&empty_slot(c.as_bytes()).join("\r\n")));
+        for (cmd, want) in [
+            ("AT+CGSN=2", "000000000000000"), ("AT+COPS?", "+COPS: 0,0,0"), (&format!("AT{OPERATOR}"), "+CME ERROR: 30"),
+            ("AT+CTEC?", "+CTEC: 5,63"), ("AT+CTEC=32,\"63\"", "+CTEC: DONE"), ("AT+CPIN?", "+CME ERROR: 10"), ("AT+CLCC", "OK"),
+            ("AT+CCSS?", "+CCSS: 0"), ("AT+CUSATD?", "+CUSATD: 0,1"), ("AT+CLIR?", "+CME ERROR: 10"), ("AT+CLIP?", "+CME ERROR: 10"),
+        ] {
+            assert_eq!(empty(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        assert_eq!(value(b"\r\n000000000000000\r\n\r\nOK\r\n"), None); // as a modem writes it: never
+        // from the modem itself
+        assert_eq!(wire("\r\n262011234567890\r\n\r\nOK\r\n"), b"262011234567890\rOK\r");
+        assert_eq!(wire("+CRSM: 144,0,\"6F07\"\r\n"), b"+CRSM: 144,0,6F07\r");
+        assert_eq!(wire("+CLCC: 2,0,3,0,0,\"+421900000000\",145,\"x\""), b"+CLCC: 2,0,3,0,0,+421900000000,145\r");
+        assert_eq!(wire("+CCHO: 1\r\n\r\nOK\r\n"), b"1\rOK\r");
+        assert_eq!(wire("\r\n> "), b"> \r");
+        assert_eq!(wire("+CME ERROR: 148"), b"+CME ERROR: 4\r");
+        assert_eq!(wire("ERROR"), b"+CME ERROR: 4\r");
+        // unsolicited: an SMS and its PDU
+        assert_eq!(wire(&cmt(&[0x04, 0x0c]).unwrap()), b"+CMT: 0\r00040C\r");
+        assert_eq!(wire("RING"), b"RING\r");
     }
 
     #[test]
@@ -590,9 +794,9 @@ mod tests {
 
     #[test]
     fn sms_and_calls() {
-        assert_eq!(cmt(&[0x04, 0x0c, 0x91, 0xaa]).unwrap(), "+CMT: ,4\r\n00040C91AA");
+        assert_eq!(cmt(&[0x04, 0x0c, 0x91, 0xaa]).unwrap(), "+CMT: 0\r\n00040C91AA");
         assert_eq!(call_event(&[1, 1, 2, 0, 2, 3, 0, 0]), Some("RING"));
-        assert_eq!(call_event(&[1, 1, 9, 0, 2, 3, 0, 0]), Some("NO CARRIER"));
+        assert_eq!(call_event(&[1, 1, 9, 0, 2, 3, 0, 0]), Some("RING"));
         assert_eq!(call_event(&[1, 1, 3, 0, 2, 3, 0, 0]), None);
     }
 }

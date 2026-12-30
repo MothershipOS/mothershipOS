@@ -23,6 +23,7 @@ const RADIO: &str = "dmesg (the Wi-Fi driver and firmware), `iw dev`";
 // ops and attributes of the wire protocol
 const HELLO: u16 = 1;
 const SCAN: u16 = 2;
+const CONNECT: u16 = 4;
 const SET_MAC: u16 = 6;
 const SCAN_RESULT: u64 = 66;
 const SCAN_DONE: u16 = 67;
@@ -30,6 +31,7 @@ const ATTACHED: u16 = 71;
 const DETACHED: u16 = 72;
 const A_VERSION: u16 = 1;
 const A_STATUS: u16 = 2;
+const A_SSID: u16 = 3;
 const A_BSSID: u16 = 4;
 const A_FREQ: u16 = 6;
 const A_MAC: u16 = 17;
@@ -62,6 +64,7 @@ pub trait Radio {
     fn connection(&mut self) -> Option<String>;
     fn reconnect(&mut self, wait: Duration) -> bool;
     fn wiring(&mut self, tap: &str, iface: &str) -> Wiring;
+    fn own_mac(&mut self) -> String;
     fn mac(&mut self, iface: &str) -> String;
     /// frames on an interface from now on: how many carried `payload` within the time
     fn sniff(&mut self, tap: &str) -> Box<dyn FnMut(&[u8], Duration) -> usize>;
@@ -168,7 +171,7 @@ fn card(c: &dyn Ctx) -> Step<vmnet::Nic> {
     let vm = c.vm();
     // the same plan mothershipd makes the cards from
     vmnet::load(&vm.name)
-        .unwrap_or_else(|| vmnet::plan_for(&vm.name, &json!({"cid": vm.cid, "platform": {"id": "cuttlefish-arm64"}})))
+        .unwrap_or_else(|| vmnet::plan_for(&vm.name, "cuttlefish-arm64", vm.cid))
         .card("wifi").cloned()
         .ok_or_else(|| fail(format!("{} has no wifi card", vm.name), "mothershipd vms.rs, crates/mship-core/src/vmnet.rs"))
 }
@@ -328,6 +331,24 @@ fn limits(c: &mut dyn Ctx, r: &mut dyn Radio) -> Step<String> {
             let _ = guest(c, "wait", json!({"op": SCAN_DONE, "ms": 12_000}));
         }
     }
+    // a network and an access point that aren't there: refused before the radio is asked
+    let mut b = random::<6>();
+    b[0] = b[0] & 0xfc | 2;
+    let ap = [attr(A_SSID, hex(&random::<8>()).as_bytes()), attr(A_BSSID, &b)].concat();
+    for (what, a) in [("on that channel", [ap.clone(), attr(A_FREQ, &other.to_le_bytes())].concat()), ("on an unknown channel", ap)] {
+        let s = request(c, CONNECT, &a)?;
+        if s != -i64::from(libc::EINVAL) {
+            wrong.push(format!("joining an access point {what}, which wasn't heard in wifi:{band}, should be refused (-22); status {s}"));
+        }
+    }
+    let host = r.own_mac();
+    if let Ok(m) = <[u8; 6]>::try_from(unhex(&host.replace(':', ""))) {
+        let s = request(c, SET_MAC, &attr(A_MAC, &m))?;
+        // its own or a random one: the phone may have either
+        if s != -i64::from(libc::EADDRINUSE) && s != -i64::from(libc::EINVAL) {
+            wrong.push(format!("the phone's own MAC address should be refused; status {s}"));
+        }
+    }
     let s = request(c, SET_MAC, &attr(A_MAC, &[0x00, 0x16, 0x3e, 1, 2, 3]))?;
     if s != -i64::from(libc::EINVAL) {
         wrong.push(format!("a manufacturer's MAC address should be refused (-22); status {s}"));
@@ -345,9 +366,9 @@ fn limits(c: &mut dyn Ctx, r: &mut dyn Radio) -> Step<String> {
         wrong.push(format!("the guest's random MAC {mac} should be on {iface}: status {s}, it has {is}"));
     }
     if !wrong.is_empty() {
-        return Err(fail(wrong.join("; "), "wifi.rs r_scan, r_set_mac, handle"));
+        return Err(fail(wrong.join("; "), "wifi.rs scan_channels, choose, may_have, handle"));
     }
-    Ok(format!("{other} MHz, a manufacturer's MAC and an unknown request refused; the guest's random MAC is on {iface}"))
+    Ok(format!("{other} MHz (scan and join), a manufacturer's and the phone's MAC and an unknown request refused; the guest's random MAC is on {iface}"))
 }
 
 fn join(c: &mut dyn Ctx) -> Outcome {

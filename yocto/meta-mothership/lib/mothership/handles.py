@@ -1,9 +1,9 @@
 """The handles a phone has to provide (handles.json) against what it says it has (its handles.json and device.json) and what
 the handle tests found on it (its handle-results.json, written by `mship-dev handles`).
 
-As a program, for ./build and `cargo xtask`: handles.py check|warn|stamp <top> <device>
-  check   what stops a build, before it starts (exit 1); warn: what is wrong and ignored, or untested
-          (ignored: the device's yocto/known-gaps.json "handles", {handle: why}, and MSHIP_IGNORE_HANDLES)
+As a program, for ./build and `mship-dev handles`: handles.py check|warn|stamp <top> <device>
+  check   what stops a build, before it starts (exit 1), a speaker without its protection included (protection.py); warn: what is wrong and ignored, or untested
+          (ignored: what the device's device.json gives a reason for not having, and MSHIP_IGNORE_HANDLES)
   stamp   what this tree builds, as `<boot> <system>` (see stamp())
 Environment: MSHIP_IGNORE_HANDLES: handles to do without; MSHIP_RELEASE: 1 for a release, which every handle must have
 been tested for."""
@@ -14,6 +14,11 @@ import os
 import re
 import sys
 import time
+
+if __package__:
+    from . import protection
+else:
+    import protection
 
 
 def load(path):
@@ -36,6 +41,25 @@ def missing(required, provided, hardware, has_config):
     return out
 
 
+def known(required, hardware):
+    """{handle: why} the port says, in words, that the phone doesn't have. The one list of them: on the phone the same
+    answers decide what is offered to VMs (Handle::by_port, crates/mship-core/src/handle.rs)"""
+    said = {h: hardware.get(r["hardware"]) for h, r in required.items() if r.get("hardware")}
+    return {h: why for h, why in said.items() if isinstance(why, str) and why.strip()}
+
+
+def unsaid(required, hardware, wake):
+    """[what the port doesn't say]: for each handle it has that something can arrive on for a sleeping VM, whether that wakes the
+    phone (device.json wake.<reason>: true, or in words why not; docs/hardware-handles.md 2c)"""
+    asked = {}
+    for h, r in required.items():
+        if r.get("wake") and (not r.get("hardware") or hardware.get(r["hardware"]) is True):
+            asked.setdefault(r["wake"], []).append(h)
+    said = lambda a: a is True or isinstance(a, str) and a.strip()
+    return ["device.json: wake.%s isn't said: true, or in words why %s can't wake the sleeping phone" % (k, ", ".join(hs)) for k, hs in asked.items() if not said(wake.get(k))] + \
+           ["device.json: unknown wake.%s" % k for k in wake if k not in {r.get("wake") for r in required.values()}]
+
+
 def unproven(provided, compatibles, modules, driven_by_core=()):
     """{handle: what isn't in the device tree or the kernel}. compatibles: [[compatible]] of the enabled nodes"""
     out = {}
@@ -55,16 +79,10 @@ def unproven(provided, compatibles, modules, driven_by_core=()):
     return out
 
 
-def mistakes(required, provided, ignore, gaps=()):
+def mistakes(required, provided, ignore):
     """Names that aren't handles: in the device's lists, in what to ignore"""
     return ["the device's handles.json: %s is no handle of handles.json" % h for h in provided if h not in required] + \
-           ["--ignore-handles %s: no such handle (handles.json)" % i for i in ignore if not any(match(i, h) for h in required)] + \
-           ["known-gaps.json: %s is no handle of handles.json" % h for h in gaps if h not in required]
-
-
-def stale(gaps, gone):
-    """Known gaps that are none: the phone has the handle"""
-    return [h for h in gaps if h not in gone]
+           ["--ignore-handles %s: no such handle (handles.json)" % i for i in ignore if not any(match(i, h) for h in required)]
 
 
 def match(pattern, handle):
@@ -96,7 +114,7 @@ def advice(gone):
 BOOT = (("kernel", r"sources\.lock\.json|configs/.*"), ("crates/mship-init", r".*"),
         ("yocto/meta-mothership/recipes-bsp/boot-image/files", r"boot\.its"),
         ("devices/%s", r"port\.json|kernel/(patches|configs|drivers|dts)/.*|kernel/stage1\.cmdline|boot/[^/]+\.(dtsi?|json|png)"))
-SYSTEM = ((".", r"Cargo\.(toml|lock)"), ("crates", r"(?!(mship-dev|mship-handle-test|mship-testguest)/).*"), ("dist", r".*"), ("host", r".*"),
+SYSTEM = ((".", r"Cargo\.(toml|lock)|host-layout\.json"), ("crates", r"(?!(mship-dev|mship-handle-test|mship-testguest)/).*"), ("dist", r".*"), ("host", r".*"),
           ("devices/%s", r"rootfs/.*|firmware/firmware\.json|yocto/firmware\.json"))
 
 
@@ -148,6 +166,12 @@ def stamp(top, device):
     return {"boot": digest(top, boot_inputs(top, device)), "system": digest(top, inputs(top, device, SYSTEM))}
 
 
+def shared_sources(top):
+    """What the system image is made of: the same for every phone"""
+    shared = tuple(x for x in SYSTEM if "%s" not in x[0])
+    return digest(top, inputs(top, "", shared + (("yocto", r"layers\.lock|local\.conf"), ("yocto/docker", r".*"), ("yocto/meta-mothership", r".*"))))
+
+
 def untested(required, handles, results, now):
     """{handle: why its tests don't count} for the `handles` a phone has. results: handle-results.json; now: stamp()"""
     out = {}
@@ -167,7 +191,9 @@ def untested(required, handles, results, now):
             out[h] = "failed: %s%s" % (of("fail")[0]["case"], more(of("fail")))
         elif len(fresh) < len(rows):
             old = [r for r in rows if r not in fresh]
-            out[h] = "%d of %d cases were tested with another build, the last on %s" % (len(old), len(rows), time.strftime("%Y-%m-%d", time.gmtime(max(r.get("at", 0) for r in old))))
+            n = lambda what: sum(r["result"] == what for r in old)
+            out[h] = "%d of %d cases have a result of another build only (%d passed, %d failed, %d neither), the last of %s" % (
+                len(old), len(rows), n("pass"), n("fail"), len(old) - n("pass") - n("fail"), time.strftime("%Y-%m-%d", time.gmtime(max(r.get("at", 0) for r in old))))
         elif own and all(r["result"] == "not_here" for r in own):
             out[h] = "the device says it has it, the tests didn't find it: %s" % own[0]["case"]
         elif of("not_run"):
@@ -198,15 +224,13 @@ def main(what, top, device):
     etc = dev + "/rootfs/etc/mothership/"
     required = load(top + "/handles.json")
     provided = load(dev + "/handles.json") if os.path.exists(dev + "/handles.json") else {}
-    gaps = load_optional(dev + "/yocto/known-gaps.json").get("handles", {})
     with open(etc + "device.json") as f:
-        hardware = json.load(f).get("hardware", {})
+        said = json.load(f)
+    hardware = said.get("hardware", {})
     ignore = names(os.environ.get("MSHIP_IGNORE_HANDLES"))
-    wrong = mistakes(required, provided, ignore, gaps)
+    wrong = mistakes(required, provided, ignore) + ["speaker protection: " + m for m in protection.mistakes(top, device, provided)] + unsaid(required, hardware, said.get("wake", {}))
     everything = missing(required, provided, hardware, lambda n: os.path.exists(etc + n))
-    wrong += ["known-gaps.json: %s: no longer missing, take it off the list" % h for h in stale(gaps, everything) if h in required]
-    everything = {h: gaps.get(h, why) for h, why in everything.items()}
-    ignore += gaps
+    ignore += known(required, hardware)
     gone, let = split(everything, ignore)
     results = load_optional(dev + "/handle-results.json")
     unsure, let2 = split(untested(required, [h for h in required if h not in everything], results, stamp(top, device)), ignore)

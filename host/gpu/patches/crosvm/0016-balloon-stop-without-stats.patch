@@ -1,0 +1,96 @@
+balloon: a guest that was asked for its memory statistics and doesn't answer (it powered off or suspended just then)
+kept the stats queue waiting, uninterruptible: the balloon's worker didn't stop, crosvm's main thread waited for it, and
+a VM that had shut down was killed after 80 s. Seen on nio on every stop of PixelOS.
+
+diff --git a/devices/src/virtio/balloon.rs b/devices/src/virtio/balloon.rs
+index 4dcbdf3..c50413b 100644
+--- a/devices/src/virtio/balloon.rs
++++ b/devices/src/virtio/balloon.rs
+@@ -482,12 +482,18 @@ async fn handle_stats_queue(
+         queue.add_used(avail_desc);
+         queue.trigger_interrupt();
+ 
+-        avail_desc = match queue.next_async(&mut queue_event).await {
++        // mothershipOS: a guest that was asked just before it powered off (or suspended) never answers. Waiting for it
++        // here kept the worker from stopping, and crosvm from exiting.
++        avail_desc = match queue
++            .next_async_interruptable(&mut queue_event, &mut stop_rx)
++            .await
++        {
+             Err(e) => {
+                 error!("Failed to read descriptor {}", e);
+                 return queue;
+             }
+-            Ok(d) => d,
++            Ok(None) => return queue,
++            Ok(Some(d)) => d,
+         };
+         let stats = parse_balloon_stats(&mut avail_desc.reader);
+ 
+@@ -1589,6 +1595,66 @@ mod tests {
+         );
+     }
+ 
++    // The guest gave its first stats buffer, was asked for stats and powered off: the worker has to stop all the same.
++    #[test]
++    fn stats_queue_stops_while_the_guest_owes_an_answer() {
++        let mem = GuestMemory::new(&[(GuestAddress(0), 0x10000)]).unwrap();
++        let (desc, avail, used) = (GuestAddress(0x1000), GuestAddress(0x2000), GuestAddress(0x3000));
++        // descriptor 0: 16 readable bytes at 0x4000; available: one entry, descriptor 0
++        mem.write_obj_at_addr(0x4000u64, desc).unwrap();
++        mem.write_obj_at_addr(16u32, GuestAddress(0x1008)).unwrap();
++        mem.write_obj_at_addr(1u16, GuestAddress(0x2002)).unwrap();
++        let mut config = crate::virtio::QueueConfig::new(4, 0);
++        config.set_size(4);
++        config.set_desc_table(desc);
++        config.set_avail_ring(avail);
++        config.set_used_ring(used);
++        config.set_ready(true);
++        let evt = Event::new().unwrap();
++        let queue = config
++            .activate(&mem, evt.try_clone().unwrap(), Interrupt::new_for_test())
++            .unwrap();
++
++        let ex = Executor::new().unwrap();
++        let (tube, _host) = Tube::pair().unwrap();
++        let tube = AsyncTube::new(&ex, tube).unwrap();
++        let (mut stats_tx, stats_rx) = mpsc::channel::<()>(1);
++        let (stop_tx, stop_rx) = oneshot::channel();
++        let state = Arc::new(AsyncRwLock::new(BalloonState::default()));
++        let handler = handle_stats_queue(
++            queue,
++            EventAsync::new(evt, &ex).unwrap(),
++            stats_rx,
++            &tube,
++            #[cfg(feature = "registered_events")]
++            None,
++            state,
++            stop_rx,
++        );
++        let stop = async {
++            stats_tx.try_send(()).unwrap();
++            // until the buffer went back to the guest, i.e. it was asked
++            while mem.read_obj_from_addr::<u16>(GuestAddress(0x3002)).unwrap() == 0 {
++                cros_async::TimerAsync::sleep(&ex, std::time::Duration::from_millis(5))
++                    .await
++                    .unwrap();
++            }
++            stop_tx.send(()).unwrap();
++        };
++        let both = async { futures::join!(handler, stop) };
++        let limit = cros_async::TimerAsync::sleep(&ex, std::time::Duration::from_secs(5));
++        pin_mut!(both, limit);
++        let stopped = ex
++            .run_until(async {
++                select! {
++                    _ = both.fuse() => true,
++                    _ = limit.fuse() => false,
++                }
++            })
++            .unwrap();
++        assert!(stopped, "the stats queue doesn't stop");
++    }
++
+     struct BalloonContext {
+         _ctrl_tube: Tube,
+         _mem_client_tube: Tube,

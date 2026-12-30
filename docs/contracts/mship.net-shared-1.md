@@ -17,6 +17,8 @@ Cuttlefish turns into virt_wifi `wlan0`).
 - IPv4 only in 1.x.
 
 **Attached:** traffic is forwarded with NAT through whatever uplink the host uses.
+**Asleep:** the card stays attached while the VM is suspended. A packet of one of the guest's connections wakes the VM
+(`vm.wake`, reason `network`); broadcast and multicast don't. Not implemented: such a packet waits until something else wakes the VM.
 **Release:** forwarding closes and the link loses carrier, so the network disappears in the guest (Android
 then uses another network such as native Wi-Fi; without carrier it would keep preferring this "Ethernet").
 **Empty:** no carrier.

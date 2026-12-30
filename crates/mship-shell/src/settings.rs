@@ -183,17 +183,17 @@ fn wifi_scan(s: &S, w: &Rc<Wifi>) {
         };
         w.nets.clear();
         for n in nets {
-            let bars = match n.signal {
-                76.. => "excellent",
-                51..=75 => "good",
-                26..=50 => "ok",
-                _ => "weak",
+            let (bars, icon) = match n.signal {
+                76.. => ("excellent", "network-wireless-signal-excellent-symbolic"),
+                51..=75 => ("good", "network-wireless-signal-good-symbolic"),
+                26..=50 => ("ok", "network-wireless-signal-ok-symbolic"),
+                _ => ("weak", "network-wireless-signal-weak-symbolic"),
             };
-            let mut sub = format!("{} · {} · {bars}", n.band, if n.security.is_empty() { "open".into() } else { format!("🔒 {}", n.security) });
+            let mut sub = format!("{} · {} · {bars}", n.band, if n.security.is_empty() { "open".into() } else { n.security.clone() });
             if n.active {
                 sub = format!("connected · {sub}");
             }
-            let r = row(&n.ssid, &sub, Some(&format!("network-wireless-signal-{bars}-symbolic")), !n.active);
+            let r = row(&n.ssid, &sub, Some(icon), !n.active);
             if !n.active {
                 let ww = w.clone();
                 let join = with(&s, move |s| wifi_join(s, &ww, &n));
@@ -1024,6 +1024,7 @@ struct Display {
     to: adw::ComboRow,
     sleep: adw::SwitchRow,
     usb: adw::SwitchRow,
+    tap: adw::SwitchRow,
     st: adw::ActionRow,
     updating: Cell<bool>,
 }
@@ -1034,6 +1035,8 @@ fn display_show(x: &Display, c: &PowerStatus) {
     x.sleep.set_active(c.conf.sleep);
     x.usb.set_active(c.conf.stay_awake_usb);
     x.usb.set_sensitive(c.conf.sleep);
+    x.tap.set_active(c.conf.double_tap_wake);
+    x.tap.set_visible(!c.wake_gestures.is_empty());
     x.st.set_subtitle(&esc(&format!("{} suspends this boot · {}", c.suspends, if c.sleepd.is_empty() { "idle" } else { &c.sleepd })));
     x.updating.set(false);
 }
@@ -1079,12 +1082,14 @@ pub fn display_page(s: &S) -> adw::NavigationPage {
         to: adw::ComboRow::builder().title("Turn screen off after").model(&strings(&TIMEOUTS.iter().map(|t| t.1).collect::<Vec<_>>())).build(),
         sleep: adw::SwitchRow::builder().title("Sleep when the screen is off").subtitle("when every VM agrees (Power votes)").build(),
         usb: adw::SwitchRow::builder().title("Stay awake while connected to a PC").subtitle("keeps the USB dev link (SSH) alive").build(),
+        tap: adw::SwitchRow::builder().title("Double tap to wake").subtitle("on mothershipOS's screen; a VM decides for its own").visible(false).build(),
         st: row("Sleep status", "…", Some("weather-clear-night-symbolic"), false),
         updating: Cell::new(true),
     });
     gp.add(&x.to);
     gp.add(&x.sleep);
     gp.add(&x.usb);
+    gp.add(&x.tap);
     gp.add(&x.st);
     let setp = Rc::new(move |x: &Rc<Display>, s: &S, key: &str, value: String| {
         if x.updating.get() {
@@ -1109,6 +1114,12 @@ pub fn display_page(s: &S) -> adw::NavigationPage {
     x.usb.connect_active_notify(move |w| {
         if let Some(s) = me.upgrade() {
             f(&xx, &s, "stay_awake_usb", if w.is_active() { "on".into() } else { "off".into() });
+        }
+    });
+    let (xx, me, f) = (x.clone(), Rc::downgrade(s), setp.clone());
+    x.tap.connect_active_notify(move |w| {
+        if let Some(s) = me.upgrade() {
+            f(&xx, &s, "double_tap_wake", if w.is_active() { "on".into() } else { "off".into() });
         }
     });
     let off = adw::ButtonRow::builder().title("Turn screen off now").build();

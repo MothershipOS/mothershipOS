@@ -112,6 +112,28 @@ impl Format {
         if self.fourcc == "NV12" { b[y * self.stride + x] } else { b[y * self.stride + x * 4 + 1] }
     }
 
+    /// The lines the figures are taken from, for NV12 also their chroma.
+    fn lines(&self) -> Vec<usize> {
+        let mut l: Vec<usize> = (0..self.height).step_by((self.height / 90).max(1))
+            .chain((1..self.height).step_by((self.height / 60).max(1)).flat_map(|y| [y - 1, y])).collect();
+        l.sort();
+        l.dedup();
+        l
+    }
+
+    /// Those lines of a frame, at their places in `to`. A camera's buffer isn't cached: looking at it where it is, byte
+    /// by byte, takes longer than a frame lasts, and the camera seems slow.
+    fn copy(&self, from: &[u8], to: &mut Vec<u8>) {
+        to.resize(from.len(), 0);
+        let mut line = |at: usize| to[at..at + self.stride].copy_from_slice(&from[at..at + self.stride]);
+        for y in self.lines() {
+            line(y * self.stride);
+            if self.fourcc == "NV12" {
+                line(self.chroma + y / 2 * self.stride);
+            }
+        }
+    }
+
     fn fits(&self, len: usize) -> bool {
         let bpp = if self.fourcc == "NV12" { 1 } else { 4 };
         let need = if self.fourcc == "NV12" { self.chroma + self.stride * self.height.div_ceil(2) } else { self.stride * self.height };
@@ -281,6 +303,8 @@ struct Camera {
     f: File,
     format: Format,
     bufs: Vec<Mapped>,
+    /// the lines of the last frame that are looked at (Format::copy)
+    seen: Vec<u8>,
 }
 
 impl Camera {
@@ -318,7 +342,7 @@ impl Camera {
             put(&mut r, o, v);
         }
         step("REQBUFS", ioctl(&f, v4l2::REQBUFS, &mut r))?;
-        let mut me = Camera { f, format, bufs: vec![] };
+        let mut me = Camera { f, format, bufs: vec![], seen: vec![] };
         for i in 0..at(&r, 0) {
             let mut b = Self::buffer(i);
             step("QUERYBUF", ioctl(&me.f, v4l2::QUERYBUF, &mut b))?;
@@ -358,13 +382,18 @@ impl Camera {
         let (i, used) = (at(&b, 0), at(&b, 8) as usize);
         let m = self.bufs.get(i as usize).ok_or("a buffer that isn't ours")?;
         let data = unsafe { std::slice::from_raw_parts(m.0, m.1) };
-        let mut v = if at(&b, 12) & v4l2::BUF_FLAG_ERROR != 0 { json!({"bad": "marked as an error"}) } else { figures(&self.format, data) };
+        let mut v = if at(&b, 12) & v4l2::BUF_FLAG_ERROR != 0 { json!({"bad": "marked as an error"}) } else if self.format.fits(data.len()) {
+            self.format.copy(data, &mut self.seen);
+            figures(&self.format, &self.seen)
+        } else {
+            figures(&self.format, data)
+        };
         let sec = i64::from_ne_bytes(b[24..32].try_into().unwrap());
         let usec = i64::from_ne_bytes(b[32..40].try_into().unwrap());
         v["seq"] = json!(at(&b, 56));
         v["ts"] = json!(sec as f64 * 1000.0 + usec as f64 / 1000.0);
         v["bytes"] = json!(used);
-        v["hash"] = json!(format!("{:016x}", hash(data)));
+        v["hash"] = json!(format!("{:016x}", hash(&self.seen)));
         ioctl(&self.f, v4l2::QBUF, &mut Self::buffer(i)).map_err(|e| format!("QBUF: {e}"))?;
         Ok(Some(v))
     }
@@ -508,6 +537,17 @@ mod tests {
         let (f, mut b) = picture(1280, 720, "NV12", 1280, 1);
         b.fill(90);
         assert_eq!(figures(&f, &b)["skew"], Value::Null);
+    }
+
+    #[test]
+    fn the_copied_lines_are_enough() {
+        for (w, h, cc, stride, scanlines) in [(640, 480, "NV12", 704, 32), (1280, 720, "XR24", 5120, 1), (3968, 2980, "NV12", 3968, 1), (320, 50, "NV12", 320, 1)] {
+            let (f, b) = picture(w, h, cc, stride, scanlines);
+            let mut c = vec![];
+            f.copy(&b, &mut c);
+            assert_eq!(figures(&f, &c), figures(&f, &b), "{w}x{h} {cc}");
+            assert!(f.lines().len() <= 400 && *f.lines().last().unwrap() < h);
+        }
     }
 
     #[test]

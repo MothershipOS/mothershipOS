@@ -23,7 +23,7 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles};
 use serde_json::json;
 
@@ -36,6 +36,10 @@ const REASONS: &[&str] = &["user", "screen", "stop", "revoked", "gone"];
 const AF_BLUETOOTH: i32 = 31;
 const BTPROTO_HCI: i32 = 1;
 const HCI_CHANNEL_USER: u16 = 1;
+/// the kernel's Bluetooth management interface (include/net/bluetooth/mgmt.h)
+const HCI_CHANNEL_CONTROL: u16 = 3;
+const HCI_DEV_NONE: u16 = 0xffff;
+const MGMT_OP_READ_INFO: u16 = 0x0004;
 /// _IOW('H', 202, int)
 const HCIDEVDOWN: libc::c_ulong = 0x400448ca;
 const CMD: u8 = 1;
@@ -112,6 +116,63 @@ fn open_user_channel(dev: u16) -> std::io::Result<OwnedFd> {
     Err(std::io::Error::other("hci device stays busy"))
 }
 
+/// What the contract's caps say about the controller.
+#[derive(Debug, Clone, PartialEq)]
+struct Info {
+    address: String,
+    features: Vec<&'static str>,
+}
+
+/// A management event that answers READ_INFO: event, index, length, then opcode, status and the parameters. None: it is
+/// another event; Some(None): refused, or a controller without an address of its own yet.
+fn info_of(m: &[u8]) -> Option<Option<Info>> {
+    let w = |i: usize| m.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if !matches!(w(0)?, 1 | 2) || w(6)? != MGMT_OP_READ_INFO {
+        return None;
+    }
+    let p = m.get(9..).filter(|p| w(0) == Some(1) && m[8] == 0 && p.len() >= 13);
+    Some(p.and_then(|p| {
+        let supported = u32::from_le_bytes([p[9], p[10], p[11], p[12]]);
+        let none = p[..6].iter().all(|b| *b == 0) || p[..6].iter().all(|b| *b == 0xff);
+        (!none).then(|| Info {
+            address: p[..6].iter().rev().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":"),
+            features: [("br-edr", 7), ("le", 9)].into_iter().filter(|(_, bit)| supported & 1 << bit != 0).map(|(n, _)| n).collect(),
+        })
+    }))
+}
+
+/// Asked of the kernel; it has no answer while a VM holds the controller.
+fn read_info(dev: u16) -> Option<Info> {
+    let fd = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let addr = SockaddrHci { family: AF_BLUETOOTH as u16, dev: HCI_DEV_NONE, channel: HCI_CHANNEL_CONTROL };
+    if unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const SockaddrHci).cast(), std::mem::size_of::<SockaddrHci>() as u32) } != 0
+        || !send_fd(fd.as_raw_fd(), &[MGMT_OP_READ_INFO.to_le_bytes(), dev.to_le_bytes(), [0, 0]].concat())
+    {
+        return None;
+    }
+    let end = Instant::now() + Duration::from_millis(500);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        if poll(&[fd.as_raw_fd()], Some(left)).is_empty() {
+            break;
+        }
+        if let Some(i) = recv_fd(fd.as_raw_fd()).and_then(|m| info_of(&m)) {
+            return i;
+        }
+    }
+    None
+}
+
+fn caps(info: Option<&Info>) -> serde_json::Value {
+    match info {
+        Some(i) => json!({"transport": "h4", "address": i.address, "features": i.features}),
+        None => json!({"transport": "h4"}),
+    }
+}
+
 fn send_fd(fd: RawFd, b: &[u8]) -> bool {
     unsafe { libc::send(fd, b.as_ptr().cast(), b.len(), libc::MSG_NOSIGNAL) == b.len() as isize }
 }
@@ -154,6 +215,8 @@ struct Guest {
     inbuf: Vec<u8>,
     out: Vec<u8>,
     dropped: u64,
+    /// the controller answered the guest since the attach
+    answered: bool,
     /// the guest's last command while empty was HCI_Reset (its HAL is waiting)
     pending_reset: bool,
 }
@@ -165,7 +228,7 @@ impl Guest {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
         for_session(&path, 0o660);
-        Ok(Self { path, listener, conn: None, hci: None, inbuf: vec![], out: vec![], dropped: 0, pending_reset: false })
+        Ok(Self { path, listener, conn: None, hci: None, inbuf: vec![], out: vec![], dropped: 0, answered: false, pending_reset: false })
     }
 
     fn queue(&mut self, pkt: &[u8]) {
@@ -245,7 +308,7 @@ impl Bridge {
         g.pending_reset = false;
         log(format!("{name}: guest connected"));
         if self.lent.contains(name) {
-            self.attach(name);
+            let _ = self.attach(name); // logged; `state` tells
         }
     }
 
@@ -298,10 +361,11 @@ impl Bridge {
     }
 
     /// fresh on attach: the guest's stack restarts and initializes the controller itself
-    fn attach(&mut self, name: &str) -> bool {
-        let Some(g) = self.guests.get(name) else { return false };
+    /// (Ok without doing anything while the guest isn't connected: its connection attaches it.)
+    fn attach(&mut self, name: &str) -> Result<(), String> {
+        let Some(g) = self.guests.get(name) else { return Err(format!("no VM {name}")) };
         if g.hci.is_some() || g.conn.is_none() {
-            return true;
+            return Ok(());
         }
         let holders: Vec<String> = self.guests.iter().filter(|(_, g)| g.hci.is_some()).map(|(n, _)| n.clone()).collect();
         for h in holders {
@@ -311,7 +375,7 @@ impl Bridge {
             Ok(h) => h,
             Err(e) => {
                 log(format!("{name}: hci{}: {e}", self.hci_dev));
-                return false;
+                return Err(format!("the controller isn't available: {e}"));
             }
         };
         let g = self.guests.get_mut(name).unwrap();
@@ -323,8 +387,20 @@ impl Bridge {
             g.queue(HW_ERROR);
         }
         g.hci = Some(hci);
+        g.answered = false;
         log(format!("{name}: attached hci{}", self.hci_dev));
-        true
+        Ok(())
+    }
+
+    /// How far the controller got in the VM it is lent to.
+    fn state(&self, name: &str) -> Report {
+        match self.guests.get(name).filter(|_| self.lent.contains(name)) {
+            None => Report::new(Progress::Refused, "not lent"),
+            Some(g) if g.conn.is_none() => Report::new(Progress::Lent, ""),
+            Some(g) if g.hci.is_none() => Report::new(Progress::Lent, "the controller isn't available"),
+            Some(g) if !g.answered => Report::new(Progress::Ready, "the VM hasn't used the controller yet"),
+            Some(_) => Report::new(Progress::Working, ""),
+        }
     }
 
     /// abort, never complete: links dropped by the reset, in-flight packets lost, the guest's stack restarts
@@ -352,6 +428,8 @@ impl Bridge {
             return self.release(name, "gone");
         }
         g.queue(&b[..n as usize]);
+        // an answer to a command (Command Complete, Command Status), not what a radio says by itself
+        g.answered |= matches!(b[..n as usize], [EVT, 0x0e | 0x0f, ..]);
     }
 
     fn control(&mut self, msg: &str) -> String {
@@ -366,8 +444,15 @@ impl Bridge {
                     self.release(&o, "revoked");
                 }
                 self.lent.insert(vm.to_string());
-                if self.attach(vm) { "ok".into() } else { "error: controller unavailable".into() }
+                match self.attach(vm) {
+                    Ok(()) => "ok".into(),
+                    Err(e) => {
+                        self.lent.remove(*vm);
+                        format!("error: {e}")
+                    }
+                }
             }
+            ["state", vm] => self.state(vm).reply(),
             ["detach", vm, rest @ ..] => {
                 let reason = rest.first().filter(|r| REASONS.contains(r)).copied().unwrap_or("user");
                 self.lent.remove(*vm);
@@ -382,7 +467,7 @@ impl Bridge {
                     .collect::<serde_json::Map<_, _>>(),
             })
             .to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -400,9 +485,14 @@ fn serve() -> std::io::Result<()> {
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL)?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("bt-bridge", &[Handle::new(&format!("bt:hci{hci_dev}"), "mship.bt", "Bluetooth", "bluetooth-active-symbolic", Direction::Both, "bluetooth")
-        .caps(json!({"transport": "h4"}))
+    let there = || Path::new(&format!("/sys/class/bluetooth/hci{hci_dev}")).exists();
+    let publish = |present: bool, info: Option<&Info>| publish_handles("bt-bridge", &[Handle::new(&format!("bt:hci{hci_dev}"), "mship.bt", "Bluetooth", "bluetooth-active-symbolic", Direction::Both, "bluetooth")
+        .caps(caps(info))
+        .present(present)
         .control(CTL, None)]);
+    let mut present = there();
+    let mut info = read_info(hci_dev);
+    publish(present, info.as_ref());
     log(format!("serving hci{hci_dev} for {} VMs in {SOCKS}", b.guests.len()));
     let mut last = Instant::now();
     loop {
@@ -444,6 +534,14 @@ fn serve() -> std::io::Result<()> {
         if last.elapsed() >= Duration::from_secs(10) {
             // new or removed VM directories
             b.scan();
+            // the controller's firmware loads, and its address is set, after this service started. While a VM holds it
+            // the kernel doesn't tell: what was known stays
+            let held = b.guests.values().any(|g| g.hci.is_some());
+            let now = (there(), if held { None } else { read_info(hci_dev) }.or_else(|| info.clone()));
+            if now != (present, info.clone()) {
+                (present, info) = now;
+                publish(present, info.as_ref());
+            }
             last = Instant::now();
         }
     }
@@ -464,6 +562,23 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caps_from_the_kernels_answer() {
+        // READ_INFO complete for hci0: address, version, manufacturer, supported and current settings
+        let answer = |addr: [u8; 6], status: u8, settings: u32| {
+            [&[1, 0, 0, 0, 0, 0][..], &MGMT_OP_READ_INFO.to_le_bytes(), &[status], &addr, &[11, 29, 0], &settings.to_le_bytes(), &[0; 4]].concat()
+        };
+        let a = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        let i = info_of(&answer(a, 0, 1 | 1 << 7 | 1 << 9)).unwrap();
+        assert_eq!(caps(i.as_ref()), json!({"transport": "h4", "address": "11:22:33:44:55:66", "features": ["br-edr", "le"]}));
+        assert_eq!(info_of(&answer(a, 0, 1 << 9)).unwrap().unwrap().features, ["le"]);
+        // no address yet, refused (a VM holds it), another event
+        assert_eq!(info_of(&answer([0; 6], 0, 1 << 9)), Some(None));
+        assert_eq!(info_of(&[2, 0, 0, 0, 3, 0, 4, 0, 0x11]), Some(None));
+        assert_eq!(info_of(&[6, 0, 0, 0, 4, 0, 1, 0, 0, 0]), None);
+        assert_eq!(caps(None), json!({"transport": "h4"}));
+    }
 
     #[test]
     fn h4_framing() {

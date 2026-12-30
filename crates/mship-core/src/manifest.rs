@@ -1,9 +1,8 @@
 //! VM manifests (`vm.json`). Schema 1 = V1 (mothershipOS 2026.1), the compatibility baseline.
 //!
 //! Every schema from 1 on stays readable forever. When a schema N+1 appears, add a pure function to
-//! [`MIGRATIONS`] that turns an N file into the N+1 shape (in memory); writing back keeps the file in its own
-//! schema so the VM still works on the release it was made for. Files older than V1 are not supported (convert
-//! them once).
+//! [`MIGRATIONS`] that turns an N file into the N+1 shape (in memory). Nothing on the phone writes the file: it is the
+//! package's ([`crate::installed`]). Files older than V1 are not supported (convert them once).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -37,8 +36,6 @@ pub struct Manifest {
     pub data: Map<String, Value>,
     /// the schema of the file on disk
     pub source_schema: u32,
-    /// the file as read (written back in its own schema)
-    pub raw: Map<String, Value>,
 }
 
 impl Manifest {
@@ -176,33 +173,7 @@ pub fn load(vm_dir: &Path) -> Result<Manifest, ManifestError> {
         path: vm_dir.canonicalize().unwrap_or_else(|_| vm_dir.to_path_buf()),
         data,
         source_schema,
-        raw: raw.as_object().cloned().unwrap_or_default(),
     })
-}
-
-fn write(path: &Path, obj: &Map<String, Value>) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(obj)? + "\n")?;
-    std::fs::rename(tmp, path)
-}
-
-/// The user's checklist changed. Rewrites only `handover`, in the file's own schema; groups this release
-/// doesn't know (written by a newer one) are kept.
-pub fn update_handover(m: &mut Manifest, when_shown: &[&str], while_running: &[&str]) -> std::io::Result<()> {
-    let mut raw = m.raw.clone();
-    let h = raw.entry("handover").or_insert_with(|| Value::Object(Map::new()));
-    let h = h.as_object_mut().expect("validated: handover is an object");
-    for (k, new) in [("when_shown", when_shown), ("while_running", while_running)] {
-        let mut list: Vec<Value> = GROUPS.iter().filter(|g| new.contains(g)).map(|g| Value::from(*g)).collect();
-        if let Some(old) = h.get(k).and_then(Value::as_array) {
-            list.extend(old.iter().filter(|g| g.as_str().is_some_and(|g| !GROUPS.contains(&g))).cloned());
-        }
-        h.insert(k.into(), Value::Array(list));
-    }
-    write(&m.path.join("vm.json"), &raw)?;
-    m.data.insert("handover".into(), raw["handover"].clone());
-    m.raw = raw;
-    Ok(())
 }
 
 /// Can a release run the VM?

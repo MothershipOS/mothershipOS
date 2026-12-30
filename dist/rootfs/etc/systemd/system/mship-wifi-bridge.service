@@ -4,7 +4,7 @@ After=mship-vm-net.service network.target
 Wants=mship-vm-net.service
 
 [Service]
-ExecStartPre=/sbin/modprobe -a sch_ingress cls_basic act_mirred
+ExecStartPre=/sbin/modprobe -a sch_ingress cls_basic act_mirred act_gact
 ExecStart=/usr/local/sbin/mship-wifi-bridge
 Restart=on-failure
 RestartSec=2

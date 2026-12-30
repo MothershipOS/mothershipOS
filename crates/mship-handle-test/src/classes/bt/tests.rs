@@ -199,7 +199,7 @@ fn red(f: Run, fault: Fault, says: &str) {
 fn identity_case() {
     green(identity);
     red(identity, Fault::Dead, "got no answer");
-    red(identity, Fault::WrongAddress, "it reads 01:01:01");
+    red(identity, Fault::WrongAddress, "another address than the phone's");
     red(identity, Fault::StaysOff, "after the release");
     assert!(matches!(outcome(identity, Fault::None, 1), Outcome::Manual { .. }));
 }

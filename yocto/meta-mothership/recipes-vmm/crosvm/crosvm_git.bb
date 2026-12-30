@@ -17,6 +17,7 @@ python () {
     import glob
     base = d.getVar('MOTHERSHIP_DIR') + '/host/gpu/patches/'
     for c in ('rutabaga_gfx-0.1.80', 'virtio-media-0.0.8'):
+        bb.parse.mark_dependency(d, base + c.rsplit('-', 1)[0])
         for p in sorted(glob.glob(base + c.rsplit('-', 1)[0] + '/*.patch')):
             d.appendVar('SRC_URI', ' file://%s;patchdir=${UNPACKDIR}/cargo_home/bitbake/%s' % (p, c))
     # crosvm takes minijail from its own third_party/, where it is unpacked: nothing to redirect for cargo

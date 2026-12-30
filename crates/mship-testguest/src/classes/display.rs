@@ -107,7 +107,8 @@ impl Kms {
             "connector": drm::connector_name(c.kind, c.index), "w": m.hdisplay, "h": m.vdisplay, "hz": m.hz(),
             "active": crtc.mode_valid == 1,
             "formats": self.plane_formats(crtc.id)?.into_iter().map(pattern::fourcc_name).collect::<Vec<_>>(),
-            // the guest kernel fences every primary flush (guest/drivers/virtio_gpu/0001), not only guest blobs'
+            // the guest kernel fences every primary flush (guest/drivers/virtio_gpu/0001 and the Linux guests' own patch), not only dumb and
+            // imported guest blobs'
             "flush_fence": std::fs::read_to_string("/sys/module/virtio_gpu/parameters/flush_fence").is_ok_and(|v| matches!(v.trim(), "Y" | "1")),
         }))
     }

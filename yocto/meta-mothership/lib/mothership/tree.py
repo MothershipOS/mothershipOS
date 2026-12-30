@@ -62,17 +62,13 @@ def program(tree, name):
     return tree.exists(name) if name.startswith("/") else any(tree.exists(d + "/" + name) for d in BIN)
 
 
-def started_by_us(tree, programs_rs, without, hardware):
-    """The programs mothershipOS's own code starts (mship_core::programs, PROGRAMS), against the images.
-    without: {program: why no image has it}; hardware: device.json's, for the programs of HARDWARE_PACKAGES"""
-    table = lambda name: re.findall(r'\("([^"]+)", "([^"]+)"\)', re.search(r"pub const %s: .*?= &\[(.*?)\];" % name, programs_rs, re.S)[1])
-    only = dict(table("HARDWARE_PACKAGES"))
-    out = []
-    for p, package in table("PROGRAMS"):
-        if p in without or program(tree, p) or (package in only and hardware.get(only[package]) is not True):
-            continue
-        out.append("mothershipOS starts %s, which is missing" % p)
-    return out + ["not-in-images.json: %s is in the images, take it off the list" % p for p in without if program(tree, p)]
+def started_by_us(tree, programs_rs, hardware):
+    """The programs mothershipOS's own code starts (mship_core::programs), against the images. hardware: device.json's, for
+    those only a phone with that hardware needs (HARDWARE_PROGRAMS)"""
+    table = lambda name: re.search(r"pub const %s: .*?= &\[(.*?)\];" % name, programs_rs, re.S)[1]
+    need = re.findall(r'"([^"]+)"', table("PROGRAMS"))
+    need += [p for p, h in re.findall(r'\("([^"]+)", "([^"]+)"\)', table("HARDWARE_PROGRAMS")) if hardware.get(h) is True]
+    return ["mothershipOS starts %s, which is missing" % p for p in need if not program(tree, p)]
 
 
 # ---------------------------------------------------------------- libraries
@@ -241,6 +237,9 @@ def units(tree, ours=lambda unit: True):
                 line = v.lstrip("-+!@:")
                 prog = line.split()[0]
                 if not program(tree, prog):
+                    # a unit for something put on the phone later skips itself without it
+                    if ("ConditionPathExists", prog) in settings(text):
+                        continue
                     out.append("%s: %s starts %s, which is missing" % (u, k, prog))
                     continue
                 m = re.match(r"\S*/(?:ba)?sh -c (['\"])(.*)\1$", line)
@@ -429,9 +428,22 @@ def lost_parts(name, *trees):
     return []
 
 
+def stock_firmware(tree):
+    """Firmware a service takes from the phone's own partitions at boot, by its port's answers (/etc/mothership/*.json
+    `firmware`: {name: {partition, file}}), as far as a unit of the images really runs that step"""
+    out = set()
+    for p, _ in tree.files("/etc/mothership"):
+        if p.endswith(".json"):
+            c = json.loads(tree.read(p))
+            step = r"(?m)^Exec\w+=\S*/mship-%s firmware$" % re.escape(os.path.basename(p)[:-5])
+            if isinstance(c, dict) and isinstance(c.get("firmware"), dict) and any(re.search(step, t) for t in unit_files(tree).values()):
+                out |= set(c["firmware"])
+    return out
+
+
 def firmware(nodes, tree, initramfs, known):
-    """Firmware the device tree names for enabled devices and neither the root nor the initramfs has"""
-    out, used = [], set()
+    """Firmware the device tree names for enabled devices and neither the root, the initramfs nor the phone's own partitions have"""
+    out, used, stock = [], set(), stock_firmware(tree)
     for p, props in enabled(nodes):
         # firmware-name, and a driver's own properties that name a file
         names = {s for k, v in props.items() if v.endswith(b"\0") for s in strings(v)
@@ -439,6 +451,8 @@ def firmware(nodes, tree, initramfs, known):
         for f in sorted(names):
             if f in known:
                 used.add(f)
+                continue
+            if f in stock:
                 continue
             names = [f] + ([f[:-4] + ".mdt"] if f.endswith(".mbn") else [])
             # Qualcomm's Bluetooth driver puts qca/ before the name (btqca.c)
@@ -452,10 +466,91 @@ def firmware(nodes, tree, initramfs, known):
     return out, sorted(set(known) - used)
 
 
+def firmware_kept(tree, initramfs):
+    """Firmware only the initramfs has: gone once the phone's root is mounted, and a driver may read it later (the GPU's at
+    its first use) or again (after a crash)"""
+    def names(t):
+        return {re.sub(r"\.(zst|xz)$", "", p[len(d):]) for d in ("/usr/lib/firmware/", "/lib/firmware/") for p, _ in t.files(d[:-1])}
+    return ["%s: the initramfs has this firmware, the images don't" % f for f in sorted(names(initramfs) - names(tree))]
+
+
+# ---------------------------------------------------------------- the phone's layout (host-layout.json)
+
+def port_layout(system, port, layout):
+    """What a port may not do, or phones differ where a VM can see it: files of its own in their places and nothing else, no
+    file or unit of the system replaced, a shared service only ordered. system, port: Trees"""
+    out, shared = [], {os.path.basename(p) for d in UNITS for p, _ in system.files(d) if p.count("/") == d.count("/") + 1}
+    for p, h in sorted(port.files()):
+        name = p[len(UNITS[0]) + 1:] if p.startswith(UNITS[0] + "/") else ""
+        unit = name.split("/")[0][:-2]
+        if p == "/etc/fstab":
+            out.append("%s: mship-init mounts the phone's partition, the same way on every phone" % p)
+        elif system.exists(p) or name in shared:
+            out.append("%s: replaces a file of the system" % p)
+        elif not any(fnmatch.fnmatchcase(p, g) for g in layout["port_files"]):
+            out.append("%s: no place for a port's file (host-layout.json port_files)" % p)
+        elif any(fnmatch.fnmatchcase(p, g) for g in layout["phone_files"]):
+            out.append("%s: a setting of the phone's owner, not the port's" % p)
+        elif unit in shared and name.endswith(".conf"):
+            with open(h) as f:
+                text = re.sub(r"\\\n\s*", " ", f.read())
+            for line in text.splitlines():
+                key = line.split("=")[0].strip()
+                if line.strip() and line[0] not in "#;[" and not any(fnmatch.fnmatchcase(key, g) for g in layout["port_drop_ins"]):
+                    out.append("%s: %s changes what a shared service does; a port may only say when it starts" % (p, key))
+    return out
+
+
+def same_system(record, sources, machine, sha256):
+    """The system image is one file for every phone. record: a file of the build directory, {"sources", "images": {machine:
+    sha256}}. Returns the phones whose image, made of the same sources, is another one"""
+    old = {}
+    if os.path.exists(record):
+        with open(record) as f:
+            old = json.load(f)
+    images = dict(old["images"] if old.get("sources") == sources else {}, **{machine: sha256})
+    with open(record, "w") as f:
+        json.dump({"sources": sources, "images": images}, f)
+    return sorted(m for m, s in images.items() if s != sha256)
+
+
+# ---------------------------------------------------------------- the cameras' tuning
+
+TUNING, IPA = "/usr/share/libcamera/ipa/simple", "/usr/lib/libcamera/ipa/ipa_soft_simple.so"
+
+
+def camera_plugins(tree):
+    """The GStreamer plugins of mship-camera's pipeline: libcamerasrc, v4l2sink, the caps filter"""
+    return ["%s: missing, mship-camera's pipeline needs it" % p for p in ("/usr/lib/gstreamer-1.0/libgst%s.so" % n for n in ("libcamera", "video4linux2", "coreelements"))
+            if not tree.exists(p)]
+
+
+def camera_tuning(tree):
+    """The algorithms libcamera's tuning files name are in the libcamera that was built: with one it doesn't know, it gives
+    up on its software ISP and the camera has no picture. What it has: the names in the types of its algorithm factories."""
+    files = [p for p, _ in tree.files(TUNING) if p.endswith(".yaml")]
+    if not files:
+        return []
+    host = tree.host(IPA)
+    if not host:
+        return ["%s: missing, and there are tuning files for it" % IPA]
+    with open(host, "rb") as f:
+        have = {n[:int(k)].decode() for k, n in re.findall(rb"10algorithms(\d+)(\w+?)EEE", f.read())}
+    out = []
+    for p in files:
+        text = re.sub(r"#.*", "", tree.read(p))
+        items = re.findall(r"^( *)- *(\w+) *:", text.partition("\nalgorithms:")[2], re.M)
+        if not items:
+            out.append("%s: names no algorithms" % p)
+        out += ["%s: this libcamera has no algorithm %s (it has %s)" % (p, n, ", ".join(sorted(have)))
+                for i, n in items if i == items[0][0] and n not in have]
+    return out
+
+
 # ---------------------------------------------------------------- the port's answers
 
-HARDWARE = ("audio", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint")
-DEVICE_KEYS = {"_doc", "panel", "home_key", "backlight", "boot", "dp_audio", "modem", "hardware", "video"}
+HARDWARE = ("audio", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint", "nfc", "alarm")
+DEVICE_KEYS = {"_doc", "panel", "home_key", "backlight", "data", "dp_audio", "modem", "hardware", "video", "wake"}
 PANEL_KEYS = {"refresh_hz": int, "dpi": int, "scale": (int, float), "top_inset": int}
 
 
@@ -482,6 +577,8 @@ def port_answers(tree, by_handles=()):
     out += ["device.json: panel.%s: %r isn't a number" % (k, panel[k]) for k, t in PANEL_KEYS.items() if k in panel and not isinstance(panel[k], t)]
     if "home_key" not in c:
         out.append("device.json: home_key isn't said (0: the phone has no spare key)")
+    out += ["device.json: data.%s: a path on the data partition, and in words what it is" % k for k, v in c.get("data", {}).items()
+            if k.startswith(("/", "mship-images")) or ".." in k or not isinstance(v, str) or not v.strip()]
     hw = c.get("hardware", {})
     out += ["device.json: unknown hardware %s" % k for k in hw if k not in HARDWARE]
     for k in HARDWARE:

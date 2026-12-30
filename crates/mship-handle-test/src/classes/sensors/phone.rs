@@ -37,6 +37,8 @@ pub trait Phone {
     fn qmi(&mut self, service: u32) -> Result<Vec<(u32, u32)>, String>;
     /// The answer to a QMI query without arguments (reads only).
     fn qmi_read(&mut self, service: u32, msg: u16) -> Result<BTreeMap<u8, Vec<u8>>, String>;
+    /// Power the NFC chip, send it one packet: what it says within `ms`.
+    fn nci(&mut self, packet: &[u8], ms: u64) -> Result<Vec<Vec<u8>>, String>;
     /// Does the sensor DSP have a sensor of this SEE data type?
     fn dsp_has(&mut self, data_type: &str) -> Result<bool, String>;
     /// Record the DSP's own streams from now until [`record_stop`](Self::record_stop).
@@ -88,9 +90,13 @@ pub fn fail<T>(what: impl Into<String>, look_at: impl Into<String>) -> Result<T,
     Err(Outcome::Fail { what: what.into(), look_at: look_at.into() })
 }
 
-/// The class's handle. Without one: not on this phone, unless the port configured it or its service failed.
+/// The class's handle. Without one, or one the port says this phone hasn't: not on this phone, unless the port configured
+/// it or its service failed. One that the port has and its service doesn't find is for the case to judge.
 pub fn offered(ctx: &mut dyn Ctx, p: &dyn Phone, class: &str) -> Result<Value, Outcome> {
     if let Some(h) = ctx.handles(class).into_iter().next() {
+        if h["present"] == false && !ctx.ported(h["id"].as_str().unwrap_or("")) {
+            return Err(Outcome::NotHere { why: h["why"].as_str().unwrap_or("its handle says not present").into() });
+        }
         return Ok(h);
     }
     if p.list("/etc/mothership").contains(&format!("{class}.json")) {
@@ -187,6 +193,22 @@ impl Phone for Real {
     fn qmi_read(&mut self, service: u32, msg: u16) -> Result<BTreeMap<u8, Vec<u8>>, String> {
         let at = *servers(service)?.first().ok_or(format!("no QMI service {service:#x} on QRTR"))?;
         Client::new(at)?.request(msg, &[])
+    }
+
+    fn nci(&mut self, packet: &[u8], ms: u64) -> Result<Vec<Vec<u8>>, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open("/dev/nci0").map_err(|e| e.to_string())?;
+        f.write_all(packet).map_err(|e| e.to_string())?;
+        let end = Instant::now() + Duration::from_millis(ms);
+        let (mut out, mut b) = (vec![], [0u8; 258]);
+        while Instant::now() < end {
+            match f.read(&mut b) {
+                Ok(n) if n > 0 => out.push(b[..n].to_vec()),
+                Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e.to_string()),
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        Ok(out)
     }
 
     fn dsp_has(&mut self, data_type: &str) -> Result<bool, String> {

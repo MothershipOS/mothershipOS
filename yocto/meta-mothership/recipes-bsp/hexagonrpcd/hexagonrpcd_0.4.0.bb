@@ -5,7 +5,8 @@ LIC_FILES_CHKSUM = "file://COPYING;md5=1ebbd3e34237af26da5dc08a4e440464"
 python () {
     import glob, json
     base = d.getVar('MOTHERSHIP_DIR') + '/host/hexagonrpc'
-    bb.parse.mark_dependency(d, base + '/source.json')
+    for p in ('/source.json', '/patches'):  # the folder: a patch added or taken away
+        bb.parse.mark_dependency(d, base + p)
     with open(base + '/source.json') as f:
         s = json.load(f)
     if s['version'] != d.getVar('PV'):

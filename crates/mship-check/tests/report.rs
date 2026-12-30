@@ -6,6 +6,7 @@ use std::path::Path;
 use mship_check::ctx::{Ctx, Unit};
 use mship_check::list::{AREAS, CHECKS, HARDWARE, Need};
 use mship_core::check::{Item, Report, State};
+use mship_core::{installed, package};
 use mship_core::programs::PROGRAMS;
 
 fn put(root: &Path, p: &str, text: &str) {
@@ -23,7 +24,7 @@ fn program(root: &Path, p: &str) {
 fn phone(device: &str) -> (tempfile::TempDir, Ctx) {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    for (p, _) in PROGRAMS {
+    for p in PROGRAMS {
         program(r, &format!("/usr/bin/{p}"));
     }
     for k in CHECKS {
@@ -48,6 +49,7 @@ fn phone(device: &str) -> (tempfile::TempDir, Ctx) {
         put(r, &format!("/var/lib/mothership/vms/pixelos/pkg/{f}"), "x");
     }
     put(r, "/var/lib/mothership/vms/pixelos/disk.img", "x");
+    record(r, "pixelos");
     let mut c = Ctx::at_root(r);
     c.parts.panel = Some("DSI-1".into());
     c.units = Some(CHECKS.iter().filter_map(|k| if let Need::Unit(u) = k.need { Some((u.to_string(), running())) } else { None }).collect());
@@ -59,12 +61,19 @@ fn running() -> Unit {
 }
 
 const PIXEL: &str = r#"{"schema": 1, "name": "PixelOS", "cid": 3, "platform": {"id": "cuttlefish-arm64", "version": "1.0"},
-    "boot": {"kernel": "pkg/Image", "cmdline": "pkg/cmdline.crosvm", "initrd": "pkg/initrd-crosvm.img", "disk": "disk.img"},
+    "boot": {"kernel": "pkg/Image", "cmdline": "pkg/cmdline.crosvm", "initrd": "pkg/initrd-crosvm-native.img", "disk": "disk.img"},
     "slots": {"display": {"contract": "mship.display", "version": "1.0"}, "bt": {"contract": "mship.bt", "version": "1.0", "required": false}},
     "handover": {"when_shown": ["display"], "while_running": ["bluetooth"]}}"#;
 
 fn vm(r: &Path, id: &str, json: &str) {
     put(r, &format!("/var/lib/mothership/vms/{id}/vm.json"), json);
+}
+
+/// Its record, as an install leaves it.
+fn record(r: &Path, id: &str) {
+    let dir = r.join("var/lib/mothership/vms").join(id);
+    put(&dir, package::FILE, r#"{"id": "x", "version": "1", "disks": {"disk.img": {}}}"#);
+    installed::adopt(&r.join("var/lib/mothership/installed"), &dir, "test").unwrap();
 }
 
 /// The same phone, looked at again.
@@ -82,23 +91,24 @@ fn get<'a>(r: &'a Report, id: &str) -> &'a Item {
 fn the_three_failures_of_2026_12_28_are_told_before_they_happen() {
     let (t, c) = phone("{}");
     let r = mship_check::report(&c);
-    for id in ["install.resize-f2fs", "assign.config-folder", "run.adb", "vm.pixelos.files", "vm.pixelos.disk"] {
+    for id in ["install.resize-f2fs", "assign.config-folder", "vm.pixelos.install", "vm.pixelos.files", "vm.pixelos.disk"] {
         assert_eq!(get(&r, id).state, State::Ok, "{id}: {:?}", get(&r, id));
     }
     std::fs::remove_file(t.path().join("usr/bin/resize.f2fs")).unwrap();
-    std::fs::remove_file(t.path().join("usr/bin/adb")).unwrap();
     std::fs::remove_dir_all(t.path().join("var/lib/mothership/config")).unwrap();
     let r = again(&t, &c);
     let f2fs = get(&r, "install.resize-f2fs");
     assert!(f2fs.blocks && f2fs.state == State::Missing);
-    assert_eq!(f2fs.fix, "apt-get install f2fs-tools");
+    assert!(f2fs.fix.contains("mship-dev install"));
     assert!(f2fs.need.contains("resize.f2fs") && f2fs.stops.contains("PixelOS"));
     let dir = get(&r, "assign.config-folder");
     assert!(dir.blocks && dir.detail.contains("/var/lib/mothership/config is not there"));
-    // stopping gets slow, nothing is blocked; and only because an Android VM is installed
-    let adb = get(&r, "run.adb");
-    assert!(adb.state == State::Missing && !adb.blocks && adb.vms == ["pixelos"]);
-    assert!(r.for_vm("pixelos").iter().any(|i| i.id == "run.adb"));
+    // a file its package didn't bring: it isn't started, and its page says so
+    put(t.path(), "/var/lib/mothership/vms/pixelos/pkg/cmdline.crosvm", "another");
+    let r = again(&t, &c);
+    let i = get(&r, "vm.pixelos.install");
+    assert!(i.blocks && i.detail.contains("pkg/cmdline.crosvm was changed"), "{i:?}");
+    assert!(r.for_vm("pixelos").iter().any(|i| i.id == "vm.pixelos.install"));
 }
 
 #[test]
@@ -163,7 +173,6 @@ fn permissions_services_and_damaged_vms() {
     assert!(!r.items.iter().any(|i| i.id == "unit.mship-bt-bridge.service"));
     assert!(get(&r, "vm.broken.manifest").blocks);
     assert!(get(&r, "vm.twin.files").blocks, "nothing but its vm.json is there");
-    assert!(get(&r, "vm.twin.number").detail.contains("pixelos"));
 }
 
 #[test]
@@ -186,7 +195,7 @@ fn the_list_is_well_made() {
         assert!(AREAS.iter().any(|a| a.0 == k.area), "{}: area {}", k.id, k.area);
         assert!(k.stops.ends_with('.') && !k.title.is_empty(), "{}", k.id);
         assert!(k.hardware.is_none_or(|h| HARDWARE.contains(&h)), "{}: hardware", k.id);
-        assert!(!k.fix.is_empty() || matches!(k.need, Need::Program(_)), "{}: no fix", k.id);
+        assert!(!k.fix.is_empty(), "{}: no fix", k.id);
     }
     println!("{n} checks");
 }

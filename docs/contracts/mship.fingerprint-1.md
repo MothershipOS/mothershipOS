@@ -81,4 +81,6 @@ not present and `state.attached` stays false.
 
 ## Host side
 Control datagrams on `/run/mothership/fingerprint.sock`: `attach <vm>`, `detach <vm> [reason]`, `status`. The port
-enables the service with `/etc/mothership/fingerprint.json` (`device`, `sensor_type`, `location`).
+enables the service with `/etc/mothership/fingerprint.json` (`device`, `sensor_type`, `location`; optional
+`firmware`: the files the secure world's programs load from, by the partition of the phone they are read from at boot,
+`mship-fingerprint firmware`).

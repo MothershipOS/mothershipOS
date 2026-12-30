@@ -118,7 +118,7 @@ fn list() -> HandleList {
     let h = Handle::new("gnss:0", "mship.gnss", "Location", "", Direction::In, "location");
     HandleList {
         handles: vec![HandleInfo { service: "gnss".into(), handle: h }],
-        groups: vec![GroupInfo { name: "location".into(), label: "Location".into(), icon: String::new(), lend: Lend::WhileRunning, summary: String::new(),
+        groups: vec![GroupInfo { name: "location".into(), label: "Location".into(), icon: String::new(), lend: Lend::WhileRunning, needs_guest: false, summary: String::new(),
             handles: vec!["gnss:0".into()], present: true }],
     }
 }
@@ -164,7 +164,9 @@ impl Phone {
         for f in ["vm.json", "mothership-package.json"] {
             std::fs::copy(here.join(f), root.join("pkg").join(f)).unwrap();
         }
-        std::fs::write(root.join("pkg/pkg/Image"), "kernel").unwrap();
+        for f in ["Image", "initrd-crosvm-native.img", "cmdline.crosvm"] {
+            std::fs::write(root.join("pkg/pkg").join(f), f).unwrap();
+        }
         let s = Arc::new(Mutex::new(State { root: root.clone(), ..State::default() }));
         std::fs::write(s.lock().unwrap().hardware(), USERS).unwrap();
         // the only program the cases find: nothing of the PC's is touched

@@ -11,7 +11,6 @@ pub const POWER_CONF: &str = "/etc/mothership/power.json";
 /// "on" | "off": written on the power key / idle timeout, read by the sleep policy
 pub const SCREEN_STATE: &str = "/run/mothership/screen";
 const BATTERY_CONF: &str = "/etc/mothership/battery.json";
-const DISPLAY_CONF: &str = "/etc/mothership/display.json";
 
 // ---------------------------------------------------------------- screen & sleep
 pub fn power_conf() -> PowerConf {
@@ -35,6 +34,7 @@ pub fn power_status(last_decision: &str) -> PowerStatus {
         screen: if screen_on() { "on" } else { "off" }.into(),
         sleepd: last_decision.into(),
         suspends: rd_u64("/sys/power/suspend_stats/success"),
+        wake_gestures: mship_core::gesture::offered().into_iter().map(String::from).collect(),
     }
 }
 
@@ -46,6 +46,7 @@ pub fn set_power(key: &str, value: &str, last_decision: &str) -> Result<PowerSta
         "sleep_delay" => c.sleep_delay = num()?,
         "sleep" => c.sleep = crate::util::truthy(value),
         "stay_awake_usb" => c.stay_awake_usb = crate::util::truthy(value),
+        "double_tap_wake" => c.double_tap_wake = crate::util::truthy(value),
         _ => return fail(format!("unknown power setting {key}")),
     }
     save_json(POWER_CONF, &c)?;
@@ -153,25 +154,15 @@ struct DisplayConf {
     brightness: Option<u32>,
 }
 
+/// mothershipOS's own brightness, in percent (the panel may be at a VM's: mothershipd's brightness.rs, its one writer).
 pub fn brightness() -> u32 {
-    ((backlight::get() * 100) as f64 / backlight::max() as f64).round() as u32
+    backlight::saved_percent()
 }
 
-pub fn set_brightness(pct: u32, save: bool) -> Result<u32> {
-    let pct = pct.clamp(1, 100);
-    backlight::set((backlight::max() * pct as u64 / 100).max(1)).map_err(|e| crate::util::Error(format!("backlight: {e}")))?;
-    if save {
-        let mut c: DisplayConf = load_json(DISPLAY_CONF);
-        c.brightness = Some(pct);
-        save_json(DISPLAY_CONF, &c)?;
-    }
-    Ok(pct)
-}
-
-/// The backlight at a fraction (0..1] of its range, at the panel's full resolution (a VM's own brightness; not
-/// saved).
-pub fn set_backlight(frac: f64) -> Result<()> {
-    backlight::set(((frac.clamp(0.0, 1.0) * backlight::max() as f64).round() as u64).max(1)).map_err(|e| crate::util::Error(format!("backlight: {e}")))
+pub fn save_brightness(pct: u32) -> Result<()> {
+    let mut c: DisplayConf = load_json(backlight::DISPLAY_CONF);
+    c.brightness = Some(pct);
+    save_json(backlight::DISPLAY_CONF, &c)
 }
 
 /// Power off or reboot now (the caller stops the VMs first).

@@ -5,7 +5,7 @@
 //! places). The full result stays in target/handle-tests/.
 //!
 //! A result belongs to the sources it was made with. The phone says which it runs: the kernel in /proc/version
-//! (`mship-<stamp>@`), the system in /usr/share/mothership/build.json, both written by `cargo xtask`.
+//! (`mship-<stamp>@`), the system in /usr/share/mothership/build.json, both written by the build.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use crate::{deploy, shell};
+use crate::link::{self, right_phone, sh};
+use crate::{install, shell};
 
 const LOG: &str = "/var/log/handle-test.log";
 const DETAIL: &str = "/var/lib/mothership/handle-tests-detail.json";
@@ -32,26 +33,10 @@ pub enum Cmd {
     Remove,
 }
 
-fn sh(cmd: &str, secs: u64) -> Result<String> {
-    let (out, rc) = shell::run(cmd, Duration::from_secs(secs))?;
-    ensure!(rc == Some(0), "on the phone: {}", if out.is_empty() { "no answer" } else { &out });
-    Ok(out)
-}
-
-/// The phones share an address: only the one MSHIP_PORT names.
-fn right_phone() -> Result<()> {
-    let is = sh("tr '\\0' ' ' < /proc/device-tree/compatible; echo", 10)?;
-    ensure!(is.split_whitespace().any(|c| c.split_once(',').is_some_and(|(_, d)| d == crate::port_name())),
-        "the phone on the dev link is {}, not {} (MSHIP_PORT)", is.trim(), crate::port_name());
-    Ok(())
-}
-
-fn install(tar: &Path) -> Result<()> {
-    let data = std::fs::read(tar).with_context(|| format!("{} (cargo xtask handle-test)", tar.display()))?;
-    let port = deploy::serve(data)?;
-    let o = sh(&format!("T=/var/tmp/handle-test; rm -rf $T; mkdir -p $T && cd $T && wget -q -O - http://10.42.0.1:{port}/ | tar -xf - \
-                         && sh on-phone.sh install $T; R=$?; cd /; rm -rf $T; [ $R = 0 ]"), 180)?;
-    println!("{o}");
+/// phone/on-phone.sh there
+fn on_phone(args: &[&str], more: &[(&str, &Path)]) -> Result<()> {
+    let script = crate::repo().join("mothershipOS/crates/mship-handle-test/phone/on-phone.sh");
+    println!("{}", link::script(&script, more, "", args, 300)?);
     Ok(())
 }
 
@@ -59,7 +44,7 @@ fn start(args: &[String]) -> Result<()> {
     let args: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', ""))).collect();
     // a unit of its own: a dropped link doesn't end it, and stopping it puts everything back
     sh(&format!("rm -f {LOG}; systemctl reset-failed handle-test-run 2>/dev/null; systemd-run -q --unit=handle-test-run -p KillMode=process \
-                 -p TimeoutStopSec=240 -p StandardOutput=file:{LOG} -p StandardError=file:{LOG} /usr/local/bin/mship-handle-test {}", args.join(" ")), 15)?;
+                 -p TimeoutStopSec=240 -p StandardOutput=file:{LOG} -p StandardError=file:{LOG} /var/lib/mothership/handle-test/mship-handle-test {}", args.join(" ")), 15)?;
     let (t, mut seen, mut lost) = (Instant::now(), 0, 0);
     loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -120,20 +105,22 @@ fn save(release: &Value, cases: &[Value]) -> Result<()> {
 }
 
 fn collect() -> Result<()> {
+    let tried = link::tried()?;
+    ensure!(tried.is_empty(), "the phone doesn't run its images: {} is tried out (mship-dev try --off). The results don't count", tried.join(", "));
     let detail: Value = serde_json::from_str(&sh(&format!("cat {DETAIL}"), 30)?).context("the phone's results")?;
     let version = sh("cat /proc/version", 10)?;
-    let boot = version.split_once("(mship-").and_then(|(_, r)| r.split_once('@')).map(|(s, _)| s.to_string());
+    let boot = install::stamp_of(&version);
     let build: Value = serde_json::from_str(&sh("cat /usr/share/mothership/build.json 2>/dev/null || echo {}", 10)?)?;
     let (Some(boot), Some(system)) = (boot, build["system"].as_str()) else {
-        bail!("the phone doesn't say which sources it runs (boot image and release older than the stamps): install this tree's boot image and release, then test again");
+        bail!("the phone doesn't say which sources it runs (images older than the stamps): install this tree's images, then test again");
     };
-    ensure!(build["device"] == crate::port_name().as_str(), "the phone's release was built for {}", build["device"]);
+    ensure!(build["device"] == crate::port_name().as_str(), "the phone's images were built for {}", build["device"]);
     let since = sh("echo $(( $(date +%s) - $(cut -d. -f1 /proc/uptime) )) $(stat -c %Z /usr/share/mothership/build.json)", 10)?;
     let since = since.split_whitespace().filter_map(|s| s.parse::<u64>().ok()).max().context("the phone's clock")?;
     let full = crate::repo().join("mothershipOS/target/handle-tests").join(format!("{}-{}.json", crate::port_name(), detail["time"]));
     std::fs::create_dir_all(full.parent().unwrap())?;
     std::fs::write(&full, serde_json::to_string_pretty(&detail)?)?;
-    let cases = merge(&detail, &load(), &boot, system, since);
+    let cases = merge(&detail, &load(), boot, system, since);
     save(&detail["release"], &cases)?;
     println!("{}: {} cases ({} with what was measured)", file().display(), cases.len(), full.display());
     status()
@@ -169,18 +156,18 @@ pub fn main(cmd: Cmd) -> Result<i32> {
         right_phone()?;
     }
     match cmd {
-        Cmd::Install { tar } => install(&tar.unwrap_or_else(|| crate::repo().join("mothershipOS/target/handle-test.tar")))?,
+        Cmd::Install { tar } => {
+            let tar = tar.unwrap_or_else(|| crate::repo().join("mothershipOS/target/handle-test.tar"));
+            ensure!(tar.is_file(), "{}: not there (cargo xtask handle-test)", tar.display());
+            on_phone(&["install", "{url}/tar"], &[("tar", &tar)])?;
+        }
         Cmd::Run { args } => {
             start(&args)?;
             collect()?;
         }
         Cmd::Collect => collect()?,
         Cmd::Confirm { class, case } => confirm(&class, &case)?,
-        Cmd::Remove => {
-            let script = std::fs::read_to_string(crate::repo().join("mothershipOS/crates/mship-handle-test/phone/on-phone.sh"))?;
-            let port = deploy::serve(script.into_bytes())?;
-            println!("{}", sh(&format!("wget -q -O /tmp/on-phone.sh http://10.42.0.1:{port}/ && sh /tmp/on-phone.sh remove; R=$?; rm -f /tmp/on-phone.sh; [ $R = 0 ]"), 90)?);
-        }
+        Cmd::Remove => on_phone(&["remove"], &[])?,
     }
     Ok(0)
 }

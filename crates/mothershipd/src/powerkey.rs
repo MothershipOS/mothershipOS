@@ -2,6 +2,8 @@
 //! Nothing else acts on it: logind ignores it (`logind.conf.d/mothership.conf`) and sway leaves it unbound. While a
 //! VM has the display, mship-inputd grabs the key and nothing arrives here.
 //!
+//! The touchscreen's wake gesture (mship_core::gesture) goes the same way: a double tap turns the screen on, never off.
+//!
 //! Made for worn buttons: contact lost for less than [`SETTLE`] is still the same press, a press within [`QUIET`] of
 //! the last one's end is its bounce, and a key that stays down (stuck, or its release lost) acts at most once.
 
@@ -12,7 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mship_core::api::Topic;
-use mship_core::device::{self, KEY_POWER};
+use mship_core::device::{self, KEY_POWER, KEY_WAKEUP};
+use mship_core::gesture;
+use mship_host::power::power_conf;
 use serde_json::json;
 
 use crate::handover::Handover;
@@ -23,7 +27,7 @@ const LONG: Duration = Duration::from_millis(1000);
 const SETTLE: Duration = Duration::from_millis(50);
 const QUIET: Duration = Duration::from_millis(250);
 /// how often to look for new or rebound devices
-const RESCAN: Duration = Duration::from_secs(2);
+const RESCAN: Duration = Duration::from_secs(60);
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -109,14 +113,21 @@ struct Key {
     node: String,
     f: File,
     press: Press,
+    /// the touchscreen's wake gesture, not a key
+    gesture: bool,
+}
+
+/// A press of the wake gesture's "key".
+fn tapped(screen_on: impl Fn() -> bool, setting: impl Fn() -> bool) -> Option<Action> {
+    (setting() && !screen_on()).then_some(Action::ScreenOn)
 }
 
 impl Key {
-    fn open(node: String) -> Option<Self> {
+    fn open(node: String, gesture: bool) -> Option<Self> {
         let f = File::open(&node).ok()?;
         let clock: libc::c_int = libc::CLOCK_MONOTONIC;
         unsafe { libc::ioctl(f.as_raw_fd(), EVIOCSCLOCKID as _, &clock) };
-        let mut k = Self { node, f, press: Press::default() };
+        let mut k = Self { node, f, press: Press::default(), gesture };
         if k.pressed() {
             println!("power key: down already ({}), ignored until released", k.node);
             k.press = Press::held(now());
@@ -141,7 +152,11 @@ impl Key {
         let t = Duration::from_secs(long(0)) + Duration::from_micros(long(8));
         let (ty, code) = (u16::from_ne_bytes([ev[16], ev[17]]), u16::from_ne_bytes([ev[18], ev[19]]));
         let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
-        if ty == EV_KEY && code == KEY_POWER && value != 2 {
+        if self.gesture {
+            if (ty, code, value) == (EV_KEY, KEY_WAKEUP, 1) {
+                out.extend(tapped(screen::is_on, || power_conf().double_tap_wake));
+            }
+        } else if ty == EV_KEY && code == KEY_POWER && value != 2 {
             out.extend(self.press.event(t, value == 1, screen::is_on));
         } else if ty == EV_SYN && code == SYN_DROPPED && !self.pressed() {
             out.extend(self.press.event(t, false, screen::is_on)); // events were lost: its release may be one
@@ -160,7 +175,7 @@ impl Key {
     }
 }
 
-/// Every device with a power key (the phone's own, a USB keyboard's).
+/// Every device with a power key (the phone's own, a USB keyboard's), and the touchscreen's wake gesture.
 fn rescan(keys: &mut Vec<Key>, seen: &mut Vec<std::ffi::OsString>) {
     let mut names: Vec<_> = std::fs::read_dir("/dev/input").map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
     names.sort();
@@ -168,9 +183,11 @@ fn rescan(keys: &mut Vec<Key>, seen: &mut Vec<std::ffi::OsString>) {
         return;
     }
     *seen = names;
-    for i in device::inputs().into_iter().filter(|i| i.is_keys() && i.has_key(KEY_POWER)) {
-        if !keys.iter().any(|k| k.node == i.node)
-            && let Some(k) = Key::open(i.node)
+    for i in device::inputs() {
+        let gesture = gesture::switch_of(&i).is_some();
+        if (gesture || i.is_keys() && i.has_key(KEY_POWER))
+            && !keys.iter().any(|k| k.node == i.node)
+            && let Some(k) = Key::open(i.node, gesture)
         {
             println!("power key: {} ({})", k.node, i.name);
             keys.push(k);
@@ -201,12 +218,19 @@ pub fn start(handover: Arc<Handover>, hub: Arc<Hub>) {
         .name("powerkey".into())
         .spawn(move || {
             let (mut keys, mut seen, mut menus) = (vec![], vec![], 0);
+            // a device that comes or goes
+            let changes = mship_core::uevent::inotify(&[("/dev/input", libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB)]).ok();
             loop {
                 rescan(&mut keys, &mut seen);
                 let t = now();
                 let wait = keys.iter().filter_map(|k: &Key| k.press.deadline()).map(|d| d.saturating_sub(t)).min().unwrap_or(RESCAN).min(RESCAN);
                 let mut p: Vec<_> = keys.iter().map(|k| libc::pollfd { fd: k.f.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+                p.extend(changes.iter().map(|c| libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 }));
                 unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, wait.as_millis() as i32 + 1) };
+                if let Some(c) = &changes && p.last().is_some_and(|p| p.revents != 0) {
+                    mship_core::uevent::drain(c.as_raw_fd());
+                    seen.clear();
+                }
                 let mut acts = vec![];
                 let mut ready = p.iter().map(|p| p.revents != 0);
                 keys.retain_mut(|k| {
@@ -261,6 +285,13 @@ mod tests {
     }
     fn fresh(on: bool, evs: &[(u64, bool)], end: u64) -> Vec<Action> {
         run(on, Press::default(), evs, end)
+    }
+
+    #[test]
+    fn a_double_tap_only_turns_it_on() {
+        assert_eq!(tapped(|| false, || true), Some(ScreenOn));
+        assert_eq!(tapped(|| true, || true), None);
+        assert_eq!(tapped(|| false, || false), None);
     }
 
     #[test]

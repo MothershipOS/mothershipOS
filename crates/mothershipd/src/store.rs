@@ -5,9 +5,9 @@
 //! hands it to `mship-system vm-install`, which gives a package no root (docs/vm-packages.md). Only the configured
 //! store's packages are installed, by id: the shell names no URL.
 //!
-//! Updates: an installed VM's version is its package's (mothership-package.json "version", in the VM's directory),
-//! or the store's it was installed from. The store is checked at start, every 6 hours and whenever the shell lists
-//! it; a VM whose store version differs from the installed one has an update.
+//! Updates: a VM's record (mship_core::installed) says which package it is. The store is checked at start, every 6
+//! hours and whenever the shell lists it; a VM the store has another package for has an update, also when both call
+//! themselves the same version.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,15 +16,13 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use mship_core::api::{StoreJob, StoreList, StoreStatus, StoreVm};
-use mship_core::programs;
+use mship_core::{installed, programs};
 use mship_host::util::{Error, Result, fail, load_json, save_json};
 use mship_host::vm;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const CONF: &str = "/etc/mothership/store.json";
-/// installed VMs: id -> the store version (root's: not in the VM's directory, which the session user owns)
-const INSTALLED: &str = "/var/lib/mothership/store-installed.json";
 const ICONS: &str = "/var/cache/mothership/store";
 const DOWNLOADS: &str = "/var/lib/mothership/build";
 /// the store when none is set
@@ -34,8 +32,8 @@ const ARCHIVES: &[&str] = &[".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.
 const ICON_TYPES: &[&str] = &[".png", ".svg", ".jpg", ".jpeg", ".webp"];
 
 static JOBS: Mutex<BTreeMap<String, StoreJob>> = Mutex::new(BTreeMap::new());
-/// the last read of the store: (when, id -> version)
-static LAST: Mutex<(u64, BTreeMap<String, String>)> = Mutex::new((0, BTreeMap::new()));
+/// the last read of the store: (when, id -> (version, the package's SHA-256))
+static LAST: Mutex<(u64, BTreeMap<String, (String, String)>)> = Mutex::new((0, BTreeMap::new()));
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -116,6 +114,7 @@ fn index(base: &str) -> Result<Vec<(String, StoreVm, Option<String>)>> {
             summary: text("summary", 300),
             description: text("description", 4000),
             size: e["size"].as_u64().unwrap_or(0),
+            sha256: text("sha256", 64),
             icon: None,
             missing: missing(&package, &e["host_programs"]),
             id: id.clone(),
@@ -155,29 +154,41 @@ pub fn list() -> StoreList {
 
 fn remember(vms: &[StoreVm]) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    *LAST.lock().unwrap() = (now, vms.iter().map(|v| (v.id.clone(), v.version.clone())).collect());
+    *LAST.lock().unwrap() = (now, vms.iter().map(|v| (v.id.clone(), (v.version.clone(), v.sha256.clone()))).collect());
 }
 
-/// an installed VM's version: its package's, else the store's it came from
-fn version(id: &str, recorded: &BTreeMap<String, String>) -> String {
-    let pkg: Value = load_json(Path::new(vm::VMS).join(id).join("mothership-package.json"));
-    pkg["version"].as_str().map(String::from).filter(|v| !v.is_empty())
-        .or_else(|| recorded.get(id).cloned()).unwrap_or_default()
-}
-
-fn installed() -> BTreeMap<String, String> {
-    let recorded: BTreeMap<String, String> = load_json(INSTALLED);
-    vm::names().into_iter()
-        .filter(|n| Path::new(vm::VMS).join(n).join("vm.json").exists())
-        .map(|n| { let v = version(&n, &recorded); (n, v) })
-        .collect()
+/// Is the store's package another one than the VM's? (No record: the VM can't start, any package of its own helps.)
+fn differs(have: Option<&installed::Record>, version: &str, sha256: &str) -> bool {
+    let Some(r) = have else { return true };
+    match r.digest.strip_prefix("sha256:") {
+        Some(d) if !sha256.is_empty() => d != sha256,
+        // from a directory or a repository, or a store that gives no sum: the version is all there is to compare
+        _ => r.version != version,
+    }
 }
 
 pub fn status() -> StoreStatus {
-    let installed = installed();
-    let (checked, available) = LAST.lock().unwrap().clone();
-    let updates = installed.iter().filter(|(id, have)| available.get(*id).is_some_and(|v| v != *have)).map(|(id, _)| id.clone()).collect();
-    StoreStatus { url: url(), jobs: JOBS.lock().unwrap().clone(), installed, available, updates, checked }
+    let have: BTreeMap<String, Option<installed::Record>> = vm::names().into_iter().map(|n| { let r = installed::load(&n); (n, r) }).collect();
+    let (checked, last) = LAST.lock().unwrap().clone();
+    let updates = have.iter().filter(|(id, r)| last.get(*id).is_some_and(|(v, sum)| differs(r.as_ref(), v, sum))).map(|(id, _)| id.clone()).collect();
+    StoreStatus {
+        url: url(),
+        jobs: JOBS.lock().unwrap().clone(),
+        installed: have.into_iter().map(|(id, r)| (id, r.map(|r| r.version).unwrap_or_default())).collect(),
+        available: last.into_iter().map(|(id, (v, _))| (id, v)).collect(),
+        updates,
+        checked,
+    }
+}
+
+/// Is an install of it going on?
+pub fn installing(id: &str) -> bool {
+    JOBS.lock().unwrap().get(id).is_some_and(|j| j.phase != "failed")
+}
+
+/// A removed VM's failed install is no longer shown.
+pub fn forget(id: &str) {
+    JOBS.lock().unwrap().retain(|i, j| i != id || j.phase != "failed");
 }
 
 /// Check the store for updates now and every 6 hours.
@@ -215,7 +226,7 @@ pub fn install(id: &str) -> Result<StoreStatus> {
     if !valid_id(id) {
         return fail("not a store VM id");
     }
-    if JOBS.lock().unwrap().get(id).is_some_and(|j| j.phase != "failed") {
+    if installing(id) {
         return fail(format!("{id} is being installed already"));
     }
     if vm::running(&Path::new(vm::VMS).join(id)) {
@@ -243,17 +254,12 @@ pub fn install(id: &str) -> Result<StoreStatus> {
         let file = PathBuf::from(DOWNLOADS).join(format!("store-{id}{ext}"));
         // a failed download stays, to resume on the next try; a downloaded package goes once it was installed (or not)
         let r = download(&id, &format!("{base}/{package}"), &file, vm.size).and_then(|_| {
-            let r = run_install(&id, &file);
+            let r = run_install(&id, &file, &vm.sha256);
             let _ = std::fs::remove_file(&file);
             r
         });
         match r {
             Ok(()) => {
-                let mut rec: BTreeMap<String, String> = load_json(INSTALLED);
-                rec.insert(id.clone(), vm.version.clone());
-                let _ = save_json(INSTALLED, &rec);
-                // the store's version is what is installed now (also for a package that states none)
-                LAST.lock().unwrap().1.insert(id.clone(), vm.version.clone());
                 JOBS.lock().unwrap().remove(&id);
                 println!("store: {id} {} installed", vm.version);
             }
@@ -292,10 +298,11 @@ fn download(id: &str, url: &str, file: &Path, total: u64) -> Result<()> {
     }
 }
 
-fn run_install(id: &str, file: &Path) -> Result<()> {
+fn run_install(id: &str, file: &Path, sha256: &str) -> Result<()> {
     use std::io::BufRead;
     set_job(id, "installing", 0, 0, "unpacking");
     let mut child = Command::new("/usr/local/sbin/mship-system").arg("vm-install").arg(file).args(["--name", id])
+        .args(if sha256.is_empty() { vec![] } else { vec!["--sha256", sha256] })
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|e| Error(programs::failed("/usr/local/sbin/mship-system", &e)))?;
     // stderr into its own thread (a full pipe would stall the installer); stdout lines are the progress
@@ -328,8 +335,17 @@ mod tests {
     fn what_an_install_lacks_is_known_before_the_download() {
         let m = missing("pixelos/package.tar", &serde_json::json!(["sh", "resize.f2fs-gone"]));
         assert_eq!(m.len(), 1, "{m:?}");
-        assert!(m[0].starts_with("resize.f2fs-gone ("));
+        assert!(m[0].starts_with("resize.f2fs-gone"));
         assert!(missing("old/package.tar", &Value::Null).is_empty());
+    }
+
+    #[test]
+    fn another_package_is_an_update_whatever_its_version_says() {
+        let r = |digest: &str| installed::Record { version: "16.0.0".into(), digest: digest.into(), ..Default::default() };
+        assert!(differs(Some(&r("sha256:aa")), "16.0.0", "bb"));
+        assert!(!differs(Some(&r("sha256:aa")), "16.0.0", "aa"));
+        assert!(!differs(Some(&r("git:12")), "16.0.0", "bb") && !differs(Some(&r("sha256:aa")), "16.0.0", ""));
+        assert!(differs(Some(&r("tree:12")), "16.0.1", "bb") && differs(None, "16.0.0", ""));
     }
 
     #[test]

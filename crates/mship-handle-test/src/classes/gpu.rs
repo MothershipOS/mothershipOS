@@ -123,7 +123,16 @@ fn native_draw(c: &mut dyn Ctx, gpu_ns: &mut dyn FnMut() -> Option<u64>) -> Verd
         }
         px += w * h;
     }
-    let time = match (before, gpu_ns()) {
+    // counted when the kernel retires the job, a little after its fence
+    let mut after = gpu_ns();
+    for _ in 0..20 {
+        if after.is_none() || after > before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        after = gpu_ns();
+    }
+    let time = match (before, after) {
         (a, Some(b)) if b > a.unwrap_or(0) => format!("the host's GPU worked {} us for it", (b - a.unwrap_or(0)) / 1000),
         (_, None) => "the host kernel counts no GPU time per process".into(),
         _ => return Err(fail("the picture is right, and the VM's crosvm used no GPU time: something else drew it", "/proc/<crosvm>/fdinfo drm-engine-gpu")),

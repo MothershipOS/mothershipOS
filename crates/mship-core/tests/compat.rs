@@ -122,28 +122,10 @@ fn shipped_manifests_run_on_this_release() {
 }
 
 #[test]
-fn handover_write_back_keeps_everything_else() {
-    let d = VmDir::with(&fixtures().join("v1/forward-compatible.json"));
-    let before = read_json(&d.0.join("vm.json"));
-    let mut m = manifest::load(&d.0).unwrap();
-    manifest::update_handover(&mut m, &["buttons"], &["internet"]).unwrap();
-    let after = read_json(&d.0.join("vm.json"));
-    // a group from a newer release survives, the known ones follow the user
-    assert_eq!(after["handover"], serde_json::json!({"when_shown": ["buttons", "camera"], "while_running": ["internet"]}));
-    for (k, v) in before.as_object().unwrap() {
-        if k != "handover" {
-            assert_eq!(&after[k], v, "{k}");
-        }
-    }
-    assert_eq!(after["schema"], 1);
-    assert_eq!(manifest::load(&d.0).unwrap().lent_groups(), ["buttons", "internet"]);
-}
-
-#[test]
 fn min_mothership_is_checked() {
     let data = serde_json::json!({"schema": 1, "name": "x", "min_mothership": "2027.3",
                                   "platform": {"id": "efi-virt-arm64", "version": "1.0"}});
-    let m = Manifest { path: PathBuf::from("/x"), data: data.as_object().unwrap().clone(), source_schema: 1, raw: Default::default() };
+    let m = Manifest { path: PathBuf::from("/x"), data: data.as_object().unwrap().clone(), source_schema: 1 };
     let c = manifest::check(&m, "2026.1".parse::<Release>().unwrap());
     assert!(!c.runnable);
     assert!(c.errors[0].contains("2027.3"), "{:?}", c.errors);

@@ -66,14 +66,42 @@ pub enum Op {
     VmList,
     #[serde(rename = "vm.start")]
     VmStart { vm: String },
+    /// make a stopped VM what its package says again (`mship-system vm-repair`); the reply comes when it is done
+    #[serde(rename = "vm.repair")]
+    VmRepair { vm: String },
+    /// delete a stopped VM for good, with all its data (`mship-system vm-remove`); the reply comes when it is gone
+    #[serde(rename = "vm.remove")]
+    VmRemove { vm: String },
+    /// [`VmSize`]
+    #[serde(rename = "vm.size")]
+    VmSize { vm: String },
+    /// the most RAM the VM gets, from its next start on (None: no limit)
+    #[serde(rename = "vm.memory")]
+    VmMemory {
+        vm: String,
+        #[serde(default)]
+        mb: Option<u64>,
+    },
     #[serde(rename = "vm.stop")]
     VmStop { vm: String },
     #[serde(rename = "vm.show")]
     VmShow { vm: String },
     #[serde(rename = "vm.sleep")]
-    VmSleep { vm: String },
+    VmSleep {
+        vm: String,
+        /// the guest suspended itself (from its crosvm); else the host freezes it
+        #[serde(default)]
+        by_guest: bool,
+        /// when it has to run again: its next alarm (mship.alarm), in ms of CLOCK_BOOTTIME
+        #[serde(default)]
+        alarm_ms: Option<u64>,
+    },
     #[serde(rename = "vm.wake")]
-    VmWake { vm: String },
+    VmWake {
+        vm: String,
+        #[serde(default)]
+        reason: WakeReason,
+    },
     /// From a VM's presenter: the guest's display is on (its window is shown) or off (it blanked: crosvm closes the
     /// window when the guest disables its scanout).
     #[serde(rename = "vm.display")]
@@ -84,6 +112,9 @@ pub enum Op {
     HandlesList,
     #[serde(rename = "handover.status")]
     HandoverStatus,
+    /// [`HandoverState::states`]
+    #[serde(rename = "handover.states")]
+    HandoverStates,
     #[serde(rename = "handover.assoc")]
     HandoverAssoc,
     #[serde(rename = "handover.give")]
@@ -91,6 +122,9 @@ pub enum Op {
         vm: String,
         #[serde(default)]
         items: Vec<String>,
+        /// without `items`: which of the VM's assigned groups (none: all of them, at once)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        when: Option<When>,
     },
     #[serde(rename = "handover.take")]
     HandoverTake {
@@ -315,6 +349,69 @@ pub struct SleepVerdict {
     pub blockers: Vec<String>,
 }
 
+/// Why something that slept runs again (mship.power 1.1): one list for all, counted per VM ([`SleepStats`]). A program that
+/// wakes a VM names it in `vm.wake`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReason {
+    /// the Wake button, `mship vm wake`
+    #[default]
+    User,
+    /// a key of the phone
+    Key,
+    /// the touchscreen's wake gesture
+    Touch,
+    /// a USB keyboard or mouse
+    Input,
+    /// its own alarm (mship.alarm)
+    Alarm,
+    /// traffic for it on a network it holds
+    Network,
+    /// a call or an SMS
+    Call,
+    /// it was given the screen
+    Shown,
+    /// it is to shut down
+    Stop,
+    /// one this release doesn't know, or none was found
+    #[serde(other)]
+    Other,
+}
+
+impl WakeReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Key => "key",
+            Self::Touch => "touch",
+            Self::Input => "input",
+            Self::Alarm => "alarm",
+            Self::Network => "network",
+            Self::Call => "call",
+            Self::Shown => "shown",
+            Self::Stop => "stop",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// How a VM slept since it started, or the phone since mothershipd did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SleepStats {
+    /// how often it fell asleep
+    pub sleeps: u64,
+    /// ... and was asleep in all, ended sleeps only
+    pub asleep_ms: u64,
+    pub wakes: BTreeMap<WakeReason, u64>,
+    pub last_wake: Option<WakeReason>,
+    /// asleep now: its next alarm, ms of CLOCK_BOOTTIME
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alarm_ms: Option<u64>,
+    /// the phone: the interrupt that ended its last suspend, as the kernel names it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub irq: Option<String>,
+}
+
 /// Topic `power`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PowerState {
@@ -327,6 +424,9 @@ pub struct PowerState {
     /// "mothershipOS" and every running VM (by directory name)
     pub participants: BTreeMap<String, Vote>,
     pub guard: GuardState,
+    /// the sleep of each participant that slept (mship.power 1.1)
+    #[serde(default)]
+    pub slept: BTreeMap<String, SleepStats>,
 }
 
 // ---------------------------------------------------------------- VMs and handover
@@ -339,7 +439,7 @@ pub struct VmInfo {
     /// it has a vm.json
     pub manifest: bool,
     pub running: bool,
-    /// "starting" | "stopping"
+    /// "starting" | "stopping" | "repairing" | "removing"
     pub busy: Option<String>,
     /// how the last `vm.stop` ended, until it starts again: "clean" (the guest shut down) | "unplugged" (it didn't,
     /// its power was cut) | "killed" | "failed" (it still runs)
@@ -356,6 +456,13 @@ pub struct VmList {
     pub vms: Vec<VmInfo>,
 }
 
+/// `vm.size`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VmSize {
+    /// what comes free when the VM is removed (its disks are sparse: what they take, not what they could)
+    pub bytes: u64,
+}
+
 // ---------------------------------------------------------------- the VM store
 /// One VM of the store (its index.json).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -369,6 +476,8 @@ pub struct StoreVm {
     pub description: String,
     /// the package's size in bytes
     pub size: u64,
+    /// the package's SHA-256: which package it is, whatever its version says ("" from a store that doesn't tell)
+    pub sha256: String,
     /// its icon, cached on the phone (a file the shell can read)
     pub icon: Option<String>,
     /// the programs its install needs that the phone doesn't have, each with its fix (from the store's `host_programs`)
@@ -402,22 +511,25 @@ pub struct StoreJob {
 pub struct StoreStatus {
     pub url: String,
     pub jobs: BTreeMap<String, StoreJob>,
-    /// installed VMs by id: their version (their package's, or the store's they came from; "" if unknown)
+    /// installed VMs by id: their version (their package's; "" if nothing says)
     pub installed: BTreeMap<String, String>,
     /// the store's version of each VM, as of the last check
     pub available: BTreeMap<String, String>,
-    /// installed VMs whose store version differs from theirs
+    /// installed VMs the store has another package for
     pub updates: Vec<String>,
     /// when the store was last read (Unix time; 0: not yet)
     pub checked: u64,
 }
 
 /// Topic `handover`: who holds each item now ("host" | a VM directory), and who it is assigned to ("host" | a VM
-/// name).
+/// name), and what became of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HandoverState {
     pub holders: BTreeMap<String, String>,
     pub assoc: BTreeMap<String, String>,
+    /// how far each group a VM has got: lent, its driver connected, in use, or refused and why
+    #[serde(default)]
+    pub states: BTreeMap<String, crate::handle::GroupState>,
 }
 
 /// Topic `handles` / `handles.list`: every handle mothershipOS knows (discovered from the device services and its own),
@@ -436,6 +548,19 @@ pub struct HandleInfo {
     pub handle: crate::handle::Handle,
 }
 
+/// How far a VM is that gets what it is assigned (`handover.give`). What it holds already isn't attached again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// its VMM runs: the groups lent while it runs, but not one that needs the guest's driver
+    Running,
+    /// its first frame: everything it doesn't hold yet
+    Shown,
+    /// from a newer launcher: as without
+    #[serde(other)]
+    Other,
+}
+
 /// An assignable group: what the user gives a VM (its handles move together).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupInfo {
@@ -443,6 +568,9 @@ pub struct GroupInfo {
     pub label: String,
     pub icon: String,
     pub lend: crate::handle::Lend,
+    /// a handle in it can only be attached once the guest runs
+    #[serde(default)]
+    pub needs_guest: bool,
     pub summary: String,
     /// the handle ids in it
     pub handles: Vec<String>,
@@ -460,6 +588,17 @@ pub struct ShowResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_give_from_another_version() {
+        let op = |v: serde_json::Value| serde_json::from_value::<Op>(v).unwrap();
+        let give = |when| Op::HandoverGive { vm: "a".into(), items: vec![], when };
+        let mut v = serde_json::to_value(give(None)).unwrap();
+        assert_eq!(op(v.clone()), give(None));
+        assert!(!v.to_string().contains("when"), "an older mothershipd gets what it knows");
+        v["when"] = "later".into();
+        assert_eq!(op(v), give(Some(When::Other)));
+    }
 
     #[test]
     fn wire_format() {

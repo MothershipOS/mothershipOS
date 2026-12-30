@@ -14,6 +14,7 @@ pub mod coverage;
 pub mod guest;
 pub mod lifecycle;
 pub mod phone;
+pub mod realvm;
 pub mod report;
 pub mod runner;
 
@@ -96,6 +97,10 @@ pub trait Ctx {
     fn holder(&mut self, _group: &str) -> Result<String, String> {
         Err(NO_VM.into())
     }
+    /// How far a lent group got in its VM, as mothershipd publishes it (it asks every 2 s).
+    fn state(&mut self, _group: &str) -> Result<mship_core::handle::Report, String> {
+        Err(NO_VM.into())
+    }
     /// The host has the group back by itself, not only in mothershipd's books: its service no longer has it lent to the
     /// test VM; the panel shows the host's session. What was seen, or what is wrong.
     fn host_default(&mut self, _group: &str) -> Result<String, String> {
@@ -104,6 +109,10 @@ pub trait Ctx {
     /// A device service's `status` (its control socket).
     fn service_status(&mut self, _socket: &str) -> Result<Value, String> {
         Err(NO_VM.into())
+    }
+    /// The port says that this phone has what the handle stands for (device.json, `hardware`).
+    fn ported(&self, _id: &str) -> bool {
+        true
     }
     /// Why no handle of a class is published: not on this phone, or its service failed.
     fn unpublished(&mut self, _class: &str) -> Outcome {
@@ -117,6 +126,10 @@ pub trait Ctx {
     /// Kill the VM's crosvm (SIGKILL), as a crash; returns once mothershipd sees it stopped.
     fn kill_vm(&mut self) -> Result<(), String> {
         Err(NO_VM.into())
+    }
+    /// The same with its launcher, which then can't clean up after the VM.
+    fn kill_launcher(&mut self) -> Result<(), String> {
+        self.kill_vm()
     }
     /// Start the VM (again) and wait for its guest. Nothing to do while it runs.
     fn start_vm(&mut self) -> Result<(), String> {

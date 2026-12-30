@@ -13,13 +13,16 @@
 //! power key (a device of its own) belongs to the display: while the VM has the display it is grabbed
 //! and forwarded, so Android sleeps/wakes itself (its screen state then switches the panel); lending the display
 //! also sends KEY_WAKEUP so the VM is awake when it is shown. The touchscreen's wake gesture device (a double tap
-//! while the panel is off reports KEY_WAKEUP: the touch driver's gesture mode) goes with the power key.
+//! while the panel is off reports KEY_WAKEUP: the touch driver's gesture mode) goes with the power key;
+//! a guest that turned it off (`<vm dir>/wake.gestures`, mship_core::gesture) doesn't get it.
 //!
 //! Nothing reaches the VM until mothershipd lends a device, via datagrams on <vm dir>/input.ctl:
 //! - `display on|off`: touchscreen grabbed for / released from the VM
 //! - `buttons on|off`: volume keys forwarded to / no longer forwarded to the VM
 //! - `pause|resume`: screen off: drop touches (no pocket input) without changing ownership
 //! - `power`: one power key press (mothershipd: the VM is shown but its guest stayed blanked)
+//!
+//! How far touch and buttons got in the VM is in `<vm dir>/input.state` for mothershipd's handover states.
 //!
 //! A device that goes away (the power key's driver is rebound by mship-pwrkey-rearm; any driver reprobe) is found
 //! again by its name (the new event node) and gets its grab back; until then it is left out (a dead fd would wake
@@ -36,6 +39,8 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Instant;
 
+use mship_core::api::{Op, WakeReason};
+use mship_core::handle::{INPUT_STATE, Progress, Report, Seen};
 
 /// _IOW('E', 0x90, int)
 const EVIOCGRAB: libc::c_ulong = 0x40044590;
@@ -136,6 +141,11 @@ impl Dev {
     }
 
     fn read(&mut self) -> Vec<Ev> {
+        self.read_timed().into_iter().map(|e| e.1).collect()
+    }
+
+    /// The events with their times (us).
+    fn read_timed(&mut self) -> Vec<(i64, Ev)> {
         let Some(f) = self.f.as_ref() else { return vec![] };
         let mut b = [0u8; EV_SIZE * 64];
         let n = unsafe { libc::read(f.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
@@ -147,7 +157,10 @@ impl Dev {
         }
         b[..n as usize]
             .as_chunks::<EV_SIZE>().0.iter()
-            .map(|e| (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]), i32::from_ne_bytes([e[20], e[21], e[22], e[23]])))
+            .map(|e| {
+                let long = |i: usize| i64::from_ne_bytes(e[i..i + 8].try_into().unwrap());
+                (long(0) * 1_000_000 + long(8), (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]), i32::from_ne_bytes([e[20], e[21], e[22], e[23]])))
+            })
             .collect()
     }
 
@@ -218,6 +231,9 @@ struct Slots {
     active: std::collections::BTreeSet<usize>,
     /// down since before the attach: not the VM's until they lift
     skip: std::collections::BTreeSet<usize>,
+    /// (slot, code) -> what changed on a slot without a contact of the guest's: told when one starts, as the kernel
+    /// doesn't repeat it then
+    unsaid: BTreeMap<(usize, u16), i32>,
 }
 
 impl Slots {
@@ -240,7 +256,7 @@ impl Slots {
     /// `begin` from the touchscreen's state: its current slot, each slot's tracking id (-1: up) and position.
     fn start(&mut self, cur: usize, id: &[i32], x: &[i32], y: &[i32]) -> Vec<Ev> {
         let n = id.len();
-        *self = Self { cur, guest: cur, active: Default::default(), skip: (0..n).filter(|i| id[*i] >= 0).collect() };
+        *self = Self { cur, guest: cur, active: Default::default(), skip: (0..n).filter(|i| id[*i] >= 0).collect(), unsaid: BTreeMap::new() };
         let mut out: Vec<Ev> = (0..n).flat_map(|i| [(EV_ABS, ABS_SLOT, i as i32), (EV_ABS, 0x35, x[i]), (EV_ABS, 0x36, y[i])]).collect();
         out.extend([(EV_ABS, ABS_SLOT, cur as i32), (EV_SYN, 0, 0)]);
         out
@@ -252,8 +268,13 @@ impl Slots {
             match (e.0, e.1) {
                 (EV_ABS, ABS_SLOT) => self.cur = (e.2.max(0) as usize).min(SLOTS - 1),
                 (EV_ABS, 0x30..=0x3f) => {
-                    if self.skip.contains(&self.cur) {
-                        if e.1 == ABS_TRACKING && e.2 < 0 {
+                    // a contact from before the attach; or none: the driver lifted it by itself (it does when its
+                    // screen switches on or off), or never started one
+                    let starts = e.1 == ABS_TRACKING && e.2 >= 0;
+                    if self.skip.contains(&self.cur) || !starts && !self.active.contains(&self.cur) {
+                        if e.1 != ABS_TRACKING {
+                            self.unsaid.insert((self.cur, e.1), e.2);
+                        } else if e.2 < 0 {
                             self.skip.remove(&self.cur);
                         }
                         continue;
@@ -269,6 +290,9 @@ impl Slots {
                         } else {
                             self.active.insert(self.cur);
                             out.push((EV_ABS, ABS_TOOL, 0));
+                            let cur = self.cur;
+                            out.extend(self.unsaid.iter().filter(|(k, _)| k.0 == cur).map(|(k, v)| (EV_ABS, k.1, *v)));
+                            self.unsaid.retain(|k, _| k.0 != cur);
                         }
                     }
                 }
@@ -297,7 +321,32 @@ impl Slots {
     }
 }
 
+/// The power key's and the wake gesture's events for a guest that wants the gesture, or not.
+fn wanted(ev: Vec<Ev>, gesture: impl Fn() -> bool) -> Vec<Ev> {
+    if ev.iter().any(|e| (e.0, e.1) == (EV_KEY, KEY_WAKEUP)) && !gesture() {
+        return ev.into_iter().filter(|e| (e.0, e.1) != (EV_KEY, KEY_WAKEUP)).collect();
+    }
+    ev
+}
+
+/// Why these events wake a VM that suspended itself: a press.
+fn wakes(ev: &[Ev]) -> Option<WakeReason> {
+    let mut pressed = ev.iter().filter(|e| e.0 == EV_KEY && e.2 == 1).map(|e| e.1).peekable();
+    pressed.peek()?;
+    Some(if pressed.all(|k| k == KEY_WAKEUP) { WakeReason::Touch } else { WakeReason::Key })
+}
+
+/// mothershipd resumes the VM if it sleeps; the events wait in its socket meanwhile. On a thread: input doesn't wait for it.
+fn wake(vm: &str, ev: &[Ev]) {
+    let Some(reason) = wakes(ev) else { return };
+    let vm = vm.to_string();
+    // (the usual answer: it isn't asleep)
+    std::thread::spawn(move || mship_core::client::call(Op::VmWake { vm, reason }));
+}
+
 struct Bridge {
+    /// the VM's name
+    vm: String,
     slots: Slots,
     /// keys the guest has down, by group (power, volume)
     told: [std::collections::BTreeSet<u16>; 2],
@@ -314,6 +363,8 @@ struct Bridge {
     pair: Pair,
     /// the display was lent at the last apply: lending it (not a re-grab) wakes the VM
     shown: bool,
+    /// events of the touchscreen / the volume keys went to the VM since they were lent
+    used: [bool; 2],
 }
 
 const TOUCH: usize = 0;
@@ -346,6 +397,30 @@ impl Bridge {
             .collect()
     }
 
+    /// What the volume keys' devices reported (time, event), to the guest if the buttons are lent.
+    fn volume(&mut self, mut ev: Vec<(i64, Ev)>) {
+        ev.sort_by_key(|e| e.0);
+        let mut out = vec![];
+        for (_, (t, code, val)) in ev {
+            if t == EV_KEY && (code == VOLUP || code == VOLDOWN) {
+                if val == 1 {
+                    self.held.insert(code, Instant::now());
+                } else if val == 0 {
+                    self.held.remove(&code);
+                }
+                out.extend(self.pair.filter(&self.held, (t, code, val)));
+            }
+        }
+        let on = self.st.buttons;
+        let mut out = self.keys(1, on, out);
+        if on && !out.is_empty() {
+            out.push((EV_SYN, 0, 0));
+            self.used[KEYS] = true;
+            self.send(KEYS, &out);
+            wake(&self.vm, &out);
+        }
+    }
+
     fn let_go(&mut self, group: usize) {
         let mut up: Vec<Ev> = std::mem::take(&mut self.told[group]).into_iter().map(|k| (EV_KEY, k, 0)).collect();
         if !up.is_empty() {
@@ -354,7 +429,26 @@ impl Bridge {
         }
     }
 
+    /// How far (the touchscreen, the buttons) got.
+    fn reports(&self) -> [Report; 2] {
+        let of = |kind: usize, gone: Option<&str>, held: bool| match gone {
+            Some(name) => Report::new(Progress::Lent, format!("{name} is gone")),
+            None if self.conn[kind].is_none() => Report::new(Progress::Lent, "the VM hasn't connected its input devices"),
+            None if held => Report::new(Progress::Lent, "another program holds the touchscreen"),
+            None => Report::new(if self.used[kind] { Progress::Working } else { Progress::Ready }, ""),
+        };
+        let gone = |d: &[Dev]| d.iter().find(|d| !d.alive()).map(|d| d.name.clone());
+        let touch = (!self.touch.alive()).then_some(self.touch.name.as_str());
+        [of(TOUCH, touch, self.st.display && !self.st.paused && !self.touch.grabbed), of(KEYS, gone(&self.keys).as_deref(), false)]
+    }
+
     fn apply(&mut self) {
+        if !self.st.display {
+            self.used[TOUCH] = false;
+        }
+        if !self.st.buttons {
+            self.used[KEYS] = false;
+        }
         let mut back = self.touch.reopen();
         for k in &mut self.keys {
             back = k.reopen() && back;
@@ -425,6 +519,7 @@ fn main() {
     let _ = std::fs::remove_file(d.join("input.ctl"));
     let ctl = UnixDatagram::bind(d.join("input.ctl")).unwrap();
     let mut b = Bridge {
+        vm: d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         slots: Slots::default(),
         told: Default::default(),
         touch: open(&a[2]),
@@ -435,9 +530,19 @@ fn main() {
         held: BTreeMap::new(),
         pair: Pair { on: mship_core::device::home_keys().len() > 1, taken: false },
         shown: false,
+        used: [false; 2],
     };
+    let mut told = None;
     log(&format!("ready: touch {}, keys {}, power {}", a[2], a[3], a.get(4).map_or("-", |s| s)));
     loop {
+        let now = b.reports();
+        if told.as_ref() != Some(&now) {
+            let [touch, buttons] = now.clone();
+            if let Err(e) = Seen::new([("display".to_string(), touch), ("buttons".to_string(), buttons)].into()).save(&d.join(INPUT_STATE)) {
+                log(&format!("{INPUT_STATE}: {e}"));
+            }
+            told = Some(now);
+        }
         let mut fds = vec![ctl.as_raw_fd(), b.touch.fd()];
         fds.extend(b.keys.iter().map(Dev::fd));
         fds.extend(b.power.iter().map(Dev::fd));
@@ -485,6 +590,7 @@ fn main() {
             if b.touch.grabbed {
                 let ev: Vec<Ev> = ev.into_iter().filter(|e| matches!(e.0, EV_SYN | EV_KEY | EV_ABS)).collect();
                 let ev = b.slots.filter(ev);
+                b.used[TOUCH] |= !ev.is_empty();
                 b.send(TOUCH, &ev);
             }
         }
@@ -494,32 +600,17 @@ fn main() {
             }
             let ev: Vec<Ev> = b.power[i].read().into_iter().filter(|e| matches!(e.0, EV_SYN | EV_KEY)).collect();
             if b.power[i].grabbed {
-                let ev = b.keys(0, true, ev);
+                let ev = b.keys(0, true, wanted(ev, || mship_core::gesture::wanted(&d)));
                 b.send(KEYS, &ev);
+                wake(&b.vm, &ev);
             }
         }
-        for i in 0..b.keys.len() {
-            if !ready(b.keys[i].fd()) {
-                continue;
-            }
-            let mut out = vec![];
-            for (t, code, val) in b.keys[i].read() {
-                if t == EV_KEY && (code == VOLUP || code == VOLDOWN) {
-                    if val == 1 {
-                        b.held.insert(code, Instant::now());
-                    } else if val == 0 {
-                        b.held.remove(&code);
-                    }
-                    out.extend(b.pair.filter(&b.held, (t, code, val)));
-                }
-            }
-            let on = b.st.buttons;
-            let mut out = b.keys(1, on, out);
-            if on && !out.is_empty() {
-                out.push((EV_SYN, 0, 0));
-                b.send(KEYS, &out);
-            }
+        // volume up and down are often devices of their own: in the order they were pressed, not that of the devices
+        let mut pressed = vec![];
+        for k in b.keys.iter_mut().filter(|k| ready(k.fd())) {
+            pressed.extend(k.read_timed());
         }
+        b.volume(pressed);
     }
 }
 
@@ -530,6 +621,23 @@ mod tests {
     #[test]
     fn virtio_input_event() {
         assert_eq!(encode(&[(EV_KEY, VOLUP, 1)]), [1, 0, 115, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_gesture_the_guest_turned_off() {
+        let tap = vec![(EV_KEY, KEY_WAKEUP, 1), SYN, (EV_KEY, KEY_WAKEUP, 0), SYN];
+        assert_eq!(wanted(tap.clone(), || true), tap);
+        assert_eq!(wanted(tap, || false), [SYN, SYN]);
+        let power = vec![(EV_KEY, KEY_POWER, 1), SYN];
+        assert_eq!(wanted(power.clone(), || false), power);
+    }
+
+    #[test]
+    fn a_press_wakes_the_vm() {
+        assert_eq!(wakes(&[(EV_KEY, KEY_POWER, 1), SYN]), Some(WakeReason::Key));
+        assert_eq!(wakes(&[(EV_KEY, KEY_WAKEUP, 1), SYN, (EV_KEY, KEY_WAKEUP, 0), SYN]), Some(WakeReason::Touch));
+        assert_eq!(wakes(&[(EV_KEY, KEY_POWER, 0), SYN]), None);
+        assert_eq!(wakes(&[]), None);
     }
 
     #[test]
@@ -589,7 +697,7 @@ mod tests {
         // it lifts, still unseen; its slot's next finger is the VM's
         assert_eq!(s.filter(vec![abs(ABS_SLOT, 0), abs(ABS_TRACKING, -1), SYN]), [(EV_KEY, BTN_TOUCH, 1), SYN]);
         let got = s.filter(vec![abs(ABS_TRACKING, 8), abs(X, 40), SYN]);
-        assert_eq!(got, [abs(ABS_SLOT, 0), abs(ABS_TRACKING, 8), abs(ABS_TOOL, 0), abs(X, 40), (EV_KEY, BTN_TOUCH, 1), SYN]);
+        assert_eq!(got, [abs(ABS_SLOT, 0), abs(ABS_TRACKING, 8), abs(ABS_TOOL, 0), abs(X, 12), abs(X, 40), (EV_KEY, BTN_TOUCH, 1), SYN]);
     }
 
     #[test]
@@ -610,8 +718,8 @@ mod tests {
         for s in [&touch, &keys] {
             s.set_nonblocking(true).unwrap();
         }
-        let b = Bridge { slots: Slots::default(), told: Default::default(), touch: none(), keys: vec![], power: vec![], conn: [Some(a), Some(b)],
-                         st: State::default(), held: BTreeMap::new(), pair: Pair::default(), shown: false };
+        let b = Bridge { vm: String::new(), slots: Slots::default(), told: Default::default(), touch: none(), keys: vec![], power: vec![], conn: [Some(a), Some(b)],
+                         st: State::default(), held: BTreeMap::new(), pair: Pair::default(), shown: false, used: [false; 2] };
         (b, [touch, keys])
     }
 
@@ -619,6 +727,21 @@ mod tests {
         let mut b = [0u8; 4096];
         let n = std::io::Read::read(s, &mut b).unwrap_or(0);
         b[..n].to_vec()
+    }
+
+    #[test]
+    fn a_slot_without_a_contact_is_silent_until_one_starts() {
+        // the driver lifts the finger held at the attach by itself (its screen switches on), and it still moves
+        let (mut s, _) = started(0, [5, -1], [10, 0], [20, 0]);
+        assert_eq!(s.filter(vec![abs(ABS_TRACKING, -1), SYN]), [(EV_KEY, BTN_TOUCH, 0), SYN]);
+        assert_eq!(s.filter(vec![abs(X, 360), abs(Y, 840), SYN]), [(EV_KEY, BTN_TOUCH, 0), SYN]);
+        assert_eq!(s.filter(vec![abs(ABS_TRACKING, -1), SYN]), [(EV_KEY, BTN_TOUCH, 0), SYN]);
+        // the next finger comes down where that one was last: the kernel leaves the place out, the guest needs it
+        let got = s.filter(vec![abs(ABS_TRACKING, 6), SYN]);
+        assert_eq!(got, [abs(ABS_TRACKING, 6), abs(ABS_TOOL, 0), abs(X, 360), abs(Y, 840), (EV_KEY, BTN_TOUCH, 1), SYN]);
+        // told once
+        s.filter(vec![abs(ABS_TRACKING, -1), SYN]);
+        assert_eq!(s.filter(vec![abs(ABS_TRACKING, 7), SYN]), [abs(ABS_TRACKING, 7), abs(ABS_TOOL, 0), (EV_KEY, BTN_TOUCH, 1), SYN]);
     }
 
     #[test]
@@ -632,6 +755,24 @@ mod tests {
     }
 
     #[test]
+    fn the_state_is_what_was_seen() {
+        let (mut b, _c) = bridge();
+        assert!(b.reports()[0].why.contains("is gone")); // no touchscreen
+        b.touch.f = Some(std::fs::File::open("/dev/null").unwrap());
+        b.st = State { buttons: true, ..Default::default() };
+        assert_eq!(b.reports().map(|r| r.state), [Progress::Ready; 2]);
+        b.used = [true; 2];
+        assert_eq!(b.reports().map(|r| r.state), [Progress::Working; 2]);
+        b.st.display = true; // lent, and not grabbed
+        assert!(b.reports()[0].why.contains("holds the touchscreen"));
+        b.conn[KEYS] = None;
+        assert_eq!(b.reports()[1].state, Progress::Lent);
+        // taken back: from the start
+        b.control("buttons off");
+        assert!(!b.used[KEYS]);
+    }
+
+    #[test]
     fn keys_the_guest_saw_pressed() {
         let (mut b, _c) = bridge();
         // down before the attach: neither its repeats nor its release
@@ -639,6 +780,20 @@ mod tests {
         assert!(b.keys(1, true, vec![(EV_KEY, VOLUP, 2), (EV_KEY, VOLUP, 0)]).is_empty());
         let press = vec![(EV_KEY, VOLUP, 1), (EV_KEY, VOLUP, 2), (EV_KEY, VOLUP, 0)];
         assert_eq!(b.keys(1, true, press.clone()), press);
+    }
+
+    #[test]
+    fn two_devices_keys_in_the_order_they_were_pressed() {
+        let (mut b, [_touch, mut keys]) = bridge();
+        b.pair.on = true;
+        b.control("buttons on");
+        // both pressed before the bridge woke; volume down's device is read first
+        b.volume(vec![(20, (EV_KEY, VOLDOWN, 1)), (20, SYN), (10, (EV_KEY, VOLUP, 1)), (10, SYN)]);
+        assert_eq!(sent(&mut keys), encode(&[(EV_KEY, VOLUP, 1), (EV_KEY, VOLUP, 0), SYN]));
+        b.volume(vec![(40, (EV_KEY, VOLDOWN, 0)), (30, (EV_KEY, VOLUP, 0))]);
+        assert!(sent(&mut keys).is_empty());
+        b.volume(vec![(50, (EV_KEY, VOLDOWN, 1))]);
+        assert_eq!(sent(&mut keys), encode(&[(EV_KEY, VOLDOWN, 1), SYN]));
     }
 
     #[test]

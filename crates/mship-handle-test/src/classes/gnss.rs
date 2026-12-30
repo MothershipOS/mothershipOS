@@ -474,7 +474,7 @@ mod tests {
             Ok(out)
         });
         let h = json!({"id": "gnss:0", "versions": ["1.0"], "caps": {"constellations": ["gps", "sbas"], "min_interval_ms": 1000, "assistance": ["xtra"]}});
-        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false };
+        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false, ported: true, keeps: false };
         let mut p = FakePhone::new(&w);
         if bad != Bad::NoEngine {
             p.qmi.insert(LOC, vec![(3, 7)]);

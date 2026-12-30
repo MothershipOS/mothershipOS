@@ -7,33 +7,43 @@
 //! kernel: tc ingress redirects between the band interface and the VM's Wi-Fi tap, in both directions. The host's
 //! IP stack never sees them.
 //!
-//! Control: datagrams on /run/mothership/wifi-bridge.sock, one reply each: `attach <cid> <band>` (lend a band
-//! handle, 2g or 5g, to the VM with that vsock CID), `detach <cid> [user|screen|stop|revoked|gone]`, `status`.
+//! Control: datagrams on /run/mothership/wifi-bridge.sock, one reply each: `attach <vm> <band>` (lend a band
+//! handle, 2g or 5g, to a VM, by its directory name), `detach <vm> [user|screen|stop|revoked|gone] [band]`,
+//! `state <vm> <band>` (mship_core::handle::Report), `status`.
 //!
 //! Configuration: /etc/mothership/wifi-bridge.json (phy; band interface names). A VM's tap and initial MAC: its
 //! `wifi` card (mship_core::vmnet), found by its vsock CID.
 //! Bands are lent by mothershipd (hardware assignment); a lend that arrives before the VM's driver connects is kept
 //! and applied at its hello. One band per VM at a time (two station interfaces with the same MAC are not allowed
 //! by mac80211).
+//!
+//! Asleep (the contract's section of that name): a suspended VM keeps its association. What arrives for it is held
+//! here and mothershipd asked to wake it (`vm.wake`, reason network); what isn't for it alone is dropped. When the
+//! phone suspends (`sleep`, from the systemd sleep hook) with a VM connected, the radio stays associated and is armed to
+//! wake the phone for the same frames (WoWLAN) if the port says that works (device.json `wake.network` is true);
+//! otherwise, and with no VM connected, it is switched off. wifi-bridge.json `"asleep"` `"on"` or `"off"` wins over the
+//! port. `"race": "on"`: a frame that comes just before the radio is armed ends the
+//! suspend; off, because every other wake-up event (a charger's) then ends it too, however long the phone has slept.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mship_devices::mw::{self, Attrs, a_s32, a_u8, a_u16, a_u32, a_u32s, attr};
 use mship_devices::netlink::{self as nl, Genl, get_i32, get_u8, get_u16, get_u32, get_u32s, nla, nla_flag, nla_nest, nla_u8, nla_u16, nla_u32};
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
+use mship_devices::wow::{self, Addresses, Doze, Packets, Sleeper, Suspend};
+use mship_core::api::{Op, PowerState, Topic, VoteState, WakeReason};
 use mship_devices::{for_session, fresh, log, publish_handles};
 use serde_json::{Value, json};
 
 const CONF: &str = "/etc/mothership/wifi-bridge.json";
 const CTL: &str = "/run/mothership/wifi-bridge.sock";
-const VMS: &str = "/var/lib/mothership/vms";
 
 /// <linux/nl80211.h>
 mod n {
@@ -50,6 +60,7 @@ mod n {
     pub const CMD_SET_STATION: u8 = 18;
     pub const CMD_GET_STATION: u8 = 17;
     pub const CMD_SET_POWER_SAVE: u8 = 61;
+    pub const CMD_GET_POWER_SAVE: u8 = 62;
     pub const CMD_SET_CQM: u8 = 63;
     pub const CMD_NOTIFY_CQM: u8 = 64;
     pub const ATTR_IFINDEX: u16 = 3;
@@ -183,6 +194,63 @@ fn redirect(a: &str, b: &str, on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// While its VM sleeps nothing from the air goes to the VM's card (before [`redirect`]'s filter): the bridge holds it.
+fn hold(iface: &str, on: bool) -> Result<(), String> {
+    if on {
+        run("tc", &["filter", "add", "dev", iface, "parent", "ffff:", "pref", "1", "protocol", "all", "basic", "action", "drop"])
+    } else {
+        run("tc", &["filter", "del", "dev", iface, "parent", "ffff:", "pref", "1"])
+    }
+}
+
+/// ms since 1970, as mothershipd dates a VM's sleep
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn dozing(s: &PowerState) -> BTreeMap<String, (Doze, u64)> {
+    s.participants.iter().map(|(vm, v)| {
+        let d = match v.state {
+            // the host parked it; a guest that only says so still takes its frames
+            VoteState::Suspended if v.source == "host" => Doze::Asleep((v.updated.unwrap_or(0.0) * 1000.0) as u64),
+            VoteState::Active => Doze::Awake,
+            _ => Doze::Dark,
+        };
+        (vm.clone(), (d, s.slept.get(vm).map_or(0, |s| s.sleeps)))
+    }).collect()
+}
+
+/// The sockets that watch one attached band interface and its VM's card, for the thread that reads them.
+struct Watch {
+    air: Packets,
+    vm: Packets,
+    stop: OwnedFd,
+    all: OwnedFd,
+}
+
+impl Watch {
+    fn open(ifidx: u32, tap: &str) -> std::io::Result<Self> {
+        let air = Packets::open(ifidx, &wow::filter_none())?;
+        let vm = Packets::open(ifindex(tap), &wow::filter_addresses())?;
+        let stop = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        if stop < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stop = unsafe { OwnedFd::from_raw_fd(stop) };
+        let all = wow::watch(&[(stop.as_raw_fd(), false), (vm.as_raw_fd(), false), (air.as_raw_fd(), true)])?;
+        Ok(Self { air, vm, stop, all })
+    }
+
+    fn stop(&self) {
+        unsafe { libc::write(self.stop.as_raw_fd(), (&1u64 as *const u64).cast(), 8) };
+    }
+
+    /// Waits for a frame. false: it was stopped.
+    fn wait(&self) -> bool {
+        wow::ready(&self.all) & 1 == 0
+    }
+}
+
 fn ssid_of(ies: &[u8]) -> Vec<u8> {
     let mut off = 0;
     while off + 2 <= ies.len() {
@@ -208,6 +276,11 @@ struct Conf {
     host_iface: String,
     /// band -> its interface
     bands: BTreeMap<String, String>,
+    /// the radio stays associated for a VM while the phone is suspended, if it can wake the phone
+    asleep: bool,
+    /// a frame ends the suspend that is about to start ([`Suspend`]); so does any other wake-up event, a charger's too,
+    /// for as long as the phone is suspended
+    race: bool,
 }
 
 /// The VM with this vsock CID: its native Wi-Fi card (mship_core::vmnet) and the MAC its wlan0 starts with.
@@ -215,6 +288,27 @@ fn vm_conf(cid: u32) -> Option<VmConf> {
     let net = mship_core::vmnet::by_cid(cid)?;
     let n = net.card("wifi")?;
     Some(VmConf { name: net.vm.clone(), tap: n.tap.clone(), mac: n.mac.clone() })
+}
+
+/// `guest`: its driver is connected: (it has the band, it heard networks or is connected in it)
+fn band_state(lent: bool, guest: Option<(bool, bool)>, asleep: bool) -> Report {
+    match guest {
+        _ if !lent => Report::new(Progress::Refused, "not lent"),
+        None => Report::new(Progress::Lent, ""),
+        Some((false, _)) => Report::new(Progress::Lent, if asleep { "the phone sleeps" } else { "the radio didn't take it" }),
+        Some((true, false)) => Report::new(Progress::Ready, "no network heard yet"),
+        Some((true, true)) => Report::new(Progress::Working, ""),
+    }
+}
+
+/// Whether the radio stays on for a connected VM while the phone sleeps: wifi-bridge.json's `asleep` ("on"/"off"), else
+/// whether the port says Wi-Fi wakes the phone (device.json `wake.network`: true, or why not). Nothing said: no.
+fn stays_on_asleep(switch: &Value, port: &Value) -> bool {
+    match switch.as_str() {
+        Some("on") => true,
+        Some("off") => false,
+        _ => *port == Value::Bool(true),
+    }
 }
 
 fn conf() -> Conf {
@@ -234,6 +328,8 @@ fn conf() -> Conf {
     Conf {
         phy,
         host_iface,
+        asleep: stays_on_asleep(&c["asleep"], &mship_core::device::conf()["wake"]["network"]),
+        race: c["race"].as_str() == Some("on"),
         bands: c["bands"].as_object().into_iter().flatten().filter_map(|(b, v)| Some((b.clone(), v["iface"].as_str()?.to_string()))).collect(),
     }
 }
@@ -257,10 +353,28 @@ struct Session {
     unreachable: BTreeMap<String, Instant>,
     scan_id: u32,
     scan_started: Instant,
+    /// its driver finished the hello
+    ready: bool,
+    /// networks heard on these channels reached the guest since the attach
+    heard: BTreeSet<u32>,
     connected: bool,
     connecting: bool,
     /// bssid -> (freq, ssid, signal) from the last scan
-    cache: BTreeMap<String, (u32, Vec<u8>, i32)>,
+    cache: Heard,
+    /// the network joined last
+    ssid: Vec<u8>,
+    /// while a band is attached
+    watch: Option<Arc<Watch>>,
+    /// its IP addresses there
+    ip: Addresses,
+    /// what the VM does, and the frames that wait for it
+    sleeper: Sleeper,
+    /// what asked for it, how often
+    woke_for: BTreeMap<&'static str, u64>,
+    /// the phone is suspended: the interface is down, the VM wasn't told
+    parked: bool,
+    /// ... : it stays associated; the power save setting to go back to
+    kept: Option<u32>,
     /// the connection this session belongs to (a reconnect replaces the session)
     serial: u64,
 }
@@ -273,16 +387,136 @@ impl Session {
     fn result(&mut self, id: u32, status: i32, extra: &[u8]) {
         self.send(mw::RESULT, id, &[a_s32(mw::A_STATUS, status), extra.to_vec()].concat());
     }
+
+    fn mac6(&self) -> [u8; 6] {
+        mac_bytes(&self.mac).try_into().unwrap_or_default()
+    }
+
+    /// The air's socket takes what its VM's state asks for: nothing while it is awake (no cost per frame).
+    fn listen(&self) {
+        if let Some(w) = &self.watch {
+            let f = if self.sleeper.doze() == Doze::Awake { wow::filter_none() } else { wow::filter_for(&self.mac6()) };
+            if let Err(e) = w.air.filter(&f) {
+                log(format!("{}: filter: {e}", self.vm.name));
+            }
+        }
+    }
+
+    /// Traffic (or the end of its connection) for a VM that sleeps, or may be falling asleep.
+    fn wake(&mut self, what: &'static str) {
+        *self.woke_for.entry(what).or_default() += 1;
+        log(format!("{}: asleep, {what} for it: waking it", self.vm.name));
+        let vm = self.vm.name.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = mship_core::client::call(Op::VmWake { vm: vm.clone(), reason: WakeReason::Network }) {
+                log(format!("{vm}: vm.wake: {e}"));
+            }
+        });
+    }
+
+    /// A frame from the air passed the socket's filter.
+    fn on_air(&mut self, f: Vec<u8>) {
+        if wow::wakes(&f, &self.mac6(), &self.ip) {
+            let what = wow::kind(&f);
+            if self.sleeper.frame(now_ms(), f) {
+                self.wake(what);
+            }
+        }
+    }
+
+    /// mothershipd says what its VM does now.
+    fn set_doze(&mut self, doze: Doze, sleeps: u64) {
+        let was = self.sleeper.doze();
+        let turn = self.sleeper.turn(doze, sleeps, now_ms());
+        let (Some(iface), Some(w)) = (self.iface.clone(), self.watch.clone()) else { return };
+        if (was == Doze::Awake) != (doze == Doze::Awake) {
+            self.listen();
+        }
+        if let Some(on) = turn.hold && let Err(e) = hold(&iface, on) {
+            log(format!("{}: {e}", self.vm.name));
+        }
+        if turn.hold == Some(false) {
+            // what the socket still has came while the frames were held
+            while let Some(f) = w.air.next() {
+                if wow::wakes(&f, &self.mac6(), &self.ip) {
+                    self.sleeper.queue.push(now_ms(), f);
+                }
+            }
+            let frames = self.sleeper.queue.take(now_ms());
+            let sent = frames.iter().filter(|f| w.vm.send(f)).count();
+            if !frames.is_empty() {
+                log(format!("{}: awake, {sent} of {} waiting frames delivered", self.vm.name, frames.len()));
+            }
+        }
+        if let Some(what) = turn.ask {
+            self.wake(what);
+        }
+    }
+}
+
+/// What the last scan heard: bssid -> (freq, ssid, signal)
+type Heard = BTreeMap<String, (u32, Vec<u8>, i32)>;
+
+/// Which BSS a VM asks for: its own choice, or a hint (the host may pick another of the network).
+#[derive(Default)]
+struct Asked {
+    bssid: Option<String>,
+    freq: Option<u32>,
+    bssid_hint: Option<String>,
+    freq_hint: Option<u32>,
+}
+
+/// The BSS and the frequency a VM's connect goes to: always a frequency of its bands, whatever it asks for.
+fn choose(heard: &Heard, allowed: &[u32], unreachable: &BTreeMap<String, Instant>, ssid: &[u8], a: &Asked) -> Res<(Option<String>, u32)> {
+    let best = |skip: bool| heard.iter().filter(|(b, (f, s, _))| s == ssid && allowed.contains(f) && !(skip && unreachable.contains_key(*b)))
+        .map(|(b, (f, _, sig))| (*sig, b.clone(), *f)).max().map(|(_, b, f)| (b, f));
+    if let Some(f) = a.freq.filter(|f| !allowed.contains(f)) {
+        return Err((libc::EINVAL, format!("{f} MHz is not in the attached band")));
+    }
+    let bssid = a.bssid.clone().or(a.bssid_hint.clone());
+    let freq = a.freq.or(a.freq_hint).or_else(|| heard.get(bssid.as_ref()?).map(|h| h.0)).filter(|f| allowed.contains(f));
+    match (bssid, freq) {
+        // a BSS that timed out recently: the strongest other one of this SSID instead. The guest would report the
+        // timeout as an association rejection, which Android counts against the whole network and soon disables it.
+        (Some(b), Some(f)) => Ok(if unreachable.contains_key(&b) { best(true).map_or((Some(b), f), |(b, f)| (Some(b), f)) } else { (Some(b), f) }),
+        // its own choice is a BSS that wasn't heard in its bands
+        (Some(b), None) if a.bssid.is_some() => Err((libc::EINVAL, format!("{b} is not in the attached band"))),
+        (_, f) => match (best(true).or_else(|| best(false)), f) {
+            (Some((b, f)), _) => Ok((Some(b), f)),
+            (None, Some(f)) => Ok((None, f)),
+            (None, None) => Err((libc::ENOENT, "no such network in the attached band".into())),
+        },
+    }
+}
+
+/// The channels of a scan: those asked for, all of its bands if it names none.
+fn scan_channels(asked: Vec<u32>, allowed: Vec<u32>) -> Res<Vec<u32>> {
+    match asked.iter().find(|f| !allowed.contains(f)) {
+        Some(f) => Err((libc::EINVAL, format!("{f} MHz is not in the attached band"))),
+        None => Ok(if asked.is_empty() { allowed } else { asked }),
+    }
+}
+
+/// An address a VM may use on the air: locally administered, unicast, nobody else's here.
+fn may_have(m: &[u8], taken: &[String]) -> Res<String> {
+    if m.len() != 6 || m[0] & 2 == 0 || m[0] & 1 != 0 {
+        return Err((libc::EINVAL, "its MAC must be locally administered unicast".into()));
+    }
+    let m = mac_str(m);
+    if taken.contains(&m) { Err((libc::EADDRINUSE, "its MAC is the phone's or another VM's".into())) } else { Ok(m) }
 }
 
 #[derive(Default)]
 struct State {
     sessions: BTreeMap<u32, Session>,
-    /// cid -> band mothershipd lent (applied whenever the VM's driver is connected)
-    desired: BTreeMap<u32, BTreeSet<String>>,
+    /// VM -> the bands mothershipd lent it (applied whenever its driver is connected). By name: a CID is another VM's after
+    /// this one stopped
+    desired: BTreeMap<String, BTreeSet<String>>,
     serial: u64,
-    /// the phone is suspending (`sleep` .. `resume`): no band is attached, lends are only recorded
+    /// the phone is suspending (`sleep` .. `resume`): lends are only recorded
     asleep: bool,
+    /// what every VM does, and how often it has slept (mothershipd's power table)
+    doze: BTreeMap<String, (Doze, u64)>,
 }
 
 /// The host's Wi-Fi held off while VMs use Wi-Fi. The QCA6390 firmware crashes when it adds a second station's peer:
@@ -303,9 +537,12 @@ struct Bridge {
     genl: Genl,
     channels: BTreeMap<String, Vec<u32>>,
     mfp_optional: bool,
+    /// how many WoWLAN patterns the radio takes (0: it can't wake the phone)
+    patterns: usize,
     st: Mutex<State>,
     /// the host's NetworkManager connection kept off the access points VMs use
     host_pin: Mutex<HostPin>,
+    suspend: Mutex<Suspend>,
 }
 
 impl Bridge {
@@ -334,11 +571,12 @@ impl Bridge {
     }
 
     // ------------------------------------------------ attach / release
-    fn attach(&self, st: &mut State, cid: u32, band: &str) {
-        if st.sessions.get(&cid).is_none_or(|s| s.bands.contains(band)) {
-            return;
+    /// Ok without doing anything while the VM's driver isn't connected: its hello attaches what is lent.
+    fn attach(self: &Arc<Self>, st: &mut State, cid: u32, band: &str) -> Result<(), String> {
+        if st.sessions.get(&cid).is_none_or(|s| !s.ready || s.bands.contains(band)) {
+            return Ok(());
         }
-        let Some(band_iface) = self.conf.bands.get(band).cloned() else { return };
+        let band_iface = self.conf.bands.get(band).cloned().ok_or("no such band")?;
         let owner = st.sessions.iter().find(|(c, s)| **c != cid && s.bands.contains(band)).map(|(c, _)| *c);
         if let Some(o) = owner {
             self.detach_band(st, o, band, "revoked");
@@ -355,8 +593,27 @@ impl Bridge {
                 Ok(idx) => {
                     s.ifidx = idx;
                     s.iface = Some(band_iface.clone());
+                    match Watch::open(idx, &s.vm.tap).map(Arc::new) {
+                        Ok(w) => {
+                            s.watch = Some(w.clone());
+                            std::thread::spawn({
+                                let b = self.clone();
+                                move || b.watch(cid, w)
+                            });
+                        }
+                        Err(e) => log(format!("cid {cid}: its traffic can't wake it: {e}")),
+                    }
+                    if let Some((d, n)) = st.doze.get(&s.vm.name) {
+                        s.sleeper = Sleeper::new(*n);
+                        s.set_doze(*d, *n);
+                    }
                 }
-                Err(e) => return log(format!("cid {cid}: attach {band}: {e}")),
+                Err(e) => {
+                    log(format!("cid {cid}: attach {band}: {e}"));
+                    let _ = redirect(&band_iface, &s.vm.tap, false);
+                    let _ = redirect(&s.vm.tap, &band_iface, false);
+                    return Err(format!("the radio can't run it: {e}"));
+                }
             }
         }
         // a further band rides on the same interface (the firmware allows two stations: the host's and one more)
@@ -365,6 +622,14 @@ impl Bridge {
         let s = st.sessions.get_mut(&cid).unwrap();
         log(format!("cid {cid}: attached {band} ({} <-> {}, {}; bands {:?})", s.iface.as_deref().unwrap_or("?"), s.vm.tap, s.mac, s.bands));
         s.send(mw::ATTACHED, 0, &a_u32s(mw::A_ATTACHED_CHANNELS, &ch));
+        Ok(())
+    }
+
+    /// How far a band got in the VM it is lent to.
+    fn state(&self, st: &State, vm: &str, cid: u32, band: &str) -> Report {
+        let ch = self.band_channels(Some(band));
+        let guest = st.sessions.get(&cid).filter(|s| s.ready).map(|s| (s.bands.contains(band), s.connected && ch.contains(&s.freq) || ch.iter().any(|f| s.heard.contains(f))));
+        band_state(st.desired.get(vm).is_some_and(|b| b.contains(band)), guest, st.asleep)
     }
 
     /// One band taken from a VM: the others stay (fewer channels); the last one takes the interface with it.
@@ -377,6 +642,8 @@ impl Bridge {
             return self.detach(st, cid, reason);
         }
         s.bands.remove(band);
+        let gone = self.band_channels(Some(band));
+        s.heard.retain(|f| !gone.contains(f));
         let ch = self.session_channels(s);
         let s = st.sessions.get_mut(&cid).unwrap();
         // a connection on the band taken ends
@@ -398,6 +665,12 @@ impl Bridge {
         let bands = s.bands.clone();
         // deauth + keys are dropped by the disconnect; scan results go stale with the band
         let _ = self.nl(n::CMD_DISCONNECT, &[nla_u32(n::ATTR_IFINDEX, s.ifidx), nla_u16(n::ATTR_REASON_CODE, 3)].concat());
+        if let Some(w) = s.watch.take() {
+            w.stop();
+        }
+        s.sleeper = Sleeper::default();
+        s.parked = false;
+        s.kept = None;
         let _ = redirect(&iface, &s.vm.tap, false);
         let _ = redirect(&s.vm.tap, &iface, false);
         let _ = run("ip", &["link", "set", &s.vm.tap, "down"]);
@@ -414,13 +687,134 @@ impl Bridge {
         s.send(mw::DETACHED, 0, &a_u32(mw::A_DETACH_REASON, mw::detach_reason(reason)));
         log(format!("cid {cid}: released {bands:?} ({reason})"));
         s.bands.clear();
+        s.heard.clear();
         s.iface = None;
         s.ifidx = 0;
         s.cache.clear();
     }
 
+    // ------------------------------------------------ asleep
+    /// Reads the sockets of one attached interface until it is released.
+    fn watch(&self, cid: u32, w: Arc<Watch>) {
+        while w.wait() {
+            let mut st = self.lock();
+            let Some(s) = st.sessions.get_mut(&cid).filter(|s| s.watch.as_ref().is_some_and(|x| Arc::ptr_eq(x, &w))) else { return };
+            while let Some(f) = w.vm.next() {
+                s.ip.learn(&f);
+            }
+            while let Some(f) = w.air.next() {
+                s.on_air(f);
+            }
+        }
+    }
+
+    /// Follows mothershipd's power table: which VM sleeps.
+    fn power_loop(&self) {
+        let set = |doze: BTreeMap<String, (Doze, u64)>| {
+            let mut st = self.lock();
+            for s in st.sessions.values_mut() {
+                let (d, n) = doze.get(&s.vm.name).copied().unwrap_or_default();
+                s.set_doze(d, n);
+            }
+            st.doze = doze;
+        };
+        loop {
+            let r = (|| -> Result<(), mship_core::client::ClientError> {
+                let mut c = mship_core::client::Client::connect()?;
+                c.subscribe(&[Topic::Power])?;
+                set(dozing(&c.get(Op::PowerGet)?));
+                loop {
+                    let e = c.event()?;
+                    if e.event == Topic::Power {
+                        set(dozing(&serde_json::from_value(e.data)?));
+                    }
+                }
+            })();
+            // nobody tells who sleeps: everything goes straight to the VMs
+            set(BTreeMap::new());
+            if let Err(e) = r {
+                log(format!("power: {e}"));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    fn set_wowlan(&self, ifidx: u32, p: &[wow::Pattern]) -> Res<()> {
+        self.nl(wow::CMD_SET_WOWLAN, &[nla_u32(n::ATTR_IFINDEX, ifidx), wow::triggers(p)].concat()).map(|_| ())
+    }
+
+    /// The phone suspends: connected VMs keep their association, the radio wakes the phone for their traffic.
+    /// The others' interfaces go down without a word to them. Without a connected VM the radio is off.
+    fn fall_asleep(&self, st: &mut State) {
+        st.asleep = true;
+        let keep = self.conf.asleep && self.patterns > 0;
+        let used: Vec<u32> = st.sessions.iter().filter(|(_, s)| s.iface.is_some()).map(|(c, _)| *c).collect();
+        let (on, off): (Vec<u32>, Vec<u32>) = used.into_iter().partition(|c| keep && st.sessions[c].connected);
+        if !on.is_empty()
+            && let Err((_, e)) = self.arm(st, &on)
+        {
+            log(format!("sleep: the radio can't be armed, the VMs lose Wi-Fi until the phone wakes: {e}"));
+            self.disarm(st);
+            for c in on.iter().chain(&off) {
+                self.detach(st, *c, "screen");
+            }
+            return;
+        }
+        if on.is_empty() {
+            self.disarm(st);
+        }
+        for c in &off {
+            let s = st.sessions.get_mut(c).unwrap();
+            if s.connected || s.connecting {
+                self.detach(st, *c, "screen");
+            } else if let Some(iface) = s.iface.clone() {
+                s.parked = run("ip", &["link", "set", "dev", &iface, "down"]).is_ok();
+            }
+        }
+        log(format!("sleep: {} connected and kept, {} without a connection", on.len(), off.len()));
+    }
+
+    fn arm(&self, st: &mut State, cids: &[u32]) -> Res<()> {
+        // the station's own address first: if the radio takes fewer patterns, questions for old IPv6 addresses go
+        let mut all: Vec<Vec<wow::Pattern>> = vec![];
+        for c in cids {
+            let s = st.sessions.get_mut(c).unwrap();
+            let p = nla_u32(n::ATTR_IFINDEX, s.ifidx);
+            let was = self.nl(n::CMD_GET_POWER_SAVE, &p)?.first().and_then(|a| get_u32(a, n::ATTR_PS_STATE)).unwrap_or(n::PS_DISABLED);
+            s.kept = Some(was);
+            if was != n::PS_ENABLED {
+                self.nl(n::CMD_SET_POWER_SAVE, &[p, nla_u32(n::ATTR_PS_STATE, n::PS_ENABLED)].concat())?;
+            }
+            if let (Some(a), Some(iface)) = (s.ip.v4, &s.iface) {
+                // mac80211 hands the interface's address to the driver: a radio that answers ARP itself does so for
+                // the VM. Only while the phone sleeps: awake it would be an address of the host
+                let _ = run("ip", &["address", "add", &format!("{}.{}.{}.{}/32", a[0], a[1], a[2], a[3]), "dev", iface, "noprefixroute"]);
+            }
+            all.push(wow::patterns(&s.mac6(), &s.ip));
+        }
+        let longest = all.iter().map(Vec::len).max().unwrap_or(0);
+        let p: Vec<wow::Pattern> = (0..longest).flat_map(|i| all.iter().filter_map(move |v| v.get(i).cloned())).take(self.patterns).collect();
+        self.set_wowlan(st.sessions[&cids[0]].ifidx, &p)
+    }
+
+    fn disarm(&self, st: &mut State) {
+        let host = ifindex(&self.conf.host_iface);
+        if self.patterns > 0 && host != 0 && let Err((_, e)) = self.set_wowlan(host, &[]) {
+            log(format!("the radio's wake-up stays armed: {e}"));
+        }
+        for s in st.sessions.values_mut() {
+            let (Some(ps), Some(iface)) = (s.kept.take(), s.iface.clone()) else { continue };
+            if s.ip.v4.is_some() {
+                let _ = run("ip", &["-4", "address", "flush", "dev", &iface]);
+            }
+            if ps != n::PS_ENABLED {
+                let _ = self.nl(n::CMD_SET_POWER_SAVE, &[nla_u32(n::ATTR_IFINDEX, s.ifidx), nla_u32(n::ATTR_PS_STATE, ps)].concat());
+            }
+        }
+    }
+
     // ------------------------------------------------ requests
-    fn handle(&self, cid: u32, op: u16, id: u32, a: &Attrs) {
+    fn handle(self: &Arc<Self>, cid: u32, op: u16, id: u32, a: &Attrs) {
         let mut st = self.lock();
         if !st.sessions.contains_key(&cid) {
             return;
@@ -518,16 +912,23 @@ impl Bridge {
         Ok(s.ifidx)
     }
 
-    fn r_hello(&self, st: &mut State, cid: u32, id: u32, a: &Attrs) {
+    fn r_hello(self: &Arc<Self>, st: &mut State, cid: u32, id: u32, a: &Attrs) {
         let ver = String::from_utf8_lossy(a.get(&mw::A_VERSION).map_or(&[][..], |v| v)).into_owned();
         let s = st.sessions.get_mut(&cid).unwrap();
         if !ver.starts_with("1.") {
             s.send(mw::HELLO_REPLY, id, &[]);
             return;
         }
-        if let Some(m) = a.get(&mw::A_MAC).filter(|m| m.len() == 6) {
-            s.mac = mac_str(m);
+        let given = a.get(&mw::A_MAC).cloned();
+        if let Some(m) = given {
+            // the driver's address: one it set before (the bridge restarted), else its card's
+            match may_have(&m, &self.taken(st, cid)) {
+                Ok(m) => st.sessions.get_mut(&cid).unwrap().mac = m,
+                Err(e) => log(format!("cid {cid}: hello: {}; it keeps its card's", e.1)),
+            }
         }
+        let s = st.sessions.get_mut(&cid).unwrap();
+        s.ready = true;
         let mut all: Vec<u32> = self.channels.values().flatten().copied().collect();
         all.sort();
         all.dedup();
@@ -536,8 +937,9 @@ impl Bridge {
         log(format!("cid {cid}: hello {ver}, mac {}", s.mac));
         // lent before the VM's driver connected (applied at resume while the phone suspends)
         if !st.asleep {
-            for band in st.desired.get(&cid).cloned().unwrap_or_default() {
-                self.attach(st, cid, &band);
+            let vm = st.sessions[&cid].vm.name.clone();
+            for band in st.desired.get(&vm).cloned().unwrap_or_default() {
+                let _ = self.attach(st, cid, &band); // logged; `state` tells
             }
         }
     }
@@ -546,10 +948,7 @@ impl Bridge {
         let s = st.sessions.get_mut(&cid).unwrap();
         let idx = self.need_band(s)?;
         let allowed = self.session_channels(s);
-        let mut freqs: Vec<u32> = get_u32s(a, mw::A_FREQS).into_iter().filter(|f| allowed.contains(f)).collect();
-        if freqs.is_empty() {
-            freqs = allowed;
-        }
+        let freqs = scan_channels(get_u32s(a, mw::A_FREQS), allowed)?;
         let raw = a.get(&mw::A_SSIDS).cloned().unwrap_or_default();
         let mut ssids = vec![];
         let mut off = 0;
@@ -635,38 +1034,21 @@ impl Bridge {
         let idx = self.need_band(s)?;
         let allowed = self.session_channels(s);
         let ssid = a.get(&mw::A_SSID).cloned().unwrap_or_default();
-        let mut bssid = a.get(&mw::A_BSSID).or(a.get(&mw::A_BSSID_HINT)).cloned();
-        let mut freq = get_u32(a, mw::A_FREQ).filter(|f| *f != 0).or(get_u32(a, mw::A_FREQ_HINT)).unwrap_or(0);
-        if let Some(b) = &bssid
-            && freq == 0
-            && let Some(c) = s.cache.get(&mac_str(b))
-        {
-            freq = c.0;
-        }
-        if bssid.is_none() || (freq != 0 && !allowed.contains(&freq)) {
-            // pick the best BSS of this SSID in our band
-            if let Some((_, b, f)) = s.cache.iter().filter(|(_, (f, s, _))| *s == ssid && allowed.contains(f)).map(|(b, (f, _, sig))| (*sig, b.clone(), *f)).max() {
-                bssid = Some(mac_bytes(&b));
-                freq = f;
-            }
-        }
-        // a BSS that timed out recently: the strongest other one of this SSID instead. The guest would report the
-        // timeout as an association rejection, which Android counts against the whole network and soon disables it.
         s.unreachable.retain(|_, t| t.elapsed() < Duration::from_secs(300));
-        if let Some(b) = bssid.as_deref().map(mac_str)
-            && s.unreachable.contains_key(&b)
-            && let Some((_, nb, nf)) = s.cache.iter()
-                .filter(|(c, (f, cs, _))| *cs == ssid && allowed.contains(f) && !s.unreachable.contains_key(*c))
-                .map(|(c, (f, _, sig))| (*sig, c.clone(), *f))
-                .max()
+        let mac = |t| a.get(&t).filter(|m: &&Vec<u8>| m.len() == 6).map(|m| mac_str(m));
+        let freq = |t| get_u32(a, t).filter(|f| *f != 0);
+        let asked = Asked { bssid: mac(mw::A_BSSID), freq: freq(mw::A_FREQ), bssid_hint: mac(mw::A_BSSID_HINT), freq_hint: freq(mw::A_FREQ_HINT) };
+        let (target, freq) = choose(&s.cache, &allowed, &s.unreachable, &ssid, &asked)?;
+        if let (Some(b), Some(t)) = (asked.bssid.as_ref().or(asked.bssid_hint.as_ref()), &target)
+            && b != t
         {
-            log(format!("cid {cid}: {b} timed out recently, connecting to {nb} ({nf} MHz) instead"));
-            bssid = Some(mac_bytes(&nb));
-            freq = nf;
+            log(format!("cid {cid}: connecting to {t} ({freq} MHz) instead of {b}"));
         }
-        if freq != 0 && !allowed.contains(&freq) {
-            return Err((libc::EINVAL, format!("{freq} MHz is not in the attached band")));
+        if s.ssid != ssid {
+            s.ip = Addresses::default(); // another network: other addresses
+            s.ssid = ssid.clone();
         }
+        let bssid = target.as_deref().map(mac_bytes);
         let mut at = [nla_u32(n::ATTR_IFINDEX, idx), nla(n::ATTR_SSID, &ssid)].concat();
         if let Some(ies) = a.get(&mw::A_IES).filter(|i| !i.is_empty()) {
             at.extend(nla(n::ATTR_IE, ies));
@@ -706,37 +1088,38 @@ impl Bridge {
         if let Some(b) = &bssid {
             at.extend(nla(n::ATTR_MAC, b));
         }
-        if freq != 0 {
-            at.extend(nla_u32(n::ATTR_WIPHY_FREQ, freq));
-        }
-        if let Some(b) = &bssid {
-            self.host_leave(b, freq)?;
-        }
+        // always: without it the kernel takes the network's best BSS of any band
+        at.extend(nla_u32(n::ATTR_WIPHY_FREQ, freq));
+        self.host_leave(bssid.as_deref().unwrap_or_default(), freq)?;
         let s = st.sessions.get_mut(&cid).unwrap();
         s.connecting = true;
         s.connected = false;
         s.freq = freq;
-        s.target = bssid.as_deref().map(mac_str);
+        s.target = target;
         s.pending = Some((ssid.clone(), base));
         self.nl(n::CMD_CONNECT, &at)?;
         log(format!("cid {cid}: connect {:?} {} {} MHz auth {auth} wpa {wpa} mfp {mfp}", String::from_utf8_lossy(&ssid),
-                    bssid.as_deref().map_or("?".into(), mac_str), if freq != 0 { freq.to_string() } else { "?".into() }));
+                    bssid.as_deref().map_or("?".into(), mac_str), freq));
         Ok(())
     }
 
+    /// The Wi-Fi addresses a VM can't take: the phone's own and those of the other VMs.
+    fn taken(&self, st: &State, cid: u32) -> Vec<String> {
+        let host = std::fs::read_to_string(format!("/sys/class/net/{}/address", self.conf.host_iface)).unwrap_or_default();
+        std::iter::once(host.trim().to_lowercase()).chain(st.sessions.iter().filter(|(c, _)| **c != cid).map(|(_, s)| s.mac.clone())).collect()
+    }
+
     fn r_set_mac(&self, st: &mut State, cid: u32, a: &Attrs) -> Res<()> {
+        let mac = may_have(a.get(&mw::A_MAC).map_or(&[][..], |m| m), &self.taken(st, cid))?;
         let s = st.sessions.get_mut(&cid).unwrap();
-        let m = a.get(&mw::A_MAC).cloned().unwrap_or_default();
-        if m.len() != 6 || m[0] & 2 == 0 || m[0] & 1 != 0 {
-            return Err((libc::EINVAL, "MAC must be locally administered unicast".into()));
-        }
         if s.connected || s.connecting {
             return Err((libc::EBUSY, "connected".into()));
         }
-        s.mac = mac_str(&m);
+        s.mac = mac;
         if let Some(iface) = s.iface.clone() {
             // re-prepare the interface with the new address
             s.ifidx = band_iface_prepare(&self.conf.phy, &iface, &s.mac)?;
+            s.listen();
         }
         Ok(())
     }
@@ -806,6 +1189,7 @@ impl Bridge {
                 }
                 m.extend(attr(mw::A_IES, &ies));
                 s.send(mw::SCAN_RESULT, 0, &m);
+                s.heard.insert(freq);
                 count += 1;
             }
         }
@@ -909,6 +1293,9 @@ impl Bridge {
         s.connecting = false;
         s.send(mw::DISCONNECTED, 0, &[a_u16(mw::A_REASON, reason), a_u8(mw::A_LOCALLY_GENERATED, !a.contains_key(&n::ATTR_DISCONNECTED_BY_AP) as u8)].concat());
         log(format!("cid {cid}: disconnected ({reason})"));
+        if s.sleeper.lost(now_ms()) {
+            s.wake("the end of its connection");
+        }
     }
 
     fn on_cqm(&self, st: &mut State, cid: u32, a: &Attrs) {
@@ -948,85 +1335,97 @@ impl Bridge {
         }
     }
 
-    fn control(&self, msg: &str) -> String {
+    fn control(self: &Arc<Self>, msg: &str) -> String {
         let w: Vec<&str> = msg.split_whitespace().collect();
         let mut st = self.lock();
-        // a VM by its vsock CID or its directory name (the broker's generic lend: attach <vm> <band>, detach <vm> <reason> <band>)
-        let as_cid = |v: &str| v.parse::<u32>().ok().or_else(|| {
-            let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(Path::new(VMS).join(v).join("vm.json")).ok()?).ok()?;
-            m["cid"].as_u64().map(|c| c as u32)
-        });
-        let w: Vec<String> = w.iter().enumerate().map(|(i, x)| if i == 1 { as_cid(x).map(|c| c.to_string()).unwrap_or_else(|| x.to_string()) } else { x.to_string() }).collect();
-        let w: Vec<&str> = w.iter().map(String::as_str).collect();
+        // sessions go by CID (0: it doesn't run, there is none)
+        let cid_of = |vm: &str| mship_core::vmnet::cid(vm).unwrap_or(0);
+        let cid = w.get(1).map_or(0, |vm| cid_of(vm));
         match w.as_slice() {
-            ["attach", cid, band, ..] if self.conf.bands.contains_key(*band) && cid.parse::<u32>().is_ok() => {
-                let cid: u32 = cid.parse().unwrap();
-                let others: Vec<u32> = st.desired.iter().filter(|(c, b)| b.contains(*band) && **c != cid).map(|(c, _)| *c).collect();
+            ["attach", vm, _] if cid == 0 => format!("error: {vm} isn't running"),
+            ["attach", vm, band] if self.conf.bands.contains_key(*band) => {
+                let others: Vec<String> = st.desired.iter().filter(|(o, b)| b.contains(*band) && o != vm).map(|(o, _)| o.clone()).collect();
                 for o in others {
                     // one owner per band
                     if let Some(b) = st.desired.get_mut(&o) {
                         b.remove(*band);
                     }
-                    self.detach_band(&mut st, o, band, "revoked");
+                    self.detach_band(&mut st, cid_of(&o), band, "revoked");
                 }
-                st.desired.entry(cid).or_default().insert(band.to_string());
-                if !st.asleep {
-                    self.attach(&mut st, cid, band);
+                st.desired.entry(vm.to_string()).or_default().insert(band.to_string());
+                if !st.asleep
+                    && let Err(e) = self.attach(&mut st, cid, band)
+                {
+                    if let Some(b) = st.desired.get_mut(*vm) {
+                        b.remove(*band);
+                    }
+                    return format!("error: {e}");
                 }
                 "ok".into()
             }
-            ["detach", cid, rest @ ..] if cid.parse::<u32>().is_ok() => {
-                let cid: u32 = cid.parse().unwrap();
+            ["state", vm, band] => self.state(&st, vm, cid, band).reply(),
+            ["detach", vm, rest @ ..] => {
                 let reason = rest.first().copied().unwrap_or("user");
-                // `detach <cid> <reason> <band>`: that band; without one, all of them
+                // `detach <vm> <reason> <band>`: that band; without one, all of them
                 match rest.get(1).filter(|b| self.conf.bands.contains_key(**b)) {
                     Some(band) => {
-                        if let Some(b) = st.desired.get_mut(&cid) {
+                        if let Some(b) = st.desired.get_mut(*vm) {
                             b.remove(*band);
                         }
                         self.detach_band(&mut st, cid, band, reason);
                     }
                     None => {
-                        st.desired.remove(&cid);
+                        st.desired.remove(*vm);
                         self.detach(&mut st, cid, reason);
                     }
                 }
                 "ok".into()
             }
-            // the phone suspends (systemd sleep hook): no traffic may be queued on the wiphy (ath11k cannot flush a
-            // band interface's frames and its suspend fails, then its resume times out); the VMs see their band
-            // detached as for a blanked screen, and get it back on resume (their supplicant reconnects)
+            // the phone suspends, or runs again (systemd sleep hook)
             ["sleep", ..] => {
-                st.asleep = true;
-                let cids: Vec<u32> = st.sessions.iter().filter(|(_, s)| s.iface.is_some()).map(|(c, _)| *c).collect();
-                for cid in &cids {
-                    self.detach(&mut st, *cid, "screen");
+                self.fall_asleep(&mut st);
+                if self.conf.race && st.sessions.values().any(|s| s.kept.is_some()) {
+                    drop(st);
+                    if let Some(e) = self.suspend.lock().unwrap().begins() {
+                        log(format!("sleep: {e}"));
+                    }
                 }
-                log(format!("sleep: released the bands of {cids:?}"));
                 "ok".into()
             }
             ["resume", ..] => {
                 st.asleep = false;
-                // NetworkManager wakes too: the held host must not associate while the VMs reconnect
+                self.suspend.lock().unwrap().ended();
+                self.disarm(&mut st);
+                for s in st.sessions.values_mut().filter(|s| s.parked) {
+                    s.parked = false;
+                    if let Some(iface) = &s.iface && let Err(e) = run("ip", &["link", "set", "dev", iface, "up"]) {
+                        log(format!("{}: {e}", s.vm.name));
+                    }
+                }
+                let lent: Vec<(u32, BTreeSet<String>)> = st.desired.iter().map(|(vm, b)| (cid_of(vm), b.clone())).collect();
+                for (cid, bands) in lent {
+                    for band in bands {
+                        let _ = self.attach(&mut st, cid, &band); // logged; `state` tells. Nothing to do for a band it has
+                    }
+                }
+                drop(st);
+                // NetworkManager wakes too: the held host must not associate next to a VM. Not under the lock: frames
+                // for the VMs that sleep are waiting
                 if self.host_pin.lock().unwrap().held {
                     let _ = Command::new("nmcli").args(["device", "disconnect", &self.conf.host_iface]).output();
                 }
-                let lent: Vec<(u32, BTreeSet<String>)> = st.desired.iter().map(|(c, b)| (*c, b.clone())).collect();
-                for (cid, bands) in lent {
-                    for band in bands {
-                        self.attach(&mut st, cid, &band);
-                    }
-                }
-                log("resume: bands attached again");
+                log("resume");
                 "ok".into()
             }
             ["status", ..] => json!({
-                "sessions": st.sessions.iter().map(|(c, s)| (c.to_string(), json!({"bands": s.bands, "iface": s.iface, "mac": s.mac, "connected": s.connected}))).collect::<serde_json::Map<_, _>>(),
-                "lent": st.desired.iter().map(|(c, b)| (c.to_string(), json!(b))).collect::<serde_json::Map<_, _>>(),
+                "sessions": st.sessions.iter().map(|(c, s)| (c.to_string(), json!({"bands": s.bands, "iface": s.iface, "mac": s.mac, "connected": s.connected,
+                                                                                         "vm": match s.sleeper.doze() { Doze::Awake => "awake", Doze::Dark => "screen off", Doze::Asleep(_) => "asleep" }, "woken_for": s.woke_for}))).collect::<serde_json::Map<_, _>>(),
+                "lent": st.desired.iter().map(|(vm, b)| (vm.clone(), json!(b))).collect::<serde_json::Map<_, _>>(),
                 "asleep": st.asleep,
+                "wakes_the_phone": self.conf.asleep && self.patterns > 0,
             })
             .to_string(),
-            _ => "error: attach <vm|cid> <band> | detach <vm|cid> [reason] | sleep | resume | status".into(),
+            _ => "error: attach <vm> <band> | detach <vm> [reason] [band] | state <vm> <band> | sleep | resume | status".into(),
         }
     }
 
@@ -1078,7 +1477,10 @@ impl Bridge {
         let mut st = self.lock();
         if st.sessions.get(&cid).is_some_and(|s| s.serial == serial) {
             self.detach(&mut st, cid, "stop");
-            st.sessions.remove(&cid);
+            // stopped or killed, maybe asleep: the next one with this name starts awake
+            if let Some(s) = st.sessions.remove(&cid) {
+                st.doze.remove(&s.vm.name);
+            }
             log(format!("cid {cid}: gone"));
         }
     }
@@ -1101,25 +1503,30 @@ fn serve() -> std::io::Result<()> {
         channels = read_channels()?;
     }
     let info = Command::new("iw").args(["phy", &conf.phy, "info"]).output()?;
-    let mfp_optional = String::from_utf8_lossy(&info.stdout).contains("MFP_OPTIONAL");
+    let info = String::from_utf8_lossy(&info.stdout);
+    let mfp_optional = info.contains("MFP_OPTIONAL");
+    let patterns = wow::max_patterns(&info);
     log(format!("nl80211 family {}; channels 2g {}, 5g {}", genl.family, channels["2g"].len(), channels["5g"].len()));
     // no band interface left up by an earlier run: a VM's bands ride on one interface, and an interface still up with
     // the VM's address keeps the next from coming up ("Name not unique on network")
     for iface in conf_bands_ifaces(&conf) {
         let _ = run("ip", &["link", "set", "dev", &iface, "down"]);
     }
-    let b = Arc::new(Bridge { conf, genl, channels, mfp_optional, st: Mutex::new(State::default()), host_pin: Mutex::new(HostPin::default()) });
+    let b = Arc::new(Bridge { conf, genl, channels, mfp_optional, patterns, st: Mutex::new(State::default()), host_pin: Mutex::new(HostPin::default()), suspend: Mutex::default() });
     let e = b.clone();
     std::thread::spawn(move || e.event_loop());
     let c = b.clone();
     std::thread::spawn(move || c.control_loop());
     let g = b.clone();
     std::thread::spawn(move || g.host_guard());
+    let p = b.clone();
+    std::thread::spawn(move || p.power_loop());
     let bands: Vec<Handle> = b.conf.bands.keys().map(|band| {
         let label = match band.as_str() { "2g" => "Wi-Fi 2.4 GHz".to_string(), "5g" => "Wi-Fi 5 GHz".to_string(), b => format!("Wi-Fi {b}") };
-        Handle::new(&format!("wifi:{band}"), "mship.wifi", &label, "network-wireless-symbolic", Direction::Both, &format!("wifi-{band}"))
+        let h = Handle::new(&format!("wifi:{band}"), "mship.wifi", &label, "network-wireless-symbolic", Direction::Both, &format!("wifi-{band}"))
             .caps(json!({"bands": [band]}))
-            .control(CTL, Some(band))
+            .control(CTL, Some(band));
+        if b.band_channels(Some(band)).is_empty() { h.absent("the Wi-Fi radio has no channels in this band: its driver isn't up") } else { h }
     }).collect();
     publish_handles("wifi-bridge", &bands);
     let l = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, mw::PORT)?;
@@ -1141,8 +1548,10 @@ fn serve() -> std::io::Result<()> {
             st.serial += 1;
             let serial = st.serial;
             let mac = vm.mac.clone();
-            st.sessions.insert(cid, Session { w, vm: vm.clone(), mac, bands: BTreeSet::new(), iface: None, ifidx: 0, freq: 0, target: None, pending: None, unreachable: BTreeMap::new(), scan_id: 0, scan_started: Instant::now(),
-                                              connected: false, connecting: false, cache: BTreeMap::new(), serial });
+            st.sessions.insert(cid, Session { w, vm: vm.clone(), mac, bands: BTreeSet::new(), iface: None, ifidx: 0, freq: 0, target: None, pending: None, unreachable: BTreeMap::new(), scan_id: 0, scan_started: Instant::now(), ready: false, heard: BTreeSet::new(),
+                                              connected: false, connecting: false, cache: BTreeMap::new(), ssid: vec![], watch: None, ip: Addresses::default(),
+                                              sleeper: Sleeper::default(), woke_for: BTreeMap::new(),
+                                              parked: false, kept: None, serial });
             serial
         };
         log(format!("cid {cid}: connected ({})", vm.name));
@@ -1167,6 +1576,93 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_band_works_only_when_the_guest_heard_something() {
+        let s = |lent, guest| band_state(lent, guest, false).state;
+        assert_eq!(s(false, Some((true, true))), Progress::Refused);
+        assert_eq!(s(true, None), Progress::Lent); // no driver
+        assert_eq!(s(true, Some((false, false))), Progress::Lent); // the interface couldn't be made
+        assert_eq!(s(true, Some((true, false))), Progress::Ready);
+        assert_eq!(s(true, Some((true, true))), Progress::Working);
+    }
+
+    #[test]
+    fn the_radio_sleeps_unless_the_port_says_it_wakes_the_phone() {
+        let none = Value::Null;
+        assert!(stays_on_asleep(&none, &json!(true)));
+        assert!(!stays_on_asleep(&none, &none)); // the port says nothing
+        assert!(!stays_on_asleep(&none, &json!("not shown yet")));
+        assert!(!stays_on_asleep(&none, &json!(false)));
+    }
+
+    #[test]
+    fn the_switch_wins_over_the_port() {
+        for port in [json!(true), json!("not shown yet"), Value::Null] {
+            assert!(stays_on_asleep(&json!("on"), &port));
+            assert!(!stays_on_asleep(&json!("off"), &port));
+        }
+        assert!(!stays_on_asleep(&json!("maybe"), &Value::Null)); // a typo is no switch
+    }
+
+    #[test]
+    fn only_a_vm_the_host_parked_is_asleep() {
+        let vote = |state, source: &str| json!({"state": state, "may_sleep": true, "demand": {}, "reason": "", "updated": 12.5, "source": source});
+        let s: PowerState = serde_json::from_value(json!({
+            "contract": "mship.power", "version": "1.1", "sleep": {"allowed": true, "blockers": []}, "floors": {}, "applied": {},
+            "participants": {"a": vote("suspended", "host"), "b": vote("suspended", "guest"), "c": vote("screen_off", "host"), "d": vote("active", "host")},
+            "guard": serde_json::to_value(mship_core::status::GuardState::default()).unwrap(),
+            "slept": {"a": {"sleeps": 3, "asleep_ms": 0, "wakes": {}, "last_wake": null}},
+        })).unwrap();
+        let d = dozing(&s);
+        assert_eq!((d["a"], d["b"].0, d["c"].0, d["d"].0), ((Doze::Asleep(12_500), 3), Doze::Dark, Doze::Dark, Doze::Awake));
+    }
+
+    #[test]
+    fn a_vm_scans_only_its_bands() {
+        let own = || vec![2412, 2437];
+        assert_eq!(scan_channels(vec![], own()).unwrap(), own());
+        assert_eq!(scan_channels(vec![2437], own()).unwrap(), [2437]);
+        assert_eq!(scan_channels(vec![5180], own()).unwrap_err().0, libc::EINVAL);
+        assert_eq!(scan_channels(vec![2412, 5180], own()).unwrap_err().0, libc::EINVAL);
+    }
+
+    #[test]
+    fn a_vm_joins_only_in_its_bands() {
+        let own = [2412, 2437];
+        let heard: Heard = [("a", 2412, -70), ("b", 2437, -50)].map(|(b, f, sig)| (b.to_string(), (f, b"net".to_vec(), sig))).into();
+        let mut un = BTreeMap::new();
+        let ask = |b: Option<&str>, f, bh: Option<&str>, fh| Asked { bssid: b.map(String::from), freq: f, bssid_hint: bh.map(String::from), freq_hint: fh };
+        let go = |a, un: &BTreeMap<_, _>| choose(&heard, &own, un, b"net", &a).map_err(|e| e.0);
+        let to = |b: &str, f| Ok((Some(b.to_string()), f));
+        assert_eq!(go(ask(Some("a"), Some(2412), None, None), &un), to("a", 2412));
+        assert_eq!(go(ask(Some("a"), None, None, None), &un), to("a", 2412)); // where it was heard
+        assert_eq!(go(ask(None, None, None, None), &un), to("b", 2437)); // the best one
+        // another band: by frequency, or by a BSS only the phone could have heard (the kernel would join it)
+        assert_eq!(go(ask(Some("x"), Some(5180), None, None), &un), Err(libc::EINVAL));
+        assert_eq!(go(ask(None, Some(5180), None, None), &un), Err(libc::EINVAL));
+        assert_eq!(go(ask(Some("x"), None, None, None), &un), Err(libc::EINVAL));
+        assert_eq!(go(ask(Some("x"), None, None, Some(5180)), &un), Err(libc::EINVAL));
+        // a hint there: the network's best in its bands
+        assert_eq!(go(ask(None, None, Some("x"), Some(5180)), &un), to("b", 2437));
+        assert_eq!(choose(&heard, &own, &un, b"other", &Asked::default()).unwrap_err().0, libc::ENOENT);
+        assert_eq!(choose(&heard, &own, &un, b"other", &ask(None, Some(2412), None, None)).unwrap(), (None, 2412));
+        // one that timed out: the other, and itself when it is the only one
+        un.insert("b".to_string(), Instant::now());
+        assert_eq!(go(ask(Some("b"), Some(2437), None, None), &un), to("a", 2412));
+        un.insert("a".to_string(), Instant::now());
+        assert_eq!(go(ask(Some("b"), Some(2437), None, None), &un), to("b", 2437));
+    }
+
+    #[test]
+    fn a_vm_takes_nobodys_address() {
+        let taken = vec!["02:00:00:00:00:01".to_string()];
+        assert_eq!(may_have(&[2, 0, 0, 0, 0, 2], &taken).unwrap(), "02:00:00:00:00:02");
+        assert_eq!(may_have(&[2, 0, 0, 0, 0, 1], &taken).unwrap_err().0, libc::EADDRINUSE);
+        for m in [&[0, 0x16, 0x3e, 0, 0, 1][..], &[3, 0, 0, 0, 0, 1], &[2, 0, 0], &[]] {
+            assert_eq!(may_have(m, &taken).unwrap_err().0, libc::EINVAL);
+        }
+    }
 
     #[test]
     fn channels_and_ies() {

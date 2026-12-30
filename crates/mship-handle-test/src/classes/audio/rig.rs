@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mship_core::protection::{Cards, Controls, State};
 use serde_json::Value;
 
 use super::dsp::RATE;
@@ -53,6 +54,11 @@ pub trait Rig {
     fn hw(&self, card: &str, device: &str, playback: bool) -> Option<Hw>;
     /// the sound cards' ids
     fn cards(&self) -> Vec<String>;
+    /// the sound cards' controls
+    fn controls(&self) -> Box<dyn Controls>;
+    /// A program of its own plays digital silence on hw:card,device: what `look` saw while it ran (empty: it was refused).
+    /// Err: the device is busy.
+    fn raw(&mut self, card: &str, device: &str, format: &str, look: &dyn Fn() -> State) -> Result<Vec<State>, String>;
     /// `<vm dir>/audio/jacks`, what the launcher tells the guest about the jack
     fn jacks(&self, dir: &Path) -> Option<String>;
     fn set_jacks(&mut self, dir: &Path, v: &str) -> Result<(), String>;
@@ -251,6 +257,42 @@ impl Rig for Phone {
             .filter_map(|e| std::fs::read_to_string(e.path().join("id")).ok()).map(|s| s.trim().to_string()).collect();
         v.sort();
         v
+    }
+
+    fn controls(&self) -> Box<dyn Controls> {
+        Box::new(Cards)
+    }
+
+    fn raw(&mut self, card: &str, device: &str, format: &str, look: &dyn Fn() -> State) -> Result<Vec<State>, String> {
+        let closed = |h: Option<Hw>| h.is_none_or(|h| h.state == "closed");
+        // PipeWire lets go of a device a few seconds after its last sound
+        let free = (0..40).any(|n| {
+            if n > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            closed(self.hw(card, device, true))
+        });
+        if !free {
+            return Err(format!("hw:{card},{device} is in use"));
+        }
+        let mut child = Command::new("aplay")
+            .args(["-q", "-D", &format!("hw:{card},{device}"), "-t", "raw", "-f", format, "-r", "48000", "-c", "2", "-d", "2", "/dev/zero"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("aplay: {e}"))?;
+        let mut seen = vec![];
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(200));
+            let runs = || self.hw(card, device, true).is_some_and(|h| h.state == "RUNNING");
+            if runs() {
+                let state = look();
+                // not read just as it ended
+                if runs() {
+                    seen.push(state);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Ok(seen)
     }
 
     fn jacks(&self, dir: &Path) -> Option<String> {

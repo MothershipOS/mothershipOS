@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mship_devices::qrtr::{PORT_CTRL, Qrtr, ctrl, ctrl_packet};
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles};
 use serde_json::{Value, json};
 
@@ -198,6 +198,8 @@ struct Gnss {
     used: BTreeSet<(System, u16)>,
     fix: Option<(Instant, Fix)>,
     epochs: u64,
+    /// epochs sent to the VM since the attach
+    told: u64,
     /// when an epoch without a fix is due
     due: Option<Instant>,
     xtra: xtra::Xtra,
@@ -375,6 +377,7 @@ impl Gnss {
             Some(vm) => {
                 if let Some(p) = self.slots.get_mut(&vm).and_then(|s| s.peer.as_mut()).filter(|p| p.want.is_some()) {
                     p.send(&lines);
+                    self.told += 1;
                 }
             }
             None => {
@@ -498,6 +501,7 @@ impl Gnss {
         }
         self.clear();
         self.lent = Some(vm.into());
+        self.told = 0;
         if let Some(p) = self.slots.get_mut(vm).and_then(|s| s.peer.as_mut()) {
             p.send(&[nmea::state(true, None)]);
         }
@@ -523,6 +527,22 @@ impl Gnss {
         self.update();
     }
 
+    /// How far the receiver got in the VM it is lent to.
+    fn state(&self, vm: &str) -> Report {
+        let peer = self.slots.get(vm).and_then(|s| s.peer.as_ref());
+        if self.lent.as_deref() != Some(vm) {
+            Report::new(Progress::Refused, "not lent")
+        } else if peer.is_none() {
+            Report::new(Progress::Lent, "")
+        } else if self.loc_at.is_none() {
+            Report::new(Progress::Ready, "the phone's receiver isn't running")
+        } else if self.told == 0 {
+            Report::new(Progress::Ready, "no app in the VM has asked for the location yet")
+        } else {
+            Report::new(Progress::Working, "")
+        }
+    }
+
     fn control(&mut self, msg: &str) -> String {
         let w: Vec<&str> = msg.split_whitespace().collect();
         match w.as_slice() {
@@ -535,6 +555,7 @@ impl Gnss {
                 self.release(vm, reason);
                 "ok".into()
             }
+            ["state", vm] => self.state(vm).reply(),
             ["status", ..] => {
                 let fix = self.fix.as_ref().map(|(t, f)| json!({"age_s": t.elapsed().as_secs(), "accuracy_m": f.h_acc}));
                 json!({
@@ -552,7 +573,7 @@ impl Gnss {
                 })
                 .to_string()
             }
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -566,19 +587,27 @@ fn serve() -> std::io::Result<()> {
     let mut g = Gnss {
         ns, loc_at: None, engine: None, engine_err: String::new(), running: None, engine_on: false, slots: BTreeMap::new(),
         host_listener: listen(&Path::new(SOCKS).join(HOST_SOCK))?, host: vec![], lent: None, sats: vec![], used: BTreeSet::new(),
-        fix: None, epochs: 0, due: None, xtra: xtra::Xtra::new(XTRA_FILE.into()), xtra_on: conf["xtra"].as_bool().unwrap_or(true),
+        fix: None, epochs: 0, told: 0, due: None, xtra: xtra::Xtra::new(XTRA_FILE.into()), xtra_on: conf["xtra"].as_bool().unwrap_or(true),
         xtra_max: (0, 0), xtra_servers: vec![], xtra_injected: None,
     };
     g.scan();
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL)?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("gnss", &[Handle::new("gnss:0", CONTRACT, "Location (GPS)", "find-location-symbolic", Direction::In, "location")
+    let publish = |up: bool| publish_handles("gnss", &[Handle::new("gnss:0", CONTRACT, "Location (GPS)", "find-location-symbolic", Direction::In, "location")
         .caps(json!({"constellations": ["gps", "glonass", "galileo", "beidou", "qzss", "sbas"], "min_interval_ms": INTERVAL.0, "assistance": ["xtra", "time"]}))
+        .present(up)
         .control(CTL, None)]);
+    // the receiver comes with the modem, later than this service
+    let mut up = g.loc_at.is_some();
+    publish(up);
     log(format!("serving {} VM slots and the host in {SOCKS}", g.slots.len()));
     let mut last_scan = Instant::now();
     loop {
+        if g.loc_at.is_some() != up {
+            up = !up;
+            publish(up);
+        }
         // (fd, what): 0 control, 1 name service, 2 engine, 3 VM listener, 4 VM stream, 5 host listener, 6 host stream
         let mut fds: Vec<(RawFd, u8, String)> = vec![(ctl.as_raw_fd(), 0, String::new()), (g.ns.fd(), 1, String::new()),
                                                      (g.host_listener.as_raw_fd(), 5, String::new())];

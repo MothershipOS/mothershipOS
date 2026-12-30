@@ -3,7 +3,7 @@
 //! can't be found comes from the port's `/etc/mothership/device.json` (docs/ports.md):
 //!
 //! ```json
-//! { "panel": { "refresh_hz": 90, "dpi": 420, "scale": 2 }, "home_key": 217, "boot": { "partition": "boot_b" } }
+//! { "panel": { "refresh_hz": 90, "dpi": 420, "scale": 2 }, "home_key": 217 }
 //! ```
 
 use std::path::{Path, PathBuf};

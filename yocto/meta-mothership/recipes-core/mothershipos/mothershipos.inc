@@ -7,6 +7,6 @@ CRATES_LOCK = "${MOTHERSHIP_DIR}/Cargo.lock"
 inherit cargo cargo-lock-crates pkgconfig
 
 FILESEXTRAPATHS:prepend := "${MOTHERSHIP_DIR}:"
-SRC_URI = "file://Cargo.toml;subdir=src file://Cargo.lock;subdir=src file://VERSION;subdir=src \
+SRC_URI = "file://Cargo.toml;subdir=src file://Cargo.lock;subdir=src file://VERSION;subdir=src file://host-layout.json;subdir=src file://handles.json;subdir=src \
            file://crates;subdir=src file://xtask;subdir=src file://dist;subdir=src"
 S = "${UNPACKDIR}/src"

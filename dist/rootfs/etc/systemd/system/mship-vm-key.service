@@ -1,0 +1,12 @@
+[Unit]
+Description=The phone's key for logging in to Linux VMs (made at the first start; vm-install puts it into them)
+ConditionPathExists=!/root/.ssh/id_ed25519_vm
+Before=mothershipd.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /root/.ssh
+ExecStart=/usr/bin/ssh-keygen -q -t ed25519 -N "" -C mothershipOS -f /root/.ssh/id_ed25519_vm
+
+[Install]
+WantedBy=multi-user.target

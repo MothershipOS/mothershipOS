@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
+use mship_core::vmdata::size_text as size;
 use mship_core::api::{Op, StoreList, StoreStatus, StoreVm};
 
 use crate::S;
@@ -19,10 +20,6 @@ struct Store {
     updates: Rows,
     rows: Rows,
     addr: adw::ActionRow,
-}
-
-fn size(b: u64) -> String {
-    if b >= 1 << 30 { format!("{:.1} GB", b as f64 / (1u64 << 30) as f64) } else { format!("{} MB", (b >> 20).max(1)) }
 }
 
 fn matches(v: &StoreVm, q: &str) -> bool {
@@ -51,12 +48,15 @@ fn state(v: &StoreVm, st: &StoreStatus) -> (String, Option<(&'static str, Option
             _ => (format!("installing · {}", j.detail), None),
         };
     }
-    if !v.missing.is_empty() && st.installed.get(&v.id) != Some(&v.version) {
+    let update = st.updates.contains(&v.id);
+    if !v.missing.is_empty() && (update || !st.installed.contains_key(&v.id)) {
         return (format!("can't be installed: missing on the phone: {}", v.missing.join(", ")), None);
     }
     match st.installed.get(&v.id) {
-        Some(have) if *have == v.version => (format!("installed {have} · up to date"), None),
+        Some(have) if !update => (format!("installed {have} · up to date"), None),
         Some(have) if have.is_empty() => (format!("installed (version unknown) · {ver} available · {}", size(v.size)), Some(("Update", Some("suggested-action")))),
+        // another package under the same version
+        Some(have) if *have == v.version => (format!("installed {have} · a newer {ver} available · {}", size(v.size)), Some(("Update", Some("suggested-action")))),
         Some(have) => (format!("installed {have} · {ver} available · {}", size(v.size)), Some(("Update", Some("suggested-action")))),
         None => (about, Some(("Install", Some("suggested-action")))),
     }
@@ -64,8 +64,9 @@ fn state(v: &StoreVm, st: &StoreStatus) -> (String, Option<(&'static str, Option
 
 fn icon(v: &StoreVm) -> gtk::Image {
     let img = match &v.icon {
-        Some(f) => gtk::Image::from_file(f),
-        None => gtk::Image::from_icon_name("application-x-addon-symbolic"),
+        // a file GTK can't show (damaged, or a format without a loader in the image) is no icon
+        Some(f) if f.ends_with(".svg") || gtk::gdk::Texture::from_filename(f).is_ok() => gtk::Image::from_file(f),
+        _ => gtk::Image::from_icon_name("application-x-addon-symbolic"),
     };
     img.set_pixel_size(48);
     img

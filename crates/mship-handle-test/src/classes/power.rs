@@ -40,17 +40,17 @@ pub fn cases() -> Vec<Case> {
     ]
 }
 
-type Res<T> = Result<T, String>;
+pub(super) type Res<T> = Result<T, String>;
 
 // ---------------------------------------------------------------- mothershipd
 
-fn api(op: Op) -> Res<Value> {
+pub(super) fn api(op: Op) -> Res<Value> {
     let mut c = Client::connect().map_err(|e| e.to_string())?;
     let _ = c.set_timeout(Some(Duration::from_secs(30)));
     c.call(op).map_err(|e| e.to_string())
 }
 
-fn state() -> Res<PowerState> {
+pub(super) fn state() -> Res<PowerState> {
     serde_json::from_value(api(Op::PowerGet)?).map_err(|e| format!("power.get: {e}"))
 }
 
@@ -60,13 +60,13 @@ fn vote(who: &str, state: VoteState, may_sleep: bool, demand: &[(Resource, Want)
 }
 
 /// The phone can't suspend for 150 s, whatever the others say.
-fn keep_awake() -> Res<()> {
+pub(super) fn keep_awake() -> Res<()> {
     vote(AWAKE, VoteState::Active, false, &[])?;
     until(|s| s.sleep.blockers.iter().any(|b| b.starts_with(AWAKE))).map(|_| ()).map_err(|e| format!("our own vote doesn't block sleep, so nothing is tried that allows it: {e}"))
 }
 
 /// The table once `ok` holds, within two passes.
-fn until(ok: impl Fn(&PowerState) -> bool) -> Res<PowerState> {
+pub(super) fn until(ok: impl Fn(&PowerState) -> bool) -> Res<PowerState> {
     let t = Instant::now();
     loop {
         let s = state()?;
@@ -181,8 +181,8 @@ fn agrees(v: &Value) -> bool {
 }
 
 fn judge_table(s: &Value) -> Res<String> {
-    if s["contract"] != "mship.power" || s["version"] != "1.0" {
-        return Err(format!("expected mship.power 1.0, power.get says {} {}", s["contract"], s["version"]));
+    if s["contract"] != "mship.power" || s["version"] != "1.1" {
+        return Err(format!("expected mship.power 1.1, power.get says {} {}", s["contract"], s["version"]));
     }
     let who = s["participants"].as_object().filter(|p| p.contains_key(HOST)).ok_or("mothershipOS itself is not a participant")?;
     let awake: Vec<&String> = who.iter().filter(|(_, v)| !agrees(v)).map(|(n, _)| n).collect();
@@ -380,7 +380,7 @@ fn judge_sleep(frozen_s: f64, g: &Value) -> Res<String> {
 
 fn sleep(ctx: &mut dyn Ctx) -> Outcome {
     let vm = ctx.vm().name;
-    let wake = || api(Op::VmWake { vm: vm.clone() });
+    let wake = || api(Op::VmWake { vm: vm.clone(), reason: Default::default() });
     let r = (|| {
         keep_awake()?;
         ctx.guest("power.sleep", json!({"after_ms": 500}))?;
@@ -438,7 +438,7 @@ mod tests {
     }
 
     fn table_of(vm: Value, blockers: Value) -> Value {
-        json!({"contract": "mship.power", "version": "1.0", "sleep": {"allowed": blockers == json!([]), "blockers": blockers},
+        json!({"contract": "mship.power", "version": "1.1", "sleep": {"allowed": blockers == json!([]), "blockers": blockers},
                "participants": {"mothershipOS": {"state": "screen_off", "may_sleep": true}, "vm": vm}})
     }
 

@@ -68,7 +68,7 @@ pub fn cases() -> Vec<Case> {
         case!(Lifecycle "newest frame on attach", "switching to a VM shows an old picture or a dark screen first", newest_on_attach),
         case!(Lifecycle "back to the host and to the VM again", "after leaving a VM the phone's own screen doesn't return", back_to_host),
         case!(Lifecycle "frames are paced while the host has the display", "a VM in the background draws without limit and drains the battery", paced_while_away),
-        case!(Lifecycle "mothershipd restarted while a VM is shown", "an update of mothershipOS turns the VM's screen dark", daemon_restart),
+        case!(Lifecycle "mothershipd restarted while a VM is shown", "after mothershipd stops or crashes the phone stays dark, or its VMs don't start", daemon_restart),
         Case { name: "external display", what: "a monitor on USB-C stays dark", level: Level::Lifecycle, run: external },
         case!(Lifecycle "VM killed while it is shown", "a crashed VM leaves the phone with a dead screen", vm_killed),
     ]
@@ -169,6 +169,18 @@ pub fn shown(c: &mut dyn Ctx, e: &mut dyn Eye, d: &Drawn, older: Option<u64>) ->
     Err(fail(format!("{last}{}", hints(c)), at))
 }
 
+/// The buffer kind for the cases that aren't about one: what this VM's guests draw into. (The kernel's own dumb buffers
+/// have a case of their own, "a 2D resource"; with them here one fault hid what all the others look for.)
+pub fn usual(c: &mut dyn Ctx) -> Result<&'static str, Outcome> {
+    Ok(if super::gpu::offered(c)?.iter().any(|t| t == "drm") { "native" } else { "dumb" })
+}
+
+/// The guest draws, as an OS does when it starts.
+pub fn first_picture(c: &mut dyn Ctx) -> Result<(), Outcome> {
+    let path = usual(c)?;
+    show(c, path, token(), Value::Null).map(|_| ())
+}
+
 /// Lend, draw through `path`, read back.
 fn through(c: &mut dyn Ctx, e: &mut dyn Eye, path: &str, more: Value) -> Verdict {
     attach(c)?;
@@ -229,11 +241,22 @@ fn lent_means_shown(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     if !conf["display_mode"].is_null() {
         return Err(fail("the test VM's vm.json sets display_mode: this case is about a VM that doesn't", "the test VM's package"));
     }
-    let r = through(c, e, "dumb", Value::Null)?;
-    match e.backlight() {
-        Some((0, _)) => Err(fail("the guest's picture is scanned out, and the panel's backlight is off", "mothershipd/src/brightness.rs; the presenter's power state")),
-        _ => Ok(format!("a VM without display_mode, drawing into a dumb buffer: {r}")),
+    let path = usual(c)?;
+    let r = through(c, e, path, Value::Null)?;
+    lit(e).map_err(|_| fail("the guest's picture is scanned out, and the panel's backlight stays off", "mothershipd/src/brightness.rs; the presenter's power state"))?;
+    Ok(format!("a VM without display_mode, drawing into a {path} buffer: {r}"))
+}
+
+/// The backlight's level (None: this panel has none), once it is on. The picture is in the display engine's state before
+/// the panel has gone through its power-up, and only then does the driver switch the backlight on: 2 s for that.
+pub fn lit(e: &mut dyn Eye) -> Result<Option<u32>, Outcome> {
+    for _ in 0..20 {
+        match e.backlight() {
+            Some((0, _)) => e.sleep(Duration::from_millis(100)),
+            l => return Ok(l.map(|l| l.0)),
+        }
     }
+    Err(fail("the picture is there and the backlight stays off for 2 s", "the panel's driver; mothershipd/src/brightness.rs"))
 }
 
 fn mode_stays(c: &mut dyn Ctx, _: &mut dyn Eye) -> Verdict {
@@ -254,11 +277,14 @@ fn mode_stays(c: &mut dyn Ctx, _: &mut dyn Eye) -> Verdict {
     Ok(format!("{}x{} at {} Hz before, while and after", m.w, m.h, m.hz))
 }
 
+/// Every guest's kernel has them, whatever contexts its GPU offers: the console, a boot splash, programs without a GPU
+/// driver. With virgl also a texture of the host's GL.
 fn resource_2d(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
-    if !super::gpu::offered(c)?.contains(&"virgl".to_string()) {
-        return Err(Outcome::NotHere { why: "the VM's GPU offers no virgl: its guests have no 2D resources of the host's GL".into() });
+    let mut r = format!("the kernel's: {}", through(c, e, "dumb", Value::Null)?);
+    if super::gpu::offered(c)?.contains(&"virgl".to_string()) {
+        r += &format!("; the host's GL's: {}", through(c, e, "resource", Value::Null)?);
     }
-    through(c, e, "resource", Value::Null)
+    Ok(r)
 }
 
 fn native_strides(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
@@ -335,7 +361,10 @@ fn same_crc(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     attach(c)?;
     let t = token();
     let mut sums = vec![];
-    for (path, t) in [("dumb", t), ("native", t), ("dumb", t + 1)] {
+    let types = super::gpu::offered(c)?;
+    let has = |t: &str| types.iter().any(|x| x == t);
+    let (a, b) = (if has("drm") { "native" } else { "dumb" }, if has("cross-domain") { "cross-domain" } else { "guest-blob" });
+    for (path, t) in [(a, t), (b, t), (a, t + 1)] {
         let d = show(c, path, t, Value::Null)?;
         shown(c, e, &d, None).map_err(|o| named(o, path))?;
         match e.crc() {
@@ -345,7 +374,7 @@ fn same_crc(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
         }
     }
     if sums[0] != sums[1] {
-        return Err(fail(format!("one picture, two checksums at the display engine's output: {:x?} from a dumb buffer, {:x?} from a native one, though both are right in memory", sums[0], sums[1]),
+        return Err(fail(format!("one picture, two checksums at the display engine's output: {:x?} from a {a} buffer, {:x?} from a {b} one, though both are right in memory", sums[0], sums[1]),
             "the plane's stride, format and modifier in mship-presenter's kms.rs; CPU caches not flushed"));
     }
     if sums[0] == sums[2] {
@@ -363,12 +392,15 @@ fn rate(t: &[f64]) -> f64 {
     }
 }
 
+/// more than this times the panel's rate: nothing paces the guest
+const TOO_FAST: f64 = 1.03;
+
 /// Guest flips against the panel's rate; `on_panel`: how often the panel's buffer changed.
 fn paced(hz: f64, flips: &[f64], on_panel: Option<&[f64]>) -> Verdict {
     let g = rate(flips);
-    if g > hz * 1.03 {
+    if g > hz * TOO_FAST {
         return Err(fail(format!("the guest's frames complete at {g:.0} per second, the panel has {hz} Hz: nothing holds the guest back"),
-            "mship-presenter's frame callbacks (main.rs), crosvm's flush, the guest kernel's fence on a flush (guest/drivers/virtio_gpu/0001)"));
+            "mship-presenter's frame callbacks (main.rs), crosvm's flush, the guest kernel's fence on a flush (PixelOS: guest/drivers/virtio_gpu/0001; Linux guests: linux/patches/0002 of the Ubuntu VM)"));
     }
     if g < hz * 0.9 {
         return Err(fail(format!("the guest gets {g:.1} frames per second through, the panel has {hz} Hz"), "display.log's stats lines (MSHIP_VM_STATS), mship-presenter's zc.rs"));
@@ -382,10 +414,15 @@ fn paced(hz: f64, flips: &[f64], on_panel: Option<&[f64]>) -> Verdict {
     Ok(format!("the guest showed {g:.1} frames per second, the panel {p:.1}, at {hz} Hz; {slow} of {} late", flips.len()))
 }
 
-/// The buffer to time flips with: the guest kernel must wait for the flush.
-fn fenced_path(c: &mut dyn Ctx) -> Result<&'static str, Outcome> {
-    // a stock kernel fences only guest blobs' flushes
-    Ok(if guest(c, "display.info", json!({}))?["flush_fence"] == true { "native" } else { "guest-blob" })
+/// [`paced`]; of frames that complete faster than the panel shows them also: does the guest's kernel wait for its
+/// flushes at all? If not, the host has nothing to hold back (a stock kernel fences only dumb and imported guest blobs).
+fn paced_guest(c: &mut dyn Ctx, hz: f64, flips: &[f64], on_panel: Option<&[f64]>) -> Verdict {
+    paced(hz, flips, on_panel).map_err(|o| {
+        if rate(flips) > hz * TOO_FAST && guest(c, "display.info", json!({})).is_ok_and(|i| i["flush_fence"] != true) {
+            return named(o, "the guest's kernel doesn't fence its flushes (no virtio_gpu.flush_fence)");
+        }
+        o
+    })
 }
 
 fn times(v: &Value) -> Vec<f64> {
@@ -394,7 +431,7 @@ fn times(v: &Value) -> Vec<f64> {
 
 fn pacing(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     let m = caps(c)?;
-    let path = fenced_path(c)?;
+    let path = usual(c)?;
     attach(c)?;
     let d = show(c, path, token(), Value::Null)?;
     shown(c, e, &d, None).map_err(|o| named(o, path))?;
@@ -420,7 +457,7 @@ fn pacing(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     let r = r?;
     let t = times(&r);
     // the first two changes are the case's own pictures
-    let v = paced(m.hz, &t, Some(seen.get(2..).unwrap_or(&[])))?;
+    let v = paced_guest(c, m.hz, &t, Some(seen.get(2..).unwrap_or(&[])))?;
     let last = Drawn { token: r["last"].as_u64().unwrap_or(0), ..d };
     shown(c, e, &last, None)?;
     Ok(format!("{v}; the last one stayed on the panel"))
@@ -506,25 +543,40 @@ fn back_to_host(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
 
 fn paced_while_away(c: &mut dyn Ctx, _: &mut dyn Eye) -> Verdict {
     let m = caps(c)?;
-    let path = fenced_path(c)?;
+    let path = usual(c)?;
     let r = guest(c, "display.flip", json!({"path": path, "token": token(), "n": m.hz as u64}))?;
-    paced(m.hz, &times(&r), None).map(|t| format!("while the host has the display: {t}"))
+    paced_guest(c, m.hz, &times(&r), None).map(|t| format!("while the host has the display: {t}"))
 }
 
+/// mothershipd's unit ends its VMs with it (they are its children, in its cgroup), so the VM isn't expected to live: the
+/// phone's own screen must be back, nothing may still be lent to a VM that is gone, and the VM starts and shows again.
 fn daemon_restart(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
-    let t = token();
     attach(c)?;
-    let d = show(c, "native", t, Value::Null)?;
+    let path = usual(c)?;
+    let d = show(c, path, token(), Value::Null)?;
     shown(c, e, &d, None)?;
     e.restart_mothershipd().map_err(|x| fail(x, "journalctl -u mothershipd"))?;
-    let d = show(c, "native", t + 1, Value::Null)?;
-    shown(c, e, &d, Some(t)).map_err(|o| named(o, "after mothershipd's restart"))?;
-    let (who, vm) = (c.holder(GROUP).map_err(|x| fail(x, "journalctl -u mothershipd"))?, c.vm().name);
-    if who != vm {
-        return Err(fail(format!("the VM is on the panel, and the restarted mothershipd says {who} holds the display"), "mothershipd/src/handover.rs: what it recovers"));
+    // the session's screen comes back as sway notices that the lease's holder is gone
+    let mut host = host_again(c, e);
+    for _ in 0..10 {
+        if host.is_ok() {
+            break;
+        }
+        e.sleep(Duration::from_millis(500));
+        host = host_again(c, e);
     }
+    let host = host.map_err(|o| named(o, "after mothershipd's restart"))?;
+    let who = c.holder(GROUP).map_err(|x| fail(x, "journalctl -u mothershipd"))?;
+    if who != "host" {
+        return Err(fail(format!("the VM ended with mothershipd, and the restarted mothershipd says {who} holds the display"), "mothershipd/src/handover.rs: what it recovers"));
+    }
+    c.start_vm().map_err(|x| fail(format!("the VM doesn't start after mothershipd's restart: {x}"), "journalctl -u mothershipd; the VM's qemu.log and launch.log"))?;
+    attach(c)?;
+    let t = token();
+    let d = show(c, path, t, Value::Null)?;
+    shown(c, e, &d, None).map_err(|o| named(o, "started again after mothershipd's restart"))?;
     detach(c)?;
-    host_again(c, e).map(|h| format!("the VM stayed on the panel through the restart, then {h}"))
+    Ok(format!("the VM ended with mothershipd and {host}; started again it was on the panel"))
 }
 
 fn vm_killed(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
@@ -588,11 +640,15 @@ pub mod tests {
         OffForgotten,
         /// the guest's brightness goes nowhere
         FixedLight,
+        /// the display's state stays "working"
+        StateLies,
         /// the checksum differs though the memory is right
         BadFetch,
         CapsLie,
         /// the test VM package sets display_mode
         DisplayMode,
+        /// the guest's kernel doesn't fence its flushes
+        Unfenced,
     }
 
     #[derive(Default)]
@@ -667,7 +723,7 @@ pub mod tests {
         fn guest(&mut self, command: &str, a: Value) -> Result<Value, String> {
             let mut w = self.0.lock().unwrap();
             match command {
-                "display.info" => Ok(json!({"w": W, "h": H, "hz": 60.0, "formats": ["XR24", "NV12"], "flush_fence": true})),
+                "display.info" => Ok(json!({"w": W, "h": H, "hz": 60.0, "formats": ["XR24", "NV12"], "flush_fence": w.fault != Fault::Unfenced})),
                 "display.show" => {
                     let (pw, ph) = (a["w"].as_u64().unwrap_or(W as u64) as u32, a["h"].as_u64().unwrap_or(H as u64) as u32);
                     let d = Drawn { w: pw, h: ph, stride: a["stride"].as_u64().unwrap_or(pw as u64 * 4) as u32, token: a["token"].as_u64().unwrap() };
@@ -689,6 +745,7 @@ pub mod tests {
                 c => match w.gpu.get(&format!("{c} {a}")).or(w.gpu.get(c)) {
                     Some(Value::String(e)) => Err(e.clone()),
                     Some(v) => Ok(v.clone()),
+                    None if c == "gpu.offered" => Ok(json!({"capsets": [5, 6]})),
                     None => Err(format!("{c}: not in the fake")),
                 },
             }
@@ -707,12 +764,21 @@ pub mod tests {
         fn holder(&mut self, _: &str) -> Result<String, String> {
             Ok(if self.0.lock().unwrap().lent { "handle-test" } else { "host" }.into())
         }
+        fn state(&mut self, _: &str) -> Result<mship_core::handle::Report, String> {
+            let w = self.0.lock().unwrap();
+            let off = w.off() && w.fault != Fault::StateLies;
+            Ok(mship_core::handle::Report::new(mship_core::handle::Progress::Working, if off { "the VM's screen is off" } else { "" }))
+        }
         fn host_default(&mut self, _: &str) -> Result<String, String> {
             Ok("the host has it".into())
         }
         fn kill_vm(&mut self) -> Result<(), String> {
             let mut w = self.0.lock().unwrap();
             (w.lent, w.killed) = (false, true);
+            Ok(())
+        }
+        fn start_vm(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().killed = false;
             Ok(())
         }
     }
@@ -757,7 +823,7 @@ pub mod tests {
             Some((if w.off() { 0 } else { w.light.filter(|_| w.lent).map_or(300, |l| l * 1023 / 65535) }, 1023))
         }
         fn restart_mothershipd(&mut self) -> Result<(), String> {
-            Ok(())
+            self.kill_vm()
         }
         fn sleep(&mut self, _: Duration) {}
     }
@@ -770,10 +836,10 @@ pub mod tests {
 
     #[test]
     fn a_good_phone_passes() {
-        let all: [(&str, Test); 15] = [
+        let all: [(&str, Test); 16] = [
             ("caps", caps_match_panel), ("lent now", lent_now), ("shown", lent_means_shown), ("mode", mode_stays), ("strides", native_strides), ("same fd", native_same_fd),
             ("cross-domain", cross_domain), ("guest blob", guest_blob), ("gpu", gpu_drawn), ("uneven", uneven_size), ("formats", formats), ("crc", same_crc),
-            ("newest", newest_on_attach), ("back", back_to_host), ("killed", vm_killed),
+            ("2d", resource_2d), ("newest", newest_on_attach), ("back", back_to_host), ("killed", vm_killed),
         ];
         for (n, f) in all {
             let o = Fake::new(Fault::None).run(f);
@@ -795,7 +861,7 @@ pub mod tests {
             (Fault::Swapped, formats, "red and blue are swapped"),
             (Fault::Swapped, cross_domain, "swapped"),
             (Fault::Stale, newest_on_attach, "from before"),
-            (Fault::Stale, daemon_restart, "from before"),
+            (Fault::Stuck, daemon_restart, "still scans out"),
             (Fault::Stuck, back_to_host, "still scans out"),
             (Fault::Stuck, vm_killed, "still scans out"),
             (Fault::BadFetch, same_crc, "two checksums"),
@@ -821,5 +887,20 @@ pub mod tests {
         assert!(failed(&done(paced(90.0, &t(60.0), None)), "the panel has 90 Hz"));
         assert!(failed(&done(paced(60.0, &t(60.0), Some(&t(30.0)))), "the panel only 30"));
         assert!(paced(60.0, &[], None).is_err());
+    }
+
+    #[test]
+    fn pacing_names_a_guest_that_does_not_wait() {
+        let run = |fault, hz: f64| {
+            let f = Fake::new(fault);
+            f.0.lock().unwrap().gpu.insert("display.flip".into(), json!({"times": (0..60).map(|i| i as f64 / hz).collect::<Vec<_>>(), "last": 1}));
+            f.run(paced_while_away)
+        };
+        assert!(matches!(run(Fault::None, 60.0), Outcome::Pass { .. }));
+        assert!(matches!(run(Fault::Unfenced, 60.0), Outcome::Pass { .. }), "a guest with a timer of its own is paced, too");
+        assert!(failed(&run(Fault::Unfenced, 15000.0), "kernel doesn't fence"));
+        let o = run(Fault::None, 15000.0);
+        assert!(failed(&o, "nothing holds the guest back") && !failed(&o, "kernel"), "{o:?}");
+        assert!(!failed(&run(Fault::Unfenced, 30.0), "kernel"));
     }
 }

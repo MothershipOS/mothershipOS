@@ -13,10 +13,16 @@
 //!   to (cuttlefish-arm64: hvc13, the emulator's sensor protocol, `goldfish`), and the split layout of Android 17's
 //!   HAL: requests and replies on /run/mothership/sensors/<vm>.ctl.sock (hvc18), events on <vm>.data.sock (hvc19). The DSP's sensors (`see`) are streamed
 //!   while some VM wants them, each at the highest rate any VM asks for; every VM gets its own rate;
-//! - answers `status` on /run/mothership/sensors.sock (datagram, one reply).
+//! - answers `state <vm>` (mship_core::handle::Report) and `status` on /run/mothership/sensors.sock (datagram, one reply).
 //!
 //! Configuration (the port's): /etc/mothership/sensors.json `{"remoteproc", "fastrpc", "dsp", "dsp_partition",
-//! "persist_partition", "registry_overrides": {group: content}}`.
+//! "persist_partition", "registry_overrides": {group: content}, "prestarted"}`.
+//!
+//! `"prestarted": true`: the DSP was started before Linux took over and Linux can neither stop nor start it (polaris: only
+//! the stock hypervisor could). Its file server is then a unit of the port's (mship-sensor-files), started early (the
+//! DSP's sensor process gives up when nobody serves its files) and outliving this service. When it ends it is started
+//! again; only a dead sensor process needs a restart of the phone. `mship-sensors --prepare` makes the served tree and ends:
+//! the unit runs it before the file server, so that the first boot of a new installation is as early as any other.
 
 mod goldfish;
 mod see;
@@ -30,7 +36,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use mship_devices::qrtr::{PORT_CTRL, Qrtr, ctrl, ctrl_packet};
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles};
 use serde_json::{Value, json};
 
@@ -39,6 +45,8 @@ const CTL: &str = "/run/mothership/sensors.sock";
 const STATE: &str = "/var/lib/mothership/sensors";
 const SERVER: &str = "/usr/local/lib/mothership/hexagonrpcd";
 const SOCKS: &str = "/run/mothership/sensors";
+/// the file server's own unit (prestarted DSP)
+const FILES_UNIT: &str = "mship-sensor-files";
 /// a VM's split-layout slot: `<vm>+split`
 const SPLIT: &str = "+split";
 const VMS: &str = "/var/lib/mothership/vms";
@@ -53,6 +61,8 @@ const DEFAULT_DELAY_MS: u32 = 200;
 /// restarts of the DSP after which the service waits (a broken setup must not loop)
 const BURST: usize = 5;
 const BURST_WINDOW: Duration = Duration::from_secs(600);
+/// how long a stock partition may take to appear
+const PARTITION_WAIT: Duration = Duration::from_secs(10);
 
 /// Qualcomm's generic sns_reg_config (the same on every SEE device): where the registry and the platform facts are
 const SNS_REG_CONF: &str = "version=1
@@ -69,6 +79,7 @@ property=persist.vendor.sensors.enable.property1=/mnt/vendor/persist/sensors/reg
 
 struct Conf {
     remoteproc: String,
+    prestarted: bool,
     fastrpc: String,
     dsp: String,
     dsp_partition: String,
@@ -83,6 +94,7 @@ impl Conf {
         let s = |k: &str| v[k].as_str().map(String::from).ok_or(format!("{CONF}: no {k}"));
         Ok(Self {
             remoteproc: s("remoteproc")?,
+            prestarted: v["prestarted"].as_bool().unwrap_or(false),
             fastrpc: s("fastrpc")?,
             dsp: s("dsp")?,
             dsp_partition: s("dsp_partition")?,
@@ -102,6 +114,10 @@ fn rd(p: impl AsRef<Path>) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
 
+/// How a stock partition is mounted. "ro" alone isn't enough: ext4 and f2fs still replay their journal then, which writes
+/// to a partition that must never change.
+const STOCK_MOUNT: &str = "ro,norecovery,noexec,nosuid,nodev";
+
 /// Copy `from` (inside a stock partition, mounted read-only for it) to `to`, once: an existing `to` is kept.
 fn copy_from_partition(partition: &str, from: &str, to: &Path) -> Result<(), String> {
     if to.exists() {
@@ -110,7 +126,12 @@ fn copy_from_partition(partition: &str, from: &str, to: &Path) -> Result<(), Str
     let mnt = Path::new(STATE).join(".mnt");
     std::fs::create_dir_all(&mnt).map_err(|e| e.to_string())?;
     let dev = format!("/dev/disk/by-partlabel/{partition}");
-    run("mount", &["-o", "ro,noexec,nosuid,nodev", &dev, &mnt.to_string_lossy()])?;
+    // early in the boot udev may not have named it yet
+    let end = Instant::now() + PARTITION_WAIT;
+    while !Path::new(&dev).exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    run("mount", &["-o", STOCK_MOUNT, &dev, &mnt.to_string_lossy()])?;
     let tmp = to.with_extension("tmp");
     let _ = std::fs::remove_dir_all(&tmp);
     let r = run("cp", &["-a", &mnt.join(from).to_string_lossy(), &tmp.to_string_lossy()])
@@ -249,6 +270,33 @@ fn feeds(s: goldfish::Sensor) -> &'static [Feed] {
     }
 }
 
+/// A guest's rate out of a faster stream. The DSP has only some rates (asked for 20 Hz one part streams at 25) and another
+/// guest may want more, so the intervals rarely fit: each sample is due one interval after the last one *was due*, not after
+/// it was sent, and the average is what was asked for.
+#[derive(Default)]
+struct Pace {
+    due: BTreeMap<goldfish::Sensor, Instant>,
+}
+
+impl Pace {
+    /// Does the guest get the sample that came `now`?
+    fn due(&mut self, s: goldfish::Sensor, interval: Duration, now: Instant) -> bool {
+        let due = *self.due.entry(s).or_insert(now);
+        // a sample a little early is the one that was due: a stream at the asked rate jitters
+        if now + interval / 10 < due {
+            return false;
+        }
+        // behind (the stream is slower, or paused): nothing is made up for, or samples would come in a bunch
+        self.due.insert(s, (due + interval).max(now));
+        true
+    }
+
+    /// Another interval: the next sample counts from now.
+    fn reset(&mut self) {
+        self.due.clear();
+    }
+}
+
 /// One VM's slot console.
 struct Peer {
     conn: UnixStream,
@@ -260,8 +308,12 @@ struct Peer {
     data_out: Vec<u8>,
     enabled: BTreeSet<goldfish::Sensor>,
     delay_ms: u32,
-    last: BTreeMap<goldfish::Sensor, Instant>,
+    pace: Pace,
     dropped: u64,
+    /// the guest's HAL spoke: the connection alone is the launcher's, there for the VM's whole life
+    spoke: bool,
+    /// an event was sent to it
+    told: bool,
 }
 
 impl Peer {
@@ -321,12 +373,25 @@ impl Peer {
         if !self.enabled.contains(&s) {
             return;
         }
-        let interval = Duration::from_millis(self.delay_ms as u64 * 9 / 10);
-        if !s.on_change() && self.last.get(&s).is_some_and(|t| t.elapsed() < interval) {
+        if !s.on_change() && !self.pace.due(s, Duration::from_millis(self.delay_ms as u64), Instant::now()) {
             return;
         }
-        self.last.insert(s, Instant::now());
         self.send_event(&payload());
+        self.told = true;
+    }
+}
+
+/// `peers`: of the VM's consoles, each: (its HAL spoke, it has a sensor on, an event was sent to it)
+fn progress(slot: bool, asleep: bool, dsp: bool, peers: impl Iterator<Item = (bool, bool, bool)>) -> Report {
+    let on = peers.filter(|p| p.0).fold(None, |a: Option<(bool, bool)>, p| Some(a.map_or((p.1, p.2), |a| (a.0 | p.1, a.1 | p.2))));
+    match on {
+        _ if !slot => Report::new(Progress::Refused, "the VM has no place for it (no mship.sensors slot in its vm.json)"),
+        None => Report::new(Progress::Lent, ""),
+        Some(_) if asleep => Report::new(Progress::Ready, "the phone sleeps"),
+        Some(_) if !dsp => Report::new(Progress::Ready, "the phone's sensor processor doesn't answer"),
+        Some((_, true)) => Report::new(Progress::Working, ""),
+        Some((true, _)) => Report::new(Progress::Ready, "a sensor is on, and no event has come yet"),
+        Some(_) => Report::new(Progress::Ready, "no app in the VM uses a sensor yet"),
     }
 }
 
@@ -358,7 +423,33 @@ fn sensor_vms() -> BTreeSet<String> {
         .collect()
 }
 
+/// The sensors by the name the handle's caps give them.
+const OFFERED: [(Feed, &str); 5] =
+    [(Feed::Accel, "accelerometer"), (Feed::Gyro, "gyroscope"), (Feed::Mag, "magnetometer"), (Feed::Proximity, "proximity"), (Feed::Light, "light")];
+/// how long after the sensor service appeared a sensor may still register
+const SETTLE: Duration = Duration::from_secs(120);
+
+/// how often it is asked in the first seconds after it appeared
+const FIRST: Duration = Duration::from_secs(10);
+
+/// The caps' names. `absent`: what the DSP said it doesn't have; None: it hasn't answered yet, so no sensor is named.
+fn offered(absent: Option<&BTreeSet<Feed>>) -> Vec<&'static str> {
+    OFFERED.iter().filter(|(f, _)| absent.is_some_and(|a| !a.contains(f))).map(|(_, n)| *n).collect()
+}
+
+fn publish(absent: Option<&BTreeSet<Feed>>) {
+    let names = offered(absent);
+    publish_handles("sensors", &[Handle::new("sensors:0", CONTRACT, "Sensors", "find-location-symbolic", Direction::In, "")
+        .every_vm(None)
+        .control(CTL, None)
+        .caps(json!({"sensors": names, "max_rate_hz": 1000 / DELAY_MS.0}))]);
+}
+
 struct Serving {
+    /// sensors this phone's DSP says it doesn't have: not offered
+    absent: BTreeSet<Feed>,
+    /// the sensor service was first seen then
+    probing: Option<Instant>,
     slots: BTreeMap<String, Slot>,
     /// the sensor service, while it is known
     sns_at: Option<(u32, u32)>,
@@ -418,6 +509,34 @@ impl Serving {
             }
         }
         self.update();
+    }
+
+    /// Ask the DSP which sensors it has; again for the missing ones for a while (they register one after the other).
+    fn probe(&mut self) {
+        if self.asleep || self.probing.is_some_and(|t| t.elapsed() > SETTLE) {
+            return;
+        }
+        let Some((node, port)) = self.sns_at.or_else(sensor_service_at) else { return };
+        let first = self.probing.is_none();
+        self.probing.get_or_insert_with(Instant::now);
+        let mut absent = self.absent.clone();
+        for (f, _) in OFFERED {
+            if !first && !absent.contains(&f) {
+                continue;
+            }
+            match see::lookup(node, port, f.data_type()) {
+                Ok(_) => { absent.remove(&f); }
+                Err(e) if e == format!("no {} sensor", f.data_type()) => { absent.insert(f); }
+                Err(_) => {} // no answer: as before
+            }
+        }
+        if first || absent != self.absent {
+            self.absent = absent;
+            if !self.absent.is_empty() {
+                log(format!("sensors the DSP doesn't have: {:?}", self.absent));
+            }
+            publish(Some(&self.absent));
+        }
     }
 
     /// The DSP restarted (or its service went away): every stream starts over.
@@ -549,9 +668,10 @@ impl Serving {
         let _ = conn.set_nonblocking(true);
         let data = self.slots.get_mut(name).and_then(|s| s.pending_data.take());
         let mut p = Peer { conn, inbuf: vec![], out: vec![], data, data_out: vec![], enabled: BTreeSet::new(), delay_ms: DEFAULT_DELAY_MS,
-                           last: BTreeMap::new(), dropped: 0 };
+                           pace: Pace::default(), dropped: 0, spoke: false, told: false };
         // what the guest asked for before this service (re)started: its HAL only says it again when it starts over
         if let Some(v) = std::fs::read_to_string(state_file(name)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+            p.spoke = true;
             p.delay_ms = v["delay_ms"].as_u64().map(|d| d as u32).unwrap_or(DEFAULT_DELAY_MS);
             p.enabled = v["enabled"].as_array().into_iter().flatten().filter_map(|h| h.as_u64())
                 .filter_map(|h| goldfish::Sensor::ALL.iter().find(|s| s.handle() as u64 == h).copied()).collect();
@@ -579,6 +699,9 @@ impl Serving {
     }
 
     fn on_guest(&mut self, name: &str) {
+        if self.probing.is_none() {
+            self.probe(); // it may ask for the list, and keeps the answer until it restarts
+        }
         let Some(p) = self.slots.get_mut(name).and_then(|s| s.peer.as_mut()) else { return };
         let mut alive = p.flush();
         let mut b = [0u8; 4096];
@@ -601,15 +724,18 @@ impl Serving {
         }
         let frames = goldfish::frames(&mut p.inbuf);
         let mut changed = false;
+        let mut first = false;
         match frames {
             Ok(fs) => {
+                first = !p.spoke && !fs.is_empty();
+                p.spoke |= first;
                 for f in fs {
                     match goldfish::command(&f) {
                         goldfish::Command::ListSensors => {
                             // the guest's HAL starts over: nothing is enabled until it says so
                             changed |= !p.enabled.is_empty();
                             p.enabled.clear();
-                            p.send(&goldfish::mask().to_string());
+                            p.send(&goldfish::mask(|s| feeds(s).iter().all(|f| !self.absent.contains(f))).to_string());
                         }
                         goldfish::Command::Set(s, on) => {
                             let new = if on { p.enabled.insert(s) } else { p.enabled.remove(&s) };
@@ -621,13 +747,17 @@ impl Serving {
                             };
                             if let (true, true, Some(v)) = (on, new, current) {
                                 p.send_event(&goldfish::scalar(s, v));
+                                p.told = true;
                             }
                             changed |= new;
                         }
                         goldfish::Command::Delay(ms) => {
                             let ms = ms.clamp(DELAY_MS.0, DELAY_MS.1);
-                            changed |= p.delay_ms != ms;
-                            p.delay_ms = ms;
+                            if p.delay_ms != ms {
+                                changed = true;
+                                p.delay_ms = ms;
+                                p.pace.reset();
+                            }
                         }
                         goldfish::Command::Time => {}
                         goldfish::Command::Other(s) => log(format!("{name}: unknown request {s:?}")),
@@ -639,7 +769,7 @@ impl Serving {
                 p.inbuf.clear();
             }
         }
-        if changed && alive {
+        if (changed || first) && alive {
             let st = json!({"delay_ms": p.delay_ms, "enabled": p.enabled.iter().map(|s| s.handle()).collect::<Vec<_>>()});
             let _ = std::fs::write(state_file(name), st.to_string());
         }
@@ -652,6 +782,13 @@ impl Serving {
         if changed {
             self.update();
         }
+    }
+
+    /// How far the sensors got in a VM: every VM with the slot has them.
+    fn state(&self, vm: &str, dsp: bool) -> Report {
+        let split = format!("{vm}{SPLIT}");
+        let peers = [vm, &split].into_iter().filter_map(|n| self.slots.get(n)?.peer.as_ref());
+        progress(self.slots.contains_key(vm), self.asleep, dsp, peers.map(|p| (p.spoke, !p.enabled.is_empty(), p.told)))
     }
 
     fn status(&self) -> Value {
@@ -671,11 +808,41 @@ impl Serving {
     }
 }
 
+/// The running file server.
+enum Server {
+    Child(Child),
+    /// FILES_UNIT's main process
+    Unit(u32),
+}
+
+impl Server {
+    fn pid(&self) -> u32 {
+        match self {
+            Server::Child(c) => c.id(),
+            Server::Unit(p) => *p,
+        }
+    }
+
+    /// How it ended, None while it runs.
+    fn ended(&mut self) -> Result<Option<String>, String> {
+        match self {
+            Server::Child(c) => c.try_wait().map(|st| st.map(|s| s.to_string())).map_err(|e| e.to_string()),
+            Server::Unit(p) => Ok((!Path::new(&format!("/proc/{p}")).exists()).then(|| format!("see journalctl -u {FILES_UNIT}"))),
+        }
+    }
+}
+
+/// The main process of FILES_UNIT, if it runs.
+fn files_unit() -> Option<u32> {
+    let o = Command::new("systemctl").args(["show", "-P", "MainPID", FILES_UNIT]).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).trim().parse().ok().filter(|p| *p != 0)
+}
+
 struct Sensors {
     conf: Conf,
     rp: PathBuf,
     root: PathBuf,
-    server: Option<Child>,
+    server: Option<Server>,
     attaches: u64,
     restarts: Vec<Instant>,
     last_exit: String,
@@ -688,6 +855,9 @@ struct Sensors {
 
 impl Sensors {
     fn state(&self) -> String {
+        if self.conf.prestarted {
+            return "running".into(); // as far as Linux can tell
+        }
         rd(self.rp.join("state")).unwrap_or_default()
     }
 
@@ -708,6 +878,9 @@ impl Sensors {
 
     /// A fresh DSP: stopped if it runs (or crashed), started.
     fn restart_dsp(&mut self) -> Result<(), String> {
+        if self.conf.prestarted {
+            return Err(format!("{}: started before Linux, only a restart of the phone brings it back", self.conf.remoteproc));
+        }
         if self.state() != "offline" {
             let _ = self.set_state("stop");
             self.wait_state("offline", Duration::from_secs(10));
@@ -723,8 +896,14 @@ impl Sensors {
 
     /// The DSP up and its file server attached (restarting the DSP when its sensor process had a server before).
     fn bring_up(&mut self) -> Result<(), String> {
+        if self.conf.prestarted && let Some(pid) = files_unit() {
+            log(format!("{}: file server found running (pid {pid})", self.conf.remoteproc));
+            self.server = Some(Server::Unit(pid));
+            return Ok(());
+        }
         match self.state().as_str() {
-            "running" if sensor_service() => {
+            // a prestarted DSP keeps its sensors running without the server and takes a new one
+            "running" if !self.conf.prestarted && sensor_service() => {
                 log(format!("{}: its sensor process was attached before: restarting it", self.conf.remoteproc));
                 self.restart_dsp()?;
             }
@@ -736,13 +915,17 @@ impl Sensors {
         while !Path::new(&self.conf.fastrpc).exists() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let child = Command::new(SERVER)
-            .args(["-f", &self.conf.fastrpc, "-d", &self.conf.dsp, "-s", "-R", &self.root.to_string_lossy(), "-w", STATE])
-            .spawn()
-            .map_err(|e| format!("{SERVER}: {e}"))?;
+        let root = self.root.to_string_lossy().into_owned();
+        let args = ["-f", &self.conf.fastrpc, "-d", &self.conf.dsp, "-s", "-R", &root, "-w", STATE];
+        let server = if self.conf.prestarted {
+            run("systemctl", &["start", FILES_UNIT])?;
+            Server::Unit(files_unit().ok_or(format!("{FILES_UNIT} ended at once"))?)
+        } else {
+            Server::Child(Command::new(SERVER).args(args).spawn().map_err(|e| format!("{SERVER}: {e}"))?)
+        };
         self.attaches += 1;
-        log(format!("{}: file server attached (pid {})", self.conf.remoteproc, child.id()));
-        self.server = Some(child);
+        log(format!("{}: file server attached (pid {})", self.conf.remoteproc, server.pid()));
+        self.server = Some(server);
         Ok(())
     }
 
@@ -750,8 +933,11 @@ impl Sensors {
     /// and, the server frozen with all of userspace, crashed at every resume (frpc_dsp, even with no stream); off, it
     /// also draws nothing while the phone sleeps.
     fn sleep(&mut self) {
+        if self.conf.prestarted {
+            return log(format!("sleep: {} stays on (it cannot be started again)", self.conf.remoteproc));
+        }
         self.asleep = true;
-        if let Some(mut c) = self.server.take() {
+        if let Some(Server::Child(mut c)) = self.server.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -784,7 +970,7 @@ impl Sensors {
             }
             return;
         };
-        match c.try_wait() {
+        match c.ended() {
             Ok(None) => {}
             Ok(Some(st)) => {
                 self.last_exit = format!("file server exited ({st}); {} {}", self.conf.remoteproc, self.state());
@@ -794,7 +980,7 @@ impl Sensors {
                 if self.restarts.len() >= BURST {
                     self.paused_until = Some(Instant::now() + BURST_WINDOW);
                     log(format!("{} restarts in {} min: waiting before the next", BURST, BURST_WINDOW.as_secs() / 60));
-                } else if let Err(e) = self.restart_dsp().and_then(|_| self.bring_up()) {
+                } else if let Err(e) = if self.conf.prestarted { Ok(()) } else { self.restart_dsp() }.and_then(|_| self.bring_up()) {
                     self.fail(e);
                 }
             }
@@ -813,7 +999,7 @@ impl Sensors {
             "serving": serving.status(),
             "dsp": self.conf.remoteproc,
             "state": self.state(),
-            "file_server": self.server.as_ref().map(|c| c.id()),
+            "file_server": self.server.as_ref().map(Server::pid),
             "attaches": self.attaches,
             "restarts_recent": self.restarts.iter().filter(|t| t.elapsed() < BURST_WINDOW).count(),
             "sensor_service": sensor_service(),
@@ -828,6 +1014,9 @@ fn serve() -> Result<(), String> {
     let root = prepare(&conf)?;
     let end = Instant::now() + Duration::from_secs(60);
     let rp = loop {
+        if conf.prestarted {
+            break PathBuf::new();
+        }
         if let Some(p) = remoteproc(&conf.remoteproc) {
             break p;
         }
@@ -839,15 +1028,13 @@ fn serve() -> Result<(), String> {
     let mut s = Sensors { conf, rp, root, server: None, attaches: 0, restarts: vec![], last_exit: String::new(), paused_until: None, restarted: false, asleep: false };
     std::fs::create_dir_all(SOCKS).map_err(|e| format!("{SOCKS}: {e}"))?;
     for_session(Path::new(SOCKS), 0o750);
-    let mut sv = Serving { slots: BTreeMap::new(), sns_at: None, suids: BTreeMap::new(), streams: BTreeMap::new(), gyro_bias: [0.0; 3],
+    let mut sv = Serving { absent: BTreeSet::new(), probing: None, slots: BTreeMap::new(), sns_at: None, suids: BTreeMap::new(), streams: BTreeMap::new(), gyro_bias: [0.0; 3],
                            mag_bias: [0.0; 3], proximity: None, light: None, events: 0, stream_err: String::new(), asleep: false };
     sv.scan();
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL).map_err(|e| format!("{CTL}: {e}"))?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("sensors", &[Handle::new("sensors:0", CONTRACT, "Sensors", "find-location-symbolic", Direction::In, "")
-        .every_vm(None)
-        .caps(json!({"sensors": ["accelerometer", "gyroscope", "magnetometer", "proximity", "light"], "max_rate_hz": 1000 / DELAY_MS.0}))]);
+    publish(None);
     log(format!("serving {} VM slots in {SOCKS}", sv.slots.len()));
     let (mut last_check, mut last_scan) = (Instant::now() - Duration::from_secs(10), Instant::now());
     loop {
@@ -858,10 +1045,15 @@ fn serve() -> Result<(), String> {
             }
             // streams that could not start yet (the service registers a little after the attach)
             sv.update();
+            // what it has, as soon as it answers; the sensors register one after the other
+            if sv.probing.is_none_or(|t| t.elapsed() < FIRST) {
+                sv.probe();
+            }
             last_check = Instant::now();
         }
         if last_scan.elapsed() >= Duration::from_secs(10) {
             sv.scan();
+            sv.probe();
             last_scan = Instant::now();
         }
         // (fd, what, name): 0 control, 1 VM listener, 2 VM console, 3 stream, 4 VM data listener
@@ -901,7 +1093,10 @@ fn serve() -> Result<(), String> {
                                 log("resume: streams follow the guests again");
                                 "ok".into()
                             }
-                            _ => "error: status | sleep | resume".into(),
+                            m => match m.split_whitespace().collect::<Vec<_>>()[..] {
+                                ["state", vm] => sv.state(vm, sensor_service()).reply(),
+                                _ => "error: state <vm> | status | sleep | resume".into(),
+                            },
                         };
                         if let Some(p) = peer.as_pathname() {
                             let _ = ctl.send_to(reply.as_bytes(), p);
@@ -919,13 +1114,102 @@ fn serve() -> Result<(), String> {
 }
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().len() > 1 {
-        eprintln!("usage: mship-sensors (control: {CTL})");
-        return std::process::ExitCode::from(2);
-    }
-    if let Err(e) = serve() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => serve(),
+        ["--prepare"] => Conf::load().and_then(|c| prepare(&c)).map(|_| ()),
+        _ => {
+            eprintln!("usage: mship-sensors [--prepare] (control: {CTL})");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    if let Err(e) = r {
         eprintln!("mship-sensors: {e}");
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensors_work_once_an_event_reached_the_guest() {
+        let s = |peers: &[(bool, bool, bool)]| progress(true, false, true, peers.iter().copied()).state;
+        assert_eq!(progress(false, false, true, std::iter::empty()).state, Progress::Refused);
+        assert_eq!(s(&[]), Progress::Lent);
+        assert_eq!(s(&[(false, false, false), (false, false, false)]), Progress::Lent); // the launcher's connections, no HAL
+        assert_eq!(s(&[(false, false, false), (true, false, false)]), Progress::Ready); // the HAL uses one of the two layouts
+        assert_eq!(s(&[(true, true, false)]), Progress::Ready);
+        assert_eq!(s(&[(true, false, true)]), Progress::Working);
+        for (asleep, dsp) in [(true, true), (false, false)] {
+            assert_eq!(progress(true, asleep, dsp, [(true, true, true)].into_iter()).state, Progress::Ready);
+        }
+    }
+
+    /// The samples a guest gets in 20 s of a stream with this period (each up to `jitter` late): (their number, the
+    /// shortest gap), in ms.
+    fn paced(p: &mut Pace, start: Instant, period: f64, asked: u64, jitter: f64) -> (usize, f64) {
+        let sent: Vec<f64> = (0..(20_000.0 / period) as u32).map(|i| i as f64 * period + if i % 3 == 1 { jitter } else { 0.0 })
+            .filter(|t| p.due(goldfish::Sensor::Accel, Duration::from_millis(asked), start + Duration::from_secs_f64(t / 1000.0))).collect();
+        (sent.len(), sent.windows(2).map(|w| w[1] - w[0]).fold(f64::MAX, f64::min))
+    }
+
+    #[test]
+    fn the_rate_a_guest_asked_for() {
+        // (the DSP's period, asked): on polaris 50 ms at a 40 ms stream gave 12.5 Hz, 66 ms at a 50 ms stream 10
+        for (period, asked) in [(40.0, 50), (40.0, 66), (50.0, 66), (10.0, 66), (10.0, 50), (10.0, 10), (20.0, 20), (50.0, 50), (100.0, 200), (9.6, 10), (20.0, 1000)] {
+            for jitter in [0.0, 0.8] {
+                let (n, gap) = paced(&mut Pace::default(), Instant::now(), period, asked, jitter);
+                let (got, want) = (n as f64 / 20.0, 1000.0 / asked as f64);
+                assert!(got >= want * 0.98 && got <= want * 1.06, "{asked} ms out of {period} ms: {got} Hz, asked for {want}");
+                assert!(gap >= period - jitter - 0.01, "{asked} ms out of {period} ms: a gap of {gap} ms");
+            }
+        }
+        // a slower stream: every sample of it, no more
+        assert_eq!(paced(&mut Pace::default(), Instant::now(), 100.0, 20, 0.8).0, 200);
+    }
+
+    #[test]
+    fn two_guests_at_one_stream() {
+        // the stream runs for the faster one; each paces its own
+        let (mut slow, mut fast, t) = (Pace::default(), Pace::default(), Instant::now());
+        assert_eq!((paced(&mut slow, t, 20.0, 100, 0.0).0, paced(&mut fast, t, 20.0, 20, 0.0).0), (200, 1000));
+        let (n, _) = paced(&mut Pace::default(), t, 20.0, 66, 0.0);
+        assert!((300..=306).contains(&n), "{n} in 20 s at 66 ms");
+    }
+
+    #[test]
+    fn a_pause_is_not_made_up_for() {
+        let (mut p, t) = (Pace::default(), Instant::now());
+        let mut at = |ms: u64| p.due(goldfish::Sensor::Gyro, Duration::from_millis(100), t + Duration::from_millis(ms));
+        assert!(at(0) && !at(20) && at(100));
+        // 5 s later 10 samples come at once
+        assert!((0..10).filter(|i| at(5100 + i)).count() <= 2);
+        // another interval counts at once, not after what was due at the old one
+        let mut p = Pace::default();
+        assert!(p.due(goldfish::Sensor::Gyro, Duration::from_secs(1), t));
+        p.reset();
+        assert!(p.due(goldfish::Sensor::Gyro, Duration::from_millis(10), t + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn only_what_the_dsp_has_is_offered() {
+        assert!(offered(None).is_empty());
+        assert_eq!(offered(Some(&BTreeSet::from([Feed::Proximity]))), ["accelerometer", "gyroscope", "magnetometer", "light"]);
+        assert_eq!(offered(Some(&BTreeSet::new())).len(), 5);
+    }
+
+    #[test]
+    fn a_sample_counts_for_the_guest_that_wants_it() {
+        let (conn, _guest) = UnixStream::pair().unwrap();
+        let mut p = Peer { conn, inbuf: vec![], out: vec![], data: None, data_out: vec![], enabled: BTreeSet::new(), delay_ms: 200, pace: Pace::default(), dropped: 0,
+                           spoke: true, told: false };
+        p.sample(goldfish::Sensor::Light, || "light:1".into());
+        assert!(!p.told);
+        p.enabled.insert(goldfish::Sensor::Light);
+        p.sample(goldfish::Sensor::Light, || "light:1".into());
+        assert!(p.told);
+    }
 }

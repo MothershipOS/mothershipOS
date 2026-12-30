@@ -6,9 +6,12 @@
 //! ([`handover`]), the panel brightness following the display ([`brightness`]), VM lifecycle ([`vms`]), the VMs' shared CPUs and RAM ([`pool`]), host status and settings (mship-host). At start it applies the saved
 //! charge limit (the battery driver starts at 100 %), CPU mode and brightness.
 
+mod alarm;
 mod api;
 mod brightness;
 mod cpuguard;
+mod events;
+mod gesture;
 mod handles;
 mod handover;
 mod homekey;
@@ -22,15 +25,17 @@ mod store;
 mod vms;
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mship_core::api::Topic;
 use mship_host::{cpu, power as hpower};
 
-/// the policy pass
-const TICK: Duration = Duration::from_secs(2);
-/// host status (Wi-Fi, CPU, battery, SSH) is read this often, or at once after a settings change
+/// the policy pass runs when something changed (events.rs), and this often in case an event got lost
+const PASS: Duration = Duration::from_secs(30);
+/// host status is only read while someone subscribes to it: the CPU and the battery this often,
 const HOST_POLL: Duration = Duration::from_secs(4);
+/// Wi-Fi and SSH (other programs answer those) when the network or a setting changed, and at this age
+const NETWORK_AGE: Duration = Duration::from_secs(60);
 
 pub struct Daemon {
     pub hub: Arc<hub::Hub>,
@@ -42,11 +47,16 @@ pub struct Daemon {
     pub pool: Arc<pool::Pool>,
     pub brightness: Arc<brightness::Brightness>,
     host_kick: (Mutex<bool>, Condvar),
+    /// Wi-Fi and SSH as last read; None: they changed since
+    network: Mutex<Option<(Instant, mship_host::Network)>>,
 }
 
-/// The power state without timestamps: what decides whether it changed.
+/// The power state without timestamps and the temperature: what decides whether it changed.
 fn power_key(v: &serde_json::Value) -> serde_json::Value {
     let mut k = v.clone();
+    if let Some(g) = k["guard"].as_object_mut() {
+        g.remove("hottest");
+    }
     if let Some(p) = k["participants"].as_object_mut() {
         for e in p.values_mut() {
             if let Some(e) = e.as_object_mut() {
@@ -71,8 +81,9 @@ fn wake_shown(power: &Arc<power::Power>, shown: &Arc<Mutex<String>>, holder: &st
     }
     let (power, shown, d) = (power.clone(), shown.clone(), holder.to_string());
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(2));
         let vm = d.rsplit('/').next().unwrap_or(&d).to_string();
+        power.wake(&vm, mship_core::api::WakeReason::Shown); // its KEY_WAKEUP waits in its keyboard
+        std::thread::sleep(std::time::Duration::from_secs(2));
         if *shown.lock().unwrap() == d && power.guest_screen(&vm) == Some(false) {
             println!("{vm}: still blanked when shown: power key");
             let ctl = std::path::Path::new(&d).join("input.ctl");
@@ -94,12 +105,13 @@ impl Daemon {
         hub.set(Topic::Handles, serde_json::to_value(handles.list()).unwrap_or_default());
         let h = hub.clone();
         let brightness = brightness::Brightness::new();
-        let b = brightness.clone();
+        let (b, light) = (brightness.clone(), brightness.clone());
         let p = power.clone();
         let shown: Arc<Mutex<String>> = Arc::default();
-        let handover = Arc::new(handover::Handover::new(handles.clone(), move |st| {
+        let handover = Arc::new(handover::Handover::new(handles.clone(), move |vm| light.trouble(vm), move |st| {
             b.follow(&st.holders); // the panel's brightness follows the display
             let holder = st.holders.get("display").map_or("host", String::as_str);
+            gesture::follow(holder);
             p.set_panel_holder((holder != "host").then(|| holder.rsplit('/').next().unwrap_or(holder).to_string()));
             wake_shown(&p, &shown, holder);
             h.set(Topic::Handover, serde_json::to_value(st).unwrap_or_default());
@@ -111,35 +123,86 @@ impl Daemon {
         });
         hub.set(Topic::Handover, serde_json::to_value(handover.state()).unwrap_or_default());
         brightness.follow(&handover.holders());
-        Arc::new(Self { hub, guard: Mutex::default(), power, handover, handles, vms, pool, brightness, host_kick: (Mutex::new(false), Condvar::new()) })
+        Arc::new(Self { hub, guard: Mutex::default(), power, handover, handles, vms, pool, brightness, host_kick: (Mutex::new(false), Condvar::new()), network: Mutex::new(None) })
     }
 
-    /// Read host status again now (a setting changed, or someone subscribed).
-    pub fn kick_host(&self) {
+    /// Read host status again now, if someone looks. `network`: Wi-Fi or SSH changed.
+    pub fn kick_host(&self, network: bool) {
+        if network {
+            *self.network.lock().unwrap() = None;
+        }
         *self.host_kick.0.lock().unwrap() = true;
         self.host_kick.1.notify_one();
     }
 
+    /// Read the host status and publish it.
+    pub fn read_host(&self) {
+        let guard = self.guard.lock().unwrap().state.clone();
+        let mut n = self.network.lock().unwrap();
+        let net = match n.as_ref().filter(|(t, _)| t.elapsed() < NETWORK_AGE) {
+            Some((_, net)) => net.clone(),
+            None => {
+                let net = mship_host::network();
+                *n = Some((Instant::now(), net.clone()));
+                net
+            }
+        };
+        drop(n);
+        self.hub.set(Topic::Host, serde_json::to_value(mship_host::host_status(net, Some(&guard))).unwrap_or_default());
+    }
+
     fn host_loop(self: Arc<Self>) {
         loop {
-            let guard = self.guard.lock().unwrap().state.clone();
-            let st = mship_host::host_status(Some(&guard));
-            self.hub.set(Topic::Host, serde_json::to_value(st).unwrap_or_default());
+            if self.hub.wanted(Topic::Host) {
+                self.read_host();
+            }
             if self.hub.wanted(Topic::Cpu) {
                 // the CPU page's detail, only while it is open
+                let guard = self.guard.lock().unwrap().state.clone();
                 self.hub.set(Topic::Cpu, serde_json::to_value(cpu::status(Some(&guard))).unwrap_or_default());
             }
+            let looked_at = self.hub.wanted(Topic::Host) || self.hub.wanted(Topic::Cpu);
             let mut kicked = self.host_kick.0.lock().unwrap();
             if !*kicked {
-                kicked = self.host_kick.1.wait_timeout(kicked, HOST_POLL).unwrap().0;
+                kicked = if looked_at {
+                    self.host_kick.1.wait_timeout(kicked, HOST_POLL).unwrap().0
+                } else {
+                    self.host_kick.1.wait_while(kicked, |k| !*k).unwrap()
+                };
             }
             *kicked = false;
         }
     }
 
+    /// The policy pass: what each part does when something changed.
+    fn pass(&self) {
+        let c = self.handles.refresh();
+        if c.list {
+            // a device service came, went or changed its hardware
+            self.hub.set(Topic::Handles, serde_json::to_value(self.handles.list()).unwrap_or_default());
+        }
+        if c.list || !c.started.is_empty() {
+            // hot: what is assigned to running VMs is lent now (again, from a service that restarted)
+            self.handover.handles_changed(&c.started);
+        }
+        self.vms.tick();
+        self.handover.tick();
+        let running: Vec<String> = self.vms.list().vms.into_iter().filter(|v| v.running).map(|v| v.vm).collect();
+        let mut pids = self.handles.pids();
+        pids.extend(running.iter().filter_map(|v| mship_host::vm::pid(&std::path::Path::new(mship_host::vm::VMS).join(v))));
+        events::watch_pids(pids);
+        self.brightness.tick(running);
+        gesture::follow(self.handover.holders().get("display").map_or("host", String::as_str)); // the setting, or the VM's line
+        let guard = self.guard.lock().unwrap().state.clone();
+        self.power.tick(&guard);
+        self.handover.looked_at(self.power.panel_lit() && self.handover.holders().get("display").is_none_or(|h| h == "host"));
+    }
+
     fn run(self: Arc<Self>) {
         let me = self.clone();
         std::thread::Builder::new().name("api".into()).spawn(move || me.api_loop()).unwrap();
+        let me = self.clone();
+        std::thread::spawn(move || me.vms.finish_removals());
         store::watch(); // updates of the installed VMs
         // boot: the saved charge limit (the battery driver starts at 100 %) and CPU mode (the brightness is the boot
         // splash's: mship-init fades the logo in to it, mship-system splash-in the shell)
@@ -152,35 +215,35 @@ impl Daemon {
             }
         });
         self.power.start();
+        self.handover.clone().watch(); // how far each lent handle got in its VM
         homekey::start(self.handover.clone()); // holding the assist key: home
         powerkey::start(self.handover.clone(), self.hub.clone());
         let me = self.clone();
         std::thread::Builder::new().name("host-status".into()).spawn(move || me.host_loop()).unwrap();
         println!("mothershipd {} running", mship_core::RELEASE);
+        let me = self.clone();
+        events::start(move || me.kick_host(true));
+        // each part when it is due; a kick makes the pass, and the pool after it, due now
+        let (mut guard, mut pass, mut pool) = (Instant::now(), Instant::now(), Instant::now());
         loop {
-            let guard = {
+            let mut kicks = events::wait(guard.min(pass).min(pool));
+            let now = Instant::now();
+            if now >= guard || kicks.policy {
                 let mut g = self.guard.lock().unwrap();
                 if g.tick() {
                     println!("cpu guard: limit {:?} °C, hottest {} °C{}", g.state.limit, g.state.hottest,
                              if g.state.throttled { ", throttling" } else { "" });
+                    kicks.policy = true; // the floors stay under its caps
                 }
-                g.state.clone()
-            };
-            let c = self.handles.refresh();
-            if c.list {
-                // a device service came, went or changed its hardware
-                self.hub.set(Topic::Handles, serde_json::to_value(self.handles.list()).unwrap_or_default());
+                guard = now + g.due(hpower::screen_on());
             }
-            if c.list || !c.started.is_empty() {
-                // hot: what is assigned to running VMs is lent now (again, from a service that restarted)
-                self.handover.handles_changed(&c.started);
+            if now >= pass || kicks.policy {
+                self.pass();
+                pass = now + self.power.due().map_or(PASS, |d| d.min(PASS));
             }
-            self.vms.tick();
-            self.handover.tick();
-            self.brightness.tick(self.vms.list().vms.into_iter().filter(|v| v.running).map(|v| v.vm).collect());
-            self.power.tick(&guard);
-            self.pool.tick(&self.power.state().participants);
-            std::thread::sleep(TICK);
+            if now >= pool || kicks.policy || kicks.memory {
+                pool = now + self.pool.tick(&self.power.state().participants);
+            }
         }
     }
 }

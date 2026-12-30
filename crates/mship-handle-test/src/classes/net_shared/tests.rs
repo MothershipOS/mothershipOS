@@ -19,6 +19,9 @@ enum Fault {
     NoLease,
     NoNat,
     Damaged,
+    DamagedDown,
+    Slow,
+    SlowDown,
     KeepsForwarding,
     RulesLeft,
     TapErrors,
@@ -69,6 +72,10 @@ impl Ctx for Fake {
                 args["seed"] = json!(args["seed"].as_u64().unwrap() ^ 4096);
                 guest_side::run(cmd, &args)
             }
+            "download" if self.fault == Fault::DamagedDown => {
+                args["seed"] = json!(args["seed"].as_u64().unwrap() ^ 4096);
+                guest_side::run(cmd, &args)
+            }
             "pump" => {
                 self.pump_to = Some(args["to"].to_string());
                 guest_side::run(cmd, &args)
@@ -97,11 +104,29 @@ impl Ctx for Fake {
     }
 }
 
-struct FakeNet;
+#[derive(Default)]
+struct FakeNet {
+    /// streams timed so far
+    timed: std::cell::Cell<u32>,
+}
+
+/// what a stream carries here: 16 blocks
+const STREAM: u64 = 1 << 20;
 
 impl Net for FakeNet {
     fn outside(&self) -> Result<Endpoint, String> {
         Endpoint::on("127.0.0.1").map_err(|e| e.to_string())
+    }
+
+    // a stream of a fixed length that took a fixed time: how fast this PC is says nothing about the case
+    fn length(&self) -> Length {
+        Length::Bytes(STREAM)
+    }
+
+    fn took(&self, _: u64) -> u64 {
+        let nth = self.timed.replace(self.timed.get() + 1);
+        let slow = [Fault::Slow, Fault::SlowDown].get(nth as usize) == Some(&STATE.with(|s| s.borrow().0));
+        if slow { 1000 } else { 100 }
     }
 
     fn nat_source(&self) -> String {
@@ -140,7 +165,7 @@ type Run = fn(&mut dyn Ctx, &dyn Net) -> Step<String>;
 
 fn outcome(f: Run, fault: Fault) -> Outcome {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    done(f(&mut Fake::new(fault), &FakeNet))
+    done(f(&mut Fake::new(fault), &FakeNet::default()))
 }
 
 fn green(f: Run) {
@@ -165,7 +190,10 @@ fn token_case() {
 #[test]
 fn transfer_case() {
     green(transfer);
-    red(transfer, Fault::Damaged, "arrived changed");
+    red(transfer, Fault::Damaged, "upload: byte 0 of");
+    red(transfer, Fault::DamagedDown, "download: byte 0 of");
+    red(transfer, Fault::Slow, "upload: 8.4 Mbit/s");
+    red(transfer, Fault::SlowDown, "download: 8.4 Mbit/s");
     red(transfer, Fault::TapErrors, "could not write");
 }
 

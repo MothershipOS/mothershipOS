@@ -1,0 +1,16 @@
+mothershipOS: a custom virtio-input device has the name its config file gives it. crosvm added the device's number
+("mship-touch 0"), so a guest's rules for a device by its name (Android's .idc files, udev) didn't match, and the
+number changes with the order of the devices. The serial name keeps it.
+
+--- a/devices/src/virtio/input/defaults.rs
++++ b/devices/src/virtio/input/defaults.rs
+@@ -164,7 +164,8 @@
+     supported_events: BTreeMap<u16, virtio_input_bitmap>,
+     axis_info: BTreeMap<u16, virtio_input_absinfo>,
+ ) -> VirtioInputConfig {
+-    let name: String = format!("{name} {idx}");
++    // mothershipOS: the name as configured: guests know a device by it
++    let name = name.to_string();
+     let serial_name = format!("{serial_name}-{idx}");
+     if name.len() > 128 {
+         warn!("name: {name} exceeds 128 bytes, will be truncated.");

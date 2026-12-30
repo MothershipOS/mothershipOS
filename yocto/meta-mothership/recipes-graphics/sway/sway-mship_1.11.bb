@@ -15,8 +15,10 @@ python () {
 }
 S = "${UNPACKDIR}/sway-${PV}"
 inherit meson pkgconfig
-EXTRA_OEMESON = "--buildtype=release -Dman-pages=disabled -Dwerror=false -Dsd-bus-provider=libsystemd -Dgdk-pixbuf=enabled -Ddefault-wallpaper=false"
+EXTRA_OEMESON = "--buildtype=release -Dman-pages=disabled -Dwerror=false -Dsd-bus-provider=libsystemd -Dgdk-pixbuf=enabled -Ddefault-wallpaper=false -Dswaybar=false -Dswaynag=false -Dtray=disabled"
 do_install:append() {
+	# the only configuration is mothershipOS's (mship-sway.service); sway's own names a wallpaper and programs no image has
+	rm -r ${D}${sysconfdir}/sway
 	# the name mship-sway.service starts
 	install -d ${D}${prefix}/local/bin
 	ln -sr ${D}${bindir}/sway ${D}${prefix}/local/bin/sway-mship

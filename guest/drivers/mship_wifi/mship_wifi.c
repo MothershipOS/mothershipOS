@@ -18,7 +18,9 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/net.h>
+#include <linux/pm_wakeup.h>
 #include <linux/rtnetlink.h>
+#include <linux/suspend.h>
 #include <linux/vm_sockets.h>
 #include <net/cfg80211.h>
 #include <net/netlink.h>
@@ -137,7 +139,56 @@ static struct {
 	struct work_struct create_work;
 	int create_ifindex;
 	bool attached;			/* some band is attached: data path open */
+	struct wakeup_source *ws;
+	unsigned long ws_last;
 } mw;
+
+/* ------------------------------------------------------------------ system sleep
+ * The guest suspends itself; the host keeps the station associated meanwhile and wakes the VM for its traffic
+ * (mship.wifi, "Asleep"). Here: cfg80211 must not leave the network on the way down (it does without a WoWLAN
+ * configuration), and as on a phone the driver keeps the system up long enough for whoever a frame is for to take a
+ * wakelock of its own. After a resume the same for what the other virtio devices have for the guest. */
+static unsigned int rx_hold_ms = 300;
+module_param(rx_hold_ms, uint, 0644);
+MODULE_PARM_DESC(rx_hold_ms, "the system stays awake this long after a frame for this station");
+static unsigned int resume_hold_ms = 1000;
+module_param(resume_hold_ms, uint, 0644);
+MODULE_PARM_DESC(resume_hold_ms, "the system stays awake this long after a resume");
+
+#ifdef CONFIG_PM
+static const struct wiphy_wowlan_support mw_wowlan = { .flags = WIPHY_WOWLAN_ANY };
+#endif
+
+static int mw_wiphy_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
+{
+	return 0;	/* the host's station stays as it is */
+}
+
+static int mw_wiphy_resume(struct wiphy *wiphy)
+{
+	return 0;	/* what changed meanwhile (disconnected, detached) waits in the socket */
+}
+
+static void mw_rx_awake(const struct sk_buff *skb)
+{
+	unsigned long now = jiffies;
+
+	/* a frame for everybody is no reason, and one event per 1/10 s is enough */
+	if (!mw.ws || skb->pkt_type == PACKET_BROADCAST || skb->pkt_type == PACKET_MULTICAST ||
+	    time_before(now, READ_ONCE(mw.ws_last) + HZ / 10))
+		return;
+	WRITE_ONCE(mw.ws_last, now);
+	__pm_wakeup_event(mw.ws, READ_ONCE(rx_hold_ms));
+}
+
+static int mw_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	if (event == PM_POST_SUSPEND && mw.ws)
+		__pm_wakeup_event(mw.ws, READ_ONCE(resume_hold_ms));
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block mw_pm_notifier = { .notifier_call = mw_pm_event };
 
 /* ------------------------------------------------------------------ message building */
 struct mw_msg {
@@ -842,6 +893,8 @@ static int mw_set_cqm(struct wiphy *wiphy, struct net_device *dev, s32 thold, u3
 }
 
 static const struct cfg80211_ops mw_ops = {
+	.suspend = mw_wiphy_suspend,
+	.resume = mw_wiphy_resume,
 	.scan = mw_scan,
 	.abort_scan = mw_abort_scan,
 	.sched_scan_start = mw_sched_scan_start,
@@ -951,6 +1004,7 @@ static rx_handler_result_t mw_rx(struct sk_buff **pskb)
 	/* the station MAC may differ from the lower device's (randomization) */
 	if (skb->pkt_type == PACKET_OTHERHOST && ether_addr_equal(eth_hdr(skb)->h_dest, nd->upper->dev_addr))
 		skb->pkt_type = PACKET_HOST;
+	mw_rx_awake(skb);
 	return RX_HANDLER_ANOTHER;
 }
 
@@ -1076,6 +1130,12 @@ static int __init mw_init(void)
 	w->n_cipher_suites = ARRAY_SIZE(mw_ciphers);
 	w->regulatory_flags |= REGULATORY_WIPHY_SELF_MANAGED;
 	wiphy_ext_feature_set(w, NL80211_EXT_FEATURE_MFP_OPTIONAL);
+#ifdef CONFIG_PM
+	w->wowlan = &mw_wowlan;
+	w->wowlan_config = kzalloc(sizeof(*w->wowlan_config), GFP_KERNEL);	/* cfg80211 frees it */
+	if (w->wowlan_config)
+		w->wowlan_config->any = true;
+#endif
 	err = wiphy_register(w);
 	if (err) {
 		wiphy_free(w);
@@ -1094,6 +1154,11 @@ static int __init mw_init(void)
 		err = PTR_ERR(mw.thread);
 		goto unreg_notifier;
 	}
+	mw.ws = wakeup_source_register(NULL, "mship_wifi");
+	mw.ws_last = jiffies - HZ;
+	err = register_pm_notifier(&mw_pm_notifier);
+	if (err)
+		pr_warn("mship_wifi: no word of a resume (%d)\n", err);
 	return 0;
 unreg_notifier:
 	unregister_netdevice_notifier(&mw_notifier);
@@ -1105,6 +1170,7 @@ unreg_wiphy:
 
 static void __exit mw_exit(void)
 {
+	unregister_pm_notifier(&mw_pm_notifier);
 	mutex_lock(&mw.send_lock);
 	if (mw.sock)
 		kernel_sock_shutdown(mw.sock, SHUT_RDWR);
@@ -1124,6 +1190,7 @@ static void __exit mw_exit(void)
 		unregister_netdevice(up);
 	}
 	rtnl_unlock();
+	wakeup_source_unregister(mw.ws);
 	wiphy_unregister(mw.wiphy);
 	wiphy_free(mw.wiphy);
 }

@@ -10,9 +10,8 @@ the contract.
 - **Needs work:**
   - On the panel there is no sound and no display power from the guest yet.
   - Sound is a virtio-snd device played on the external display's audio (DisplayPort), not `mship.audio` handles.
-  - The vsock CID comes from `vm.json` instead of being allocated.
-- **Not implemented:** UEFI boot (AAVMF with a persistent variable store); `mship.gnss`, `mship.sensors` and
-  `mship.modem` slots.
+- **Not implemented:** UEFI boot (AAVMF with a persistent variable store); `mship.gnss`, `mship.nfc`, `mship.sensors`
+  and `mship.modem` slots.
 
 **Boot:** the VM's own kernel `boot.kernel` (from its package, [vm-packages.md](../vm-packages.md)), booted directly
 with the disk `boot.disk`. Kernel parameters: `root=/dev/vda1 rootfstype=ext4 rootwait console=hvc0 <boot.params>` (default
@@ -36,7 +35,8 @@ power keys (`mship.keys`) are always there and get input while the VM holds the 
 | video decode | the host's hardware decoder as a V4L2 device through virtio-media |
 | cameras | `mship.camera`: virtio-media devices after the decoder's |
 | network | one virtio-net card (`internet`, `crates/mship-core/src/vmnet.rs`): blank (no carrier) until the VM holds the shared internet (`mship.net-shared`: DHCP, NAT out of the phone's uplink) |
-| vsock | one vsock device; CID from `vm.json` `"cid"` (default 4); `mship.power` on host port 7720 |
+| vsock | one vsock device; the host allocates the CID; `mship.power` on host port 7720 |
+| clock | PL030 real-time clock; with the slot `mship.alarm` a PL031, whose alarm wakes the guest (its kernel needs `CONFIG_RTC_DRV_PL031`) |
 | console | virtio-console `hvc0` (the host keeps it as `serial.log`) |
 
 **History:** 1.0 (2026.1) initial.

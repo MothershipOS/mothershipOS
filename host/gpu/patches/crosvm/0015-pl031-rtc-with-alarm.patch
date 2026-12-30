@@ -1,0 +1,619 @@
+The clock of a guest whose vm.json has the slot mship.alarm (the launcher sets MSHIP_RTC_ALARM) is a PL031 whose alarm
+works; others keep the PL030, which has none ("Not implemented: VM tried to set an RTC alarm"). Linux's rtc-pl031 can wake
+the system, so the guest's alarmtimer (Android's AlarmManager) sets its next alarm there before each suspend. crosvm tells
+mothershipd when that is as it puts the VM to sleep (mship.alarm, mship.power 1.1), raises the interrupt when it is due
+and, if the guest is still parked then, asks for its wake. The interrupt is edge triggered: the irqfd only pulses the line.
+mothershipd's part: crates/mothershipd/src/alarm.rs.
+
+diff --git a/aarch64/src/fdt.rs b/aarch64/src/fdt.rs
+index 7d16a59..59ac284 100644
+--- a/aarch64/src/fdt.rs
++++ b/aarch64/src/fdt.rs
+@@ -24,6 +24,8 @@ use cros_fdt::Result;
+ // This is a Battery related constant
+ use devices::bat::GOLDFISHBAT_MMIO_LEN;
+ use devices::pl030::PL030_AMBA_ID;
++use devices::pl031;
++use devices::pl031::PL031_AMBA_ID;
+ use devices::IommuDevType;
+ use devices::PciAddress;
+ use devices::PciInterruptPin;
+@@ -534,9 +536,9 @@ fn create_pci_nodes(
+ }
+ 
+ fn create_rtc_node(fdt: &mut Fdt) -> Result<()> {
+-    // the kernel driver for pl030 really really wants a clock node
++    // the kernel driver for pl031 really really wants a clock node
+     // associated with an AMBA device or it will fail to probe, so we
+-    // need to make up a clock node to associate with the pl030 rtc
++    // need to make up a clock node to associate with the pl031 rtc
+     // node and an associated handle with a unique phandle value.
+     const CLK_PHANDLE: u32 = 24;
+     let clock_node = fdt.root_mut().subnode_mut("pclk@3M")?;
+@@ -547,11 +549,17 @@ fn create_rtc_node(fdt: &mut Fdt) -> Result<()> {
+ 
+     let rtc_name = format!("rtc@{AARCH64_RTC_ADDR:x}");
+     let reg = [AARCH64_RTC_ADDR, AARCH64_RTC_SIZE];
+-    let irq = [GIC_FDT_IRQ_TYPE_SPI, AARCH64_RTC_IRQ, IRQ_TYPE_LEVEL_HIGH];
++    // edge: the irqfd only pulses the line, and a parked vCPU must find the alarm pending when it runs again
++    let (id, trigger) = if pl031::wanted() {
++        (PL031_AMBA_ID, IRQ_TYPE_EDGE_RISING)
++    } else {
++        (PL030_AMBA_ID, IRQ_TYPE_LEVEL_HIGH)
++    };
++    let irq = [GIC_FDT_IRQ_TYPE_SPI, AARCH64_RTC_IRQ, trigger];
+ 
+     let rtc_node = fdt.root_mut().subnode_mut(&rtc_name)?;
+     rtc_node.set_prop("compatible", "arm,primecell")?;
+-    rtc_node.set_prop("arm,primecell-periphid", PL030_AMBA_ID)?;
++    rtc_node.set_prop("arm,primecell-periphid", id)?;
+     rtc_node.set_prop("reg", &reg)?;
+     rtc_node.set_prop("interrupts", &irq)?;
+     rtc_node.set_prop("clocks", CLK_PHANDLE)?;
+diff --git a/aarch64/src/lib.rs b/aarch64/src/lib.rs
+index c0c0a83..b9614d7 100644
+--- a/aarch64/src/lib.rs
++++ b/aarch64/src/lib.rs
+@@ -1437,13 +1437,22 @@ impl AArch64 {
+         vmwdt_request_tube: Tube,
+     ) -> Result<()> {
+         let rtc_evt = devices::IrqEdgeEvent::new().map_err(Error::CreateEvent)?;
+-        let rtc = devices::pl030::Pl030::new(rtc_evt.try_clone().map_err(Error::CloneEvent)?);
++        let evt = rtc_evt.try_clone().map_err(Error::CloneEvent)?;
++        let (rtc, source): (Arc<Mutex<dyn devices::BusDevice>>, _) = if devices::pl031::wanted() {
++            let rtc = devices::pl031::Pl031::new(evt);
++            let source = IrqEventSource::from_device(&rtc);
++            (Arc::new(Mutex::new(rtc)), source)
++        } else {
++            let rtc = devices::pl030::Pl030::new(evt);
++            let source = IrqEventSource::from_device(&rtc);
++            (Arc::new(Mutex::new(rtc)), source)
++        };
+         irq_chip
+-            .register_edge_irq_event(AARCH64_RTC_IRQ, &rtc_evt, IrqEventSource::from_device(&rtc))
++            .register_edge_irq_event(AARCH64_RTC_IRQ, &rtc_evt, source)
+             .map_err(Error::RegisterIrqfd)?;
+ 
+         bus.insert(
+-            Arc::new(Mutex::new(rtc)),
++            rtc,
+             AARCH64_RTC_ADDR,
+             AARCH64_RTC_SIZE,
+         )
+diff --git a/devices/src/lib.rs b/devices/src/lib.rs
+index ae514f8..b682560 100644
+--- a/devices/src/lib.rs
++++ b/devices/src/lib.rs
+@@ -24,6 +24,7 @@ mod pci;
+ pub use self::pci::MsixStatus;
+ mod pflash;
+ pub mod pl030;
++pub mod pl031;
+ pub mod pmc_virt;
+ mod power;
+ pub mod serial;
+@@ -122,6 +123,7 @@ pub use self::pci::StubPciParameters;
+ pub use self::pflash::Pflash;
+ pub use self::pflash::PflashParameters;
+ pub use self::pl030::Pl030;
++pub use self::pl031::Pl031;
+ pub use self::pmc_virt::VirtualPmc;
+ pub use self::power::hvc::HvcDevicePowerManager;
+ pub use self::power::DevicePowerManager;
+diff --git a/devices/src/pl031.rs b/devices/src/pl031.rs
+new file mode 100644
+index 0000000..5fbd80e
+--- /dev/null
++++ b/devices/src/pl031.rs
+@@ -0,0 +1,457 @@
++// Copyright 2026 mothershipOS
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++//! ARM PL031 real time clock with a working alarm. Linux's rtc-pl031 can wake the system (rtc-pl030 can't), so the
++//! guest's alarmtimer programs its next alarm here before every suspend.
++//!
++//! The time is the host's wall clock plus what the guest set it to. An alarm is kept on CLOCK_BOOTTIME, so a step of
++//! the host's wall clock doesn't move it, and it counts while the phone sleeps. While the guest is parked in PSCI
++//! SYSTEM_SUSPEND no vCPU runs to take the interrupt: mothershipd learns the alarm when the VM goes to sleep
++//! ([`next_alarm_ms`]), wakes the phone and the VM a little early, and is asked again when the alarm is due.
++
++use std::sync::atomic::AtomicBool;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
++use std::sync::Arc;
++use std::time::SystemTime;
++use std::time::UNIX_EPOCH;
++
++use anyhow::Context;
++use base::error;
++use base::warn;
++use base::AsRawDescriptor;
++use base::FromRawDescriptor;
++use base::SafeDescriptor;
++use serde::Deserialize;
++use serde::Serialize;
++use snapshot::AnySnapshot;
++use sync::Mutex;
++use vm_control::DeviceId;
++use vm_control::PlatformDeviceId;
++
++use crate::BusAccessInfo;
++use crate::BusDevice;
++use crate::IrqEdgeEvent;
++use crate::Suspendable;
++
++const RTCDR: u64 = 0x0;
++const RTCMR: u64 = 0x4;
++const RTCLR: u64 = 0x8;
++const RTCCR: u64 = 0xc;
++const RTCIMSC: u64 = 0x10;
++const RTCRIS: u64 = 0x14;
++const RTCMIS: u64 = 0x18;
++const RTCICR: u64 = 0x1c;
++
++pub const PL031_AMBA_ID: u32 = 0x00041031;
++/// PrimeCell and peripheral identification, one byte per register
++const AMBA_ID_OFFSET: u64 = 0xfe0;
++const AMBA_IDS: [u32; 8] = [0x31, 0x10, 0x04, 0x00, 0x0d, 0xf0, 0x05, 0xb1];
++
++const NS: i64 = 1_000_000_000;
++
++/// The launcher sets it for a VM whose vm.json has the slot mship.alarm. Without it the clock stays the PL030 (no
++/// alarm): kernels of older VMs may only have that driver.
++pub fn wanted() -> bool {
++    std::env::var_os("MSHIP_RTC_ALARM").is_some()
++}
++
++/// CLOCK_BOOTTIME (ns) of the alarm that is set; 0: none
++static NEXT_ALARM: AtomicU64 = AtomicU64::new(0);
++/// an alarm fired and the guest hasn't acknowledged it
++static FIRED: AtomicBool = AtomicBool::new(false);
++/// the guest is parked in PSCI SYSTEM_SUSPEND
++static PARKED: AtomicBool = AtomicBool::new(false);
++
++fn boottime_ns() -> i64 {
++    let mut t = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    // SAFETY: the kernel only writes the timespec.
++    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
++    t.tv_sec as i64 * NS + t.tv_nsec as i64
++}
++
++/// When the guest has to run again, in ms of CLOCK_BOOTTIME: its next alarm, or now if one is still unanswered.
++pub fn next_alarm_ms() -> Option<u64> {
++    if FIRED.load(Ordering::SeqCst) {
++        return Some((boottime_ns() / 1_000_000) as u64);
++    }
++    match NEXT_ALARM.load(Ordering::SeqCst) {
++        0 => None,
++        ns => Some(ns / 1_000_000),
++    }
++}
++
++/// The guest was parked in SYSTEM_SUSPEND, or runs again.
++pub fn set_parked(parked: bool) {
++    PARKED.store(parked, Ordering::SeqCst);
++}
++
++/// mothershipOS: a request about this VM to mothershipd, on a thread of its own. The VM is the directory
++/// mothershipOS started it in (MSHIP_VM_DIR); `more`: further JSON members, each with a comma before it.
++pub fn mothershipd(op: &'static str, more: String) {
++    use std::io::Read;
++    use std::io::Write;
++    let Some(vm) = std::env::var_os("MSHIP_VM_DIR").and_then(|d| {
++        std::path::Path::new(&d)
++            .file_name()
++            .map(|n| n.to_string_lossy().into_owned())
++    }) else {
++        return;
++    };
++    std::thread::spawn(move || {
++        let req = format!("{{\"id\":1,\"op\":\"{op}\",\"vm\":\"{vm}\"{more}}}\n");
++        let r = std::os::unix::net::UnixStream::connect("/run/mothership/mothershipd.sock")
++            .and_then(|mut s| {
++                s.write_all(req.as_bytes())?;
++                let mut reply = [0u8; 256];
++                s.read(&mut reply).map(|_| ())
++            });
++        if let Err(e) = r {
++            error!("mothershipd: {} {}: {}", op, vm, e);
++        }
++    });
++}
++
++struct State {
++    irq: IrqEdgeEvent,
++    /// the guest's time minus the host's wall clock, s
++    offset: i64,
++    match_value: u32,
++    load_value: u32,
++    /// the match register was written and hasn't matched since
++    armed: bool,
++    enabled: bool,
++    pending: bool,
++}
++
++impl State {
++    fn now_ns(&self) -> i64 {
++        let wall = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .map_or(0, |d| d.as_nanos() as i64);
++        wall + self.offset * NS
++    }
++
++    /// ns until the alarm that is set.
++    fn left(&self) -> Option<i64> {
++        (self.armed && self.enabled)
++            .then(|| (self.match_value as i64 * NS).saturating_sub(self.now_ns()).max(0))
++    }
++
++    fn raise(&mut self) {
++        FIRED.store(self.pending && self.enabled, Ordering::SeqCst);
++        if self.pending && self.enabled {
++            if let Err(e) = self.irq.trigger() {
++                error!("pl031: alarm interrupt: {}", e);
++            }
++        }
++    }
++}
++
++/// An emulated ARM PL031 RTC
++pub struct Pl031 {
++    state: Arc<Mutex<State>>,
++    timer: Option<Arc<SafeDescriptor>>,
++}
++
++#[derive(Debug, Serialize, Deserialize)]
++struct Pl031Snapshot {
++    offset: i64,
++    match_value: u32,
++    load_value: u32,
++    armed: bool,
++    enabled: bool,
++    pending: bool,
++}
++
++fn boottime_timer() -> std::io::Result<SafeDescriptor> {
++    // SAFETY: takes no pointers; the descriptor is checked and owned below.
++    let fd = unsafe { libc::timerfd_create(libc::CLOCK_BOOTTIME, libc::TFD_CLOEXEC) };
++    if fd < 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    // SAFETY: fd is new and nobody else's.
++    Ok(unsafe { SafeDescriptor::from_raw_descriptor(fd) })
++}
++
++impl Pl031 {
++    pub fn new(irq: IrqEdgeEvent) -> Pl031 {
++        let state = Arc::new(Mutex::new(State {
++            irq,
++            offset: 0,
++            match_value: 0,
++            load_value: 0,
++            armed: false,
++            enabled: false,
++            pending: false,
++        }));
++        let timer = match boottime_timer() {
++            Ok(t) => Some(Arc::new(t)),
++            Err(e) => {
++                error!("pl031: no timer, alarms don't work: {}", e);
++                None
++            }
++        };
++        if let Some(timer) = timer.clone() {
++            let state = state.clone();
++            let r = std::thread::Builder::new()
++                .name("pl031_alarm".into())
++                .spawn(move || Self::alarms(&timer, &state));
++            if let Err(e) = r {
++                error!("pl031: no alarm thread: {}", e);
++            }
++        }
++        Pl031 { state, timer }
++    }
++
++    /// The alarm thread: it lives as long as crosvm.
++    fn alarms(timer: &SafeDescriptor, state: &Mutex<State>) {
++        loop {
++            let mut n = 0u64;
++            // SAFETY: the kernel writes at most the 8 bytes of n.
++            let r = unsafe {
++                libc::read(
++                    timer.as_raw_descriptor(),
++                    &mut n as *mut u64 as *mut libc::c_void,
++                    8,
++                )
++            };
++            if r != 8 {
++                let e = std::io::Error::last_os_error();
++                if e.kind() == std::io::ErrorKind::Interrupted {
++                    continue;
++                }
++                error!("pl031: timer: {}", e);
++                return;
++            }
++            let mut s = state.lock();
++            // set anew or switched off since the timer ran out?
++            let due = NEXT_ALARM.load(Ordering::SeqCst);
++            if due == 0 || due as i64 > boottime_ns() || !s.armed || !s.enabled {
++                continue;
++            }
++            s.armed = false;
++            s.pending = true;
++            NEXT_ALARM.store(0, Ordering::SeqCst);
++            s.raise();
++            drop(s);
++            if PARKED.load(Ordering::SeqCst) {
++                // mothershipd woke it before this; if that went wrong, now
++                mothershipd("vm.wake", ",\"reason\":\"alarm\"".into());
++            }
++        }
++    }
++
++    /// The timer follows the registers.
++    fn set_timer(&self, s: &State) {
++        let at = s.left().map_or(0, |left| (boottime_ns() + left).max(1));
++        NEXT_ALARM.store(at as u64, Ordering::SeqCst);
++        let Some(timer) = self.timer.as_ref() else {
++            return;
++        };
++        let t = libc::itimerspec {
++            it_interval: libc::timespec {
++                tv_sec: 0,
++                tv_nsec: 0,
++            },
++            it_value: libc::timespec {
++                tv_sec: (at / NS) as libc::time_t,
++                tv_nsec: (at % NS) as libc::c_long,
++            },
++        };
++        // SAFETY: the descriptor is a timerfd and the kernel only reads the itimerspec.
++        let r = unsafe {
++            libc::timerfd_settime(
++                timer.as_raw_descriptor(),
++                libc::TFD_TIMER_ABSTIME,
++                &t,
++                std::ptr::null_mut(),
++            )
++        };
++        if r != 0 {
++            error!("pl031: timer: {}", std::io::Error::last_os_error());
++        }
++    }
++}
++
++impl BusDevice for Pl031 {
++    fn device_id(&self) -> DeviceId {
++        PlatformDeviceId::Pl030.into()
++    }
++
++    fn debug_label(&self) -> String {
++        "Pl031".to_owned()
++    }
++
++    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
++        let Ok(data) = <[u8; 4]>::try_from(data) else {
++            warn!("pl031: write of {} bytes", data.len());
++            return;
++        };
++        let v = u32::from_ne_bytes(data);
++        let mut s = self.state.lock();
++        match info.offset {
++            RTCMR => {
++                s.match_value = v;
++                s.armed = true;
++            }
++            RTCLR => {
++                s.load_value = v;
++                s.offset += v as i64 - s.now_ns().div_euclid(NS);
++            }
++            RTCIMSC => {
++                s.enabled = v & 1 != 0;
++                s.raise();
++            }
++            RTCICR => {
++                if v & 1 != 0 {
++                    s.pending = false;
++                    s.raise();
++                }
++            }
++            RTCCR => return, // always on
++            o => {
++                warn!("pl031: write to {:#x}", o);
++                return;
++            }
++        }
++        self.set_timer(&s);
++    }
++
++    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
++        let Ok(data) = <&mut [u8; 4]>::try_from(data) else {
++            warn!("pl031: read of a wrong size");
++            return;
++        };
++        let s = self.state.lock();
++        let v = match info.offset {
++            RTCDR => s.now_ns().div_euclid(NS) as u32,
++            RTCMR => s.match_value,
++            RTCLR => s.load_value,
++            RTCCR => 1,
++            RTCIMSC => s.enabled as u32,
++            RTCRIS => s.pending as u32,
++            RTCMIS => (s.pending && s.enabled) as u32,
++            o if o >= AMBA_ID_OFFSET && o % 4 == 0 => {
++                AMBA_IDS[((o - AMBA_ID_OFFSET) / 4) as usize % AMBA_IDS.len()]
++            }
++            o => {
++                warn!("pl031: read of {:#x}", o);
++                0
++            }
++        };
++        *data = v.to_ne_bytes();
++    }
++}
++
++impl Suspendable for Pl031 {
++    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
++        let s = self.state.lock();
++        AnySnapshot::to_any(Pl031Snapshot {
++            offset: s.offset,
++            match_value: s.match_value,
++            load_value: s.load_value,
++            armed: s.armed,
++            enabled: s.enabled,
++            pending: s.pending,
++        })
++        .context("error serializing Pl031")
++    }
++
++    fn restore(&mut self, data: AnySnapshot) -> anyhow::Result<()> {
++        let d: Pl031Snapshot =
++            AnySnapshot::from_any(data).context("failed to deserialize Pl031")?;
++        let mut s = self.state.lock();
++        s.offset = d.offset;
++        s.match_value = d.match_value;
++        s.load_value = d.load_value;
++        s.armed = d.armed;
++        s.enabled = d.enabled;
++        s.pending = d.pending;
++        self.set_timer(&s);
++        Ok(())
++    }
++
++    fn sleep(&mut self) -> anyhow::Result<()> {
++        Ok(())
++    }
++
++    fn wake(&mut self) -> anyhow::Result<()> {
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::Duration;
++
++    use super::*;
++
++    fn at(offset: u64) -> BusAccessInfo {
++        BusAccessInfo {
++            address: 0x2000 + offset,
++            offset,
++            id: 0,
++        }
++    }
++
++    fn rd(d: &mut Pl031, o: u64) -> u32 {
++        let mut b = [0u8; 4];
++        d.read(at(o), &mut b);
++        u32::from_ne_bytes(b)
++    }
++
++    fn wr(d: &mut Pl031, o: u64, v: u32) {
++        d.write(at(o), &v.to_ne_bytes());
++    }
++
++    // One test: the alarm's state is one per process.
++    #[test]
++    fn alarm() {
++        let irq = IrqEdgeEvent::new().unwrap();
++        let mut d = Pl031::new(irq.try_clone().unwrap());
++        let fired = |t| irq.get_trigger().wait_timeout(t).unwrap() == base::EventWaitResult::Signaled;
++        assert_eq!(rd(&mut d, 0xfe0), 0x31);
++        assert_eq!(rd(&mut d, 0xffc), 0xb1);
++        assert_eq!(next_alarm_ms(), None);
++
++        // the guest sets the clock: the time follows, the host's doesn't matter
++        wr(&mut d, RTCLR, 1_000_000);
++        let now = rd(&mut d, RTCDR);
++        assert!((1_000_000..1_000_003).contains(&now));
++
++        // as Linux sets an alarm: match, clear, enable
++        wr(&mut d, RTCMR, now + 2);
++        assert_eq!(next_alarm_ms(), None); // not enabled
++        wr(&mut d, RTCICR, 1);
++        wr(&mut d, RTCIMSC, 1);
++        let ms = next_alarm_ms().unwrap() as i64 - boottime_ns() / 1_000_000;
++        assert!((900..=2000).contains(&ms), "{ms}");
++        assert!(!fired(Duration::from_millis(500)));
++        assert!(fired(Duration::from_secs(3)));
++        assert!(rd(&mut d, RTCDR) >= now + 2);
++        assert_eq!((rd(&mut d, RTCRIS), rd(&mut d, RTCMIS)), (1, 1));
++        // unanswered: the guest has to run now
++        assert!(next_alarm_ms().unwrap() as i64 <= boottime_ns() / 1_000_000);
++        // answered: quiet, although it is still enabled and the match lies in the past
++        wr(&mut d, RTCICR, 1);
++        assert_eq!((rd(&mut d, RTCRIS), next_alarm_ms()), (0, None));
++        assert!(!fired(Duration::from_millis(200)));
++
++        // an alarm in the past isn't lost
++        let now = rd(&mut d, RTCDR);
++        wr(&mut d, RTCMR, now - 5);
++        assert!(fired(Duration::from_secs(1)));
++        wr(&mut d, RTCICR, 1);
++
++        // set, then switched off
++        wr(&mut d, RTCMR, now + 2);
++        wr(&mut d, RTCIMSC, 0);
++        assert_eq!(next_alarm_ms(), None);
++        assert!(!fired(Duration::from_secs(3)));
++    }
++}
+diff --git a/src/crosvm/sys/linux/vcpu.rs b/src/crosvm/sys/linux/vcpu.rs
+index 4c5af27..0ac417e 100644
+--- a/src/crosvm/sys/linux/vcpu.rs
++++ b/src/crosvm/sys/linux/vcpu.rs
+@@ -226,26 +226,19 @@ fn psci_system_suspend(vcpu: &dyn VcpuArch) -> Result<()> {
+ }
+ 
+ /// mothershipOS: the guest suspended itself, so the host puts the VM to sleep (mothershipd `vm.sleep`: devices
+-/// back to the host, display off, woken by a key, a click or the Wake button, which resumes it). The VM is the
+-/// directory mothershipOS started it in (MSHIP_VM_DIR).
++/// back to the host, display off, woken by a key, its next alarm, traffic or the Wake button, which resumes it).
++/// `alarm_ms`: when the guest must run again (CLOCK_BOOTTIME), as its RTC was told on the way into the suspend.
+ #[cfg(target_arch = "aarch64")]
+ fn mship_vm_sleep() {
+-    let Some(vm) = std::env::var_os("MSHIP_VM_DIR")
+-        .and_then(|d| std::path::Path::new(&d).file_name().map(|n| n.to_string_lossy().into_owned()))
+-    else {
+-        return;
+-    };
+-    thread::spawn(move || {
+-        let req = format!("{{\"id\":1,\"op\":\"vm.sleep\",\"vm\":\"{}\"}}\n", vm);
+-        let r = std::os::unix::net::UnixStream::connect("/run/mothership/mothershipd.sock").and_then(|mut s| {
+-            s.write_all(req.as_bytes())?;
+-            let mut reply = [0u8; 256];
+-            s.read(&mut reply).map(|_| ())
+-        });
+-        if let Err(e) = r {
+-            error!("mothershipd: vm.sleep {}: {}", vm, e);
+-        }
+-    });
++    devices::pl031::set_parked(true);
++    let alarm = devices::pl031::next_alarm_ms();
++    devices::pl031::mothershipd(
++        "vm.sleep",
++        format!(
++            ",\"by_guest\":true,\"alarm_ms\":{}",
++            alarm.map_or("null".to_string(), |ms| ms.to_string())
++        ),
++    );
+ }
+ 
+ fn vcpu_loop(
+@@ -304,7 +297,10 @@ fn vcpu_loop(
+                         VcpuControl::RunState(new_mode) => {
+                             run_mode = new_mode;
+                             match run_mode {
+-                                VmRunMode::Running => {}
++                                VmRunMode::Running => {
++                                    #[cfg(target_arch = "aarch64")]
++                                    devices::pl031::set_parked(false);
++                                }
+                                 VmRunMode::Suspending => {
+                                     if let Err(e) = vcpu.on_suspend() {
+                                         error!(

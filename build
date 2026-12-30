@@ -3,11 +3,13 @@
 # <device>-uboot (u-boot in the hypervisor's place) and <device>-el2 (Linux takes EL2 itself: el2/<soc>-EL2).
 #   ./build                                the targets
 #   ./build nio-uboot                      its images (mothership-images)
-#   ./build nio-uboot linux-mothership     one recipe
+#   ./build nio-uboot mship-boot-image     only the boot image: the kernel's loop (docs/dev-workflow.md)
+#   ./build nio-uboot linux-mothership     any recipe
 #   ./build nio-uboot --shell '<command>'  a command in the build environment
 #   ./build nio-uboot --release            only if every handle passed its tests on the phone with these sources
 #   ./build nio-uboot --ignore-handles modem:0,audio:\*   without these handles (handles.json); warned about
-#   ./build --on <host> nio-uboot ...      on another computer; the images come to out/nio-uboot/. $MSHIP_BUILD_HOST: the default host
+#   ./build --on <host> nio-uboot ...      on another computer; the images come to out/nio-uboot/. $MSHIP_BUILD_HOST: the default host.
+#                                          If it has a build queue (buildslots) and slotctl is here, the build goes through that
 # Needs Docker. MSHIP_YOCTO: where layers, downloads, sstate and build output go (default ~/mothership-yocto).
 set -euo pipefail
 top=$(cd "$(dirname "$0")" && pwd)
@@ -62,25 +64,47 @@ if [ -n "$host" ]; then
 	# the copy waits for a build that runs there: it takes the build's lock
 	code=0; remote 'mkdir -p mothership-yocto/mothershipOS mothership-yocto/logs && flock -n -E 9 mothership-yocto/lock true' || code=$?
 	case $code in 0) ;; 9) echo "waiting for the build that runs on $host" ;; *) exit $code ;; esac
+	# devices/*/docs goes along: the build looks up the evidence audio.json names there
+	skip=(--exclude .git --exclude /target --exclude /out --exclude /downloads --exclude /docs
+		--exclude '/devices/*/kernel-work' --exclude '/devices/*/reports' --exclude '/devices/*/archive' --exclude '/devices/*/unbrick'
+		--exclude '/devices/*/fw-re' --exclude '/devices/*/hardware' --exclude '/devices/*/backups' --exclude '/devices/*/boot/u-boot-src')
+	# what is copied, by name, size and time: a queued build must not get another tree than its own (.slot-source)
+	source=$(rsync -a -n --list-only "${skip[@]}" "$top/" | sha256sum | cut -c1-16)
+	note=$(mktemp -d); trap 'rm -rf "$note"' EXIT
+	echo "$source" > "$note/.slot-source"
 	rsync -a --delete --rsync-path='flock mothership-yocto/lock rsync' -e 'ssh -o ServerAliveInterval=15' \
-		--exclude .git --exclude /target --exclude /out --exclude /downloads --exclude /docs --exclude '/devices/*/docs' \
-		--exclude '/devices/*/kernel-work' --exclude '/devices/*/reports' --exclude '/devices/*/archive' --exclude '/devices/*/unbrick' \
-		--exclude '/devices/*/fw-re' --exclude '/devices/*/hardware' --exclude '/devices/*/backups' --exclude '/devices/*/boot/u-boot-src' \
-		"$top/" "$host:mothership-yocto/mothershipOS/"
-	# detached: it goes on when the connection drops, and leaves its exit code in $done
-	run="$(printf '%q ' env "MSHIP_IGNORE_HANDLES=$ignore" "MSHIP_RELEASE=$release" mothership-yocto/mothershipOS/build "$target" "$@"); echo \$? > $done"
-	pid=$(remote "rm -f $done; setsid bash -c $(printf %q "$run") > $log 2>&1 < /dev/null & echo \$!")
-	trap 'echo; echo "the build goes on, its log is $host:$log"; exit 130' INT
-	from=+1
-	while :; do
-		code=0; remote "tail -n $from -f --pid=$pid $log; exit \$(cat $done || echo 1)" || code=$?
-		[ $code = 255 ] || break
-		echo "lost the connection to $host, trying again" >&2; from=3; sleep 10
-	done
-	case "$code $* " in "0 "*" mothership-images "* | "0 mothership-images ") ;; *) exit $code ;; esac
-	mkdir -p "$top/out/$target"
-	rsync -a --delete "$host:mothership-yocto/build/tmp/deploy/images/$device/mothership-$target/" "$top/out/$target/"
-	echo "out/$target: $(ls -m "$top/out/$target")"
+		"${skip[@]}" "$top/" "$note/" "$host:mothership-yocto/mothershipOS/"
+	images=mothership-yocto/build/tmp/deploy/images/$device
+	if [ "$1" != --shell ] && command -v slotctl >/dev/null && remote 'test -f buildslots/jobs/yocto-mothership.yaml'; then
+		# the queue doesn't make the build's own image: nothing to do unless yocto/docker changed
+		remote 'docker build -q -t mothership-yocto:24.04 mothership-yocto/mothershipOS/yocto/docker' >/dev/null
+		trap 'echo; echo "the build goes on: slotctl status, slotctl log <id> -f, slotctl cancel <id>"; exit 130' INT
+		slotctl run yocto-mothership -f -e "TARGET=$target" -e "SOURCE=$source" -e "RECIPE=$*" -e "MSHIP_IGNORE_HANDLES=$ignore" \
+			-e "MSHIP_RELEASE=$release" 2> >(tee "$note/id" >&2)
+		id=$(sed -nE '1s/^build ([0-9]+) .*/\1/p' "$note/id")
+		# its own copy: the next build may write to the build directory already
+		case " $* " in *" mothership-images "*) images=buildslots/data/builds/$id/artifacts/build/tmp/deploy/images/$device ;; esac
+	else
+		# detached: it goes on when the connection drops, and leaves its exit code in $done
+		run="$(printf '%q ' env "MSHIP_IGNORE_HANDLES=$ignore" "MSHIP_RELEASE=$release" mothership-yocto/mothershipOS/build "$target" "$@"); echo \$? > $done"
+		pid=$(remote "rm -f $done; setsid bash -c $(printf %q "$run") > $log 2>&1 < /dev/null & echo \$!")
+		trap 'echo; echo "the build goes on, its log is $host:$log"; exit 130' INT
+		from=+1
+		while :; do
+			code=0; remote "tail -n $from -f --pid=$pid $log; exit \$(cat $done || echo 1)" || code=$?
+			[ $code = 255 ] || break
+			echo "lost the connection to $host, trying again" >&2; from=3; sleep 10
+		done
+		[ $code = 0 ] || exit $code
+	fi
+	images=$host:$images
+	case " $* " in
+	*" mothership-images "*) out=$target from=$images/mothership-$target/ ;;
+	*" mship-boot-image "*) out=$target-boot from="$images/boot.$([ $boot = el2 ] && echo img || echo itb)*" ;;
+	*) exit ;; esac
+	mkdir -p "$top/out/$out"
+	rsync -a --delete "$from" "$top/out/$out/"
+	echo "out/$out: $(ls -m "$top/out/$out")"
 	exit
 fi
 
@@ -119,7 +143,9 @@ if [ "$1" = --shell ]; then cmd=$2; else cmd="bitbake $(printf '%q ' "$@")"; fi
 # the images need every handle: say so now, not after hours (mothership-images checks it again, against what was built)
 case " $* " in *" mothership-images "*) cmd="python3 -B /mothershipOS/yocto/meta-mothership/lib/mothership/handles.py check /mothershipOS $device && $cmd" ;; esac
 # BitBake runs its tasks without network in a namespace of their own: Docker's seccomp profile forbids making one
+caches=(); for c in ccache sstate downloads; do # on the farm they lie with buildslots' other caches
+	[ ! -d "$HOME/buildslots/data/cache/yocto-$c" ] || caches+=(-v "$HOME/buildslots/data/cache/yocto-$c:/work/$c"); done
 exec docker run --rm --init --name "mship-yocto-$$" -u "$(id -u):$(id -g)" --security-opt seccomp=unconfined \
-	-v "$top:/mothershipOS:ro" -v "$work:/work" -e HOME=/work/home -e MACHINE="$device" -e MSHIP_BOOT="$boot" \
+	-v "$top:/mothershipOS:ro" -v "$work:/work" "${caches[@]}" -e HOME=/work/home -e MACHINE="$device" -e MSHIP_BOOT="$boot" \
 	-e MSHIP_IGNORE_HANDLES="$ignore" -e MSHIP_RELEASE="$release" -e BB_ENV_PASSTHROUGH_ADDITIONS="MACHINE MSHIP_BOOT MSHIP_IGNORE_HANDLES MSHIP_RELEASE" \
 	mothership-yocto:24.04 bash -c "mkdir -p /work/home; cd /work/layers/openembedded-core && . ./oe-init-build-env /work/build /work/layers/bitbake >/dev/null && $cmd"

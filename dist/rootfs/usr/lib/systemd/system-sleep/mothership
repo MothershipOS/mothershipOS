@@ -5,7 +5,7 @@
 import os, socket, sys
 
 SERVICES = [
-    # Wi-Fi: no VM band attached while suspending (ath11k cannot suspend with frames queued on a band interface)
+    # Wi-Fi: a connected VM's band stays associated and wakes the phone for its traffic; without one the radio goes off
     "/run/mothership/wifi-bridge.sock",
     # sensors: no stream while suspending (the DSP's sensor process calls the frozen file server and crashes)
     "/run/mothership/sensors.sock",

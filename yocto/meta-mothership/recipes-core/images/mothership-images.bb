@@ -9,23 +9,23 @@ inherit deploy nopackages mothership-port
 # the target ./build was given; each has its own folder, and making one leaves the other's in place
 MSHIP_TARGET = "${MACHINE}-${MSHIP_BOOT}"
 SSTATE_MANFILEPREFIX .= "-${MSHIP_BOOT}"
-do_compile[depends] += "mothership-system:do_image_complete mothership-port:do_deploy mship-boot-image:do_deploy virtual/kernel:do_shared_workdir zstd-native:do_populate_sysroot"
+do_compile[depends] += "mothership-system:do_image_complete mothership-port:do_deploy mship-boot-image:do_deploy virtual/kernel:do_shared_workdir zstd-native:do_populate_sysroot qemu-native:do_populate_sysroot"
 S = "${UNPACKDIR}"
 B = "${WORKDIR}/build"
-SRC_URI = "file://dt-core.txt file://not-in-images.json file://${MOTHERSHIP_DIR}/crates/mship-core/src/programs.rs;subdir=src"
+SRC_URI = "file://dt-core.txt file://${MOTHERSHIP_DIR}/crates/mship-core/src/programs.rs;subdir=src"
 
 python () {
     port = d.getVar('PORT_DIR')
     if not port:
         raise bb.parse.SkipRecipe("MACHINE has no mothershipOS port")
     d.setVar('STAMPS', port_stamp(d, 'boot') + ' ' + port_stamp(d, 'system'))
-    d.appendVarFlag('do_compile', 'file-checksums', ' '.join(' %s:%s' % (port_file(d, f), os.path.exists(port_file(d, f))) for f in ('port.json', 'handles.json', 'handle-results.json', 'yocto/known-gaps.json')) + ' ${MOTHERSHIP_DIR}/handles.json:True')
+    d.appendVarFlag('do_compile', 'file-checksums', ' '.join(' %s:%s' % (port_file(d, f), os.path.exists(port_file(d, f))) for f in ('port.json', 'handles.json', 'handle-results.json', 'yocto/known-gaps.json')) + ' ${MOTHERSHIP_DIR}/handles.json:True ${MOTHERSHIP_DIR}/host-layout.json:True ${MOTHERSHIP_DIR}/crates/mship-system/src/device.conf.example:True')
 }
 
 do_compile[cleandirs] = "${B}"
 python do_compile() {
     import hashlib, json, shutil, subprocess
-    T, H = mothership.tree, mothership.handles
+    T, H, screen = mothership.tree, mothership.handles, mothership.screen
     b, m, deploy = d.getVar('B'), d.getVar('MACHINE'), d.getVar('DEPLOY_DIR_IMAGE')
     for name, f, z in (('system', 'mothership-system-%s.rootfs.tar.zst' % m, '--zstd'), ('port', 'mothership-port-%s.tar.gz' % m, '-z'), ('initramfs', 'mothership-initramfs-%s.tar.gz' % m, '-z')):
         os.makedirs(b + '/' + name)
@@ -43,8 +43,7 @@ python do_compile() {
     ours = set(os.listdir(units)) if os.path.isdir(units) else set()
     dt, stale_dt = T.device_tree(nodes, modules, core, gaps.get('devices', {}))
     fw, stale_fw = T.firmware(nodes, tree, initramfs, gaps.get('firmware', {}))
-    with open(d.getVar('UNPACKDIR') + '/not-in-images.json') as f:
-        without = json.load(f)
+    fw += T.firmware_kept(tree, initramfs)
     with open(d.getVar('UNPACKDIR') + '/src' + d.getVar('MOTHERSHIP_DIR') + '/crates/mship-core/src/programs.rs') as f:
         programs = f.read()
     required = H.load(d.getVar('MOTHERSHIP_DIR') + '/handles.json')
@@ -52,32 +51,42 @@ python do_compile() {
     provided.pop('_doc', None)
     answers = T.port_answers(tree, {r.get('hardware') for r in required.values()})
     hardware = {} if answers else json.loads(tree.read('/etc/mothership/device.json')).get('hardware', {})
-    known = gaps.get('handles', {})
+    known = H.known(required, hardware)
     ignore = H.names(d.getVar('MSHIP_IGNORE_HANDLES'))
     gone = H.missing(required, provided, hardware, lambda n: tree.exists('/etc/mothership/' + n))
     on = [T.strings(p.get('compatible', b'')) for _, p in T.enabled(nodes)]
     for h, why in H.unproven({h: p for h, p in provided.items() if h not in gone}, on, modules, core).items():
         gone[h] = why
     have = [h for h in required if h not in gone]
-    stale_handles = [h for h in H.stale(known, gone) if h in required]
-    gone, without_handles = H.split({h: known.get(h, why) for h, why in gone.items()}, ignore + list(known))
+    gone, without_handles = H.split(gone, ignore + list(known))
     results = json.loads(port_read(d, 'handle-results.json')) if os.path.exists(d.getVar('PORT_DIR') + '/handle-results.json') else {}
     unsure, unsure_ignored = H.split(H.untested(required, have, results, dict(zip(('boot', 'system'), d.getVar('STAMPS').split()))), ignore)
     release = d.getVar('MSHIP_RELEASE') == '1'
     with open(b + '/ignored-handles.json', 'w') as f:
         json.dump({'missing': without_handles, 'untested': {**unsure, **unsure_ignored}}, f)
+    with open(d.getVar('MOTHERSHIP_DIR') + '/host-layout.json') as f:
+        layout = json.load(f)
+    with open(d.getVar('MOTHERSHIP_DIR') + '/crates/mship-system/src/device.conf.example') as f:
+        device_conf = f.read()
     found = {
+        "layout": T.port_layout(T.Tree(b + '/system'), T.Tree(b + '/port'), layout),
         "the port's answers": answers,
-        "handles": H.mistakes(required, provided, ignore, known) + ["%s: %s" % x for x in gone.items()],
+        "handles": H.mistakes(required, provided, ignore) + ["%s: %s" % x for x in gone.items()],
         "handles tested on the phone": ["%s: %s" % x for x in unsure.items()] if release else [],
-        "programs": T.started_by_us(tree, programs, without, hardware),
+        "speaker protection": mothership.protection.mistakes(d.getVar('MOTHERSHIP_DIR'), os.path.basename(d.getVar('PORT_DIR')), provided),
+        "programs": T.started_by_us(tree, programs, hardware),
         "libraries": T.libraries(tree),
         "services": T.units(tree, lambda u: u in ours or u.startswith(('mship', 'mothership', 'var-lib-mothership'))),
         "scripts": T.scripts(tree, '/usr/local/lib/mothership'),
+        "the session": screen.session(tree, device_conf, screen.run_sway(b + '/system')),
+        "icons": screen.icons(tree),
+        "letters": screen.glyphs(tree, d.getVar('MOTHERSHIP_DIR') + '/crates'),
+        "camera plugins": T.camera_plugins(tree),
+        "camera tuning": T.camera_tuning(tree),
         "kernel modules": T.module_names(tree, modules),
         "devices without a driver": dt,
         "firmware": fw,
-        "known-gaps.json": ["%s: no longer missing, take it off the list" % x for x in stale_dt + stale_fw + stale_handles],
+        "known-gaps.json": ["%s: no longer missing, take it off the list" % x for x in stale_dt + stale_fw],
     }
     report = "".join("%s: %s\n%s" % (k, "ok" if not v else "%d missing" % len(v), "".join("  - %s\n" % x for x in v)) for k, v in found.items())
     if unsure or unsure_ignored:
@@ -93,7 +102,7 @@ python do_compile() {
 
     images = {'boot': 'boot.img' if d.getVar('MSHIP_BOOT') == 'el2' else 'boot.itb',
               'system': 'mothership-system-%s.rootfs.erofs-lz4hc' % m, 'port': 'mothership-port-%s.erofs' % m}
-    flash = {'machine': m, 'target': d.getVar('MSHIP_TARGET'), 'name': port_json(d)['name'], 'release': d.getVar('DISTRO_VERSION'), 'images': {}, 'without': without_handles, 'untested': {**unsure, **unsure_ignored}, 'for_release': release}
+    flash = {'machine': m, 'target': d.getVar('MSHIP_TARGET'), 'name': port_json(d)['name'], 'release': d.getVar('DISTRO_VERSION'), 'stamps': dict(zip(('boot', 'system'), d.getVar('STAMPS').split())), 'images': {}, 'without': without_handles, 'untested': {**unsure, **unsure_ignored}, 'for_release': release}
     for k, f in images.items():
         p = os.path.realpath(deploy + '/' + f)
         with open(p, 'rb') as i:
@@ -105,16 +114,22 @@ python do_compile() {
         json.dump(flash, f, indent=2)
 }
 # every build, also when nothing had to be made again
-python do_warn_handles() {
+python do_report() {
     import json
     with open(d.getVar('B') + '/ignored-handles.json') as f:
         left = json.load(f)
     for k, what in (('missing', "are missing and ignored; VMs don't get them"), ('untested', "aren't shown to work")):
         if left[k]:
             bb.warn("%s: %d handles %s:\n%s" % (d.getVar('MACHINE'), len(left[k]), what, mothership.handles.say(left[k])))
+    with open(d.getVar('B') + '/flash.json') as f:
+        system = json.load(f)['images']['system']['sha256']
+    others = mothership.tree.same_system(d.getVar('TOPDIR') + '/mothership-system.json', mothership.handles.shared_sources(d.getVar('MOTHERSHIP_DIR')), d.getVar('MACHINE'), system)
+    if others:
+        bb.fatal("system.erofs of %s is not the one of %s, made of the same sources: something of a phone got into the system. The two images:\n%s"
+                 % (d.getVar('MACHINE'), ', '.join(others), '\n'.join('  %s/mothership-%s-*/system.erofs' % (os.path.join(d.getVar('TMPDIR'), 'deploy/images', m), m) for m in others + [d.getVar('MACHINE')])))
 }
-do_warn_handles[nostamp] = "1"
-addtask warn_handles after do_compile before do_build
+do_report[nostamp] = "1"
+addtask report after do_compile before do_build
 do_install[noexec] = "1"
 do_deploy() {
 	install -d ${DEPLOYDIR}/mothership-${MSHIP_TARGET}

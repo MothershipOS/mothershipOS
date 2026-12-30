@@ -25,7 +25,7 @@ modpost resolves every symbol from the built-in kernel.
 ## Install (PixelOS)
 Copy `virtio-media.ko` into the VM's `pkg/` dir (same place as `mship_wifi.ko`);
 `cargo xtask android-initrd` injects it into the guest first-stage ramdisk when present.
-Host side: mothershipOS's media-enabled crosvm (`cargo xtask gpu`, `--features …,media`) +
+Host side: mothershipOS's media-enabled crosvm (`host/gpu`, `--features …,media`) +
 `--v4l2-proxy=/dev/<venus-decoder>` from the launcher.
 
 ## Changes from upstream

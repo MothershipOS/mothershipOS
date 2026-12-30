@@ -12,7 +12,7 @@
 //! Cameras are found with libcamera (`cam -l`), in its order; those the software ISP cannot process (the mono depth
 //! sensor) are left out. Names follow the facing: back, back 2, front, front 2. Configuration (optional):
 //! /etc/mothership/camera.json `{"cameras": {"<libcamera id>": {"name": "back ultrawide", "width": 1280,
-//! "height": 720}}}`.
+//! "height": 720, "max_fps": 30}}}` (max_fps: of a sensor whose binned mode is no faster).
 //!
 //! Nodes: /run/mothership/camera/<vm>/<n>-<name> -> /dev/videoN, for VMs whose manifest has a `camera` slot (the
 //! launcher proxies them in that order). Control: datagrams on /run/mothership/camera.sock, one reply each:
@@ -34,13 +34,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, publish_handles};
 use serde_json::{Value, json};
 
 const CONF: &str = "/etc/mothership/camera.json";
 const CTL: &str = "/run/mothership/camera.sock";
 const NODES: &str = "/run/mothership/camera";
+/// the nodes there are ({vm: {camera: [capture, source, largest width, height]}}): they outlive this service, and a
+/// running VM has them open, so its next start goes on with them
+const KEPT: &str = "/run/mothership/camera-nodes.json";
 const VMS: &str = "/var/lib/mothership/vms";
 const VCAM_CTL: &str = "/dev/mship-vcam";
 const REASONS: &[&str] = &["user", "screen", "stop", "revoked", "gone"];
@@ -52,6 +55,11 @@ const PIPE_SIZE: libc::c_int = 1 << 20;
 
 /// <linux/videodev2.h>, <linux/mship-vcam.h> (arm64 sizes)
 mod v4l2 {
+    pub const VIDIOC_G_FMT: libc::c_ulong = 0xc0d0_5604; // _IOWR('V', 4, struct v4l2_format: 208)
+    pub const VIDIOC_S_FMT: libc::c_ulong = 0xc0d0_5605;
+    pub const VIDIOC_G_PARM: libc::c_ulong = 0xc0cc_5615; // struct v4l2_streamparm: 204
+    pub const VIDIOC_G_CTRL: libc::c_ulong = 0xc008_561b; // _IOWR('V', 27, struct v4l2_control: 8)
+    pub const VIDIOC_QUERYCTRL: libc::c_ulong = 0xc044_5624; // _IOWR('V', 36, struct v4l2_queryctrl: 68)
     pub const VIDIOC_S_CTRL: libc::c_ulong = 0xc008_561c; // _IOWR('V', 28, struct v4l2_control: 8)
     pub const VIDIOC_S_EXT_CTRLS: libc::c_ulong = 0xc020_5648; // _IOWR('V', 72, struct v4l2_ext_controls: 32)
     pub const VIDIOC_SUBDEV_ENUM_MBUS_CODE: libc::c_ulong = 0xc030_5602; // _IOWR('V', 2, 48)
@@ -260,6 +268,55 @@ fn set_ctrl(fd: RawFd, id: u32, value: i32) -> bool {
     ioctl(fd, v4l2::VIDIOC_S_CTRL, c.as_mut_ptr().cast()).is_ok()
 }
 
+/// An integer control's value and its maximum now.
+fn ctrl(fd: RawFd, id: u32) -> Option<(i32, i32)> {
+    let mut c: [u32; 2] = [id, 0];
+    ioctl(fd, v4l2::VIDIOC_G_CTRL, c.as_mut_ptr().cast()).ok()?;
+    // id, type, name (32 bytes), minimum, maximum, step, default, flags, reserved
+    let mut q = [0u32; 17];
+    q[0] = id;
+    ioctl(fd, v4l2::VIDIOC_QUERYCTRL, q.as_mut_ptr().cast()).ok()?;
+    Some((c[1] as i32, q[11] as i32))
+}
+
+/// How a running camera exposes: exposure (lines) and analogue gain (the sensor's codes), with the most it can do. A
+/// black picture at the most there is means no light; a black one below it that the exposure isn't driven.
+fn light(c: &Cam, ae: Option<&RawAe>) -> Option<Value> {
+    let (exposure, gain) = match ae {
+        Some(a) => ((a.exposure, RawAe::EXPOSURE.1), (a.gain, RawAe::GAIN.1)),
+        None => {
+            let f = File::open(sensor_subdev(&c.id)?).ok()?;
+            (ctrl(f.as_raw_fd(), v4l2::CID_EXPOSURE)?, ctrl(f.as_raw_fd(), v4l2::CID_ANALOGUE_GAIN)?)
+        }
+    };
+    Some(json!({"exposure": exposure.0, "exposure_max": exposure.1, "gain": gain.0, "gain_max": gain.1}))
+}
+
+/// Set a capture node's frame size; its pixel format stays.
+fn set_size(fd: RawFd, width: u32, height: u32) -> std::io::Result<()> {
+    // struct v4l2_format: type, then (from 8) width, height, pixelformat, field, bytesperline, sizeimage
+    let mut f = [0u8; 208];
+    f[0..4].copy_from_slice(&1u32.to_ne_bytes()); // V4L2_BUF_TYPE_VIDEO_CAPTURE
+    ioctl(fd, v4l2::VIDIOC_G_FMT, f.as_mut_ptr())?;
+    f[8..12].copy_from_slice(&width.to_ne_bytes());
+    f[12..16].copy_from_slice(&height.to_ne_bytes());
+    f[24..32].fill(0);
+    ioctl(fd, v4l2::VIDIOC_S_FMT, f.as_mut_ptr()).map(|_| ())
+}
+
+/// The size and rate a capture node is in.
+fn mode_of(fd: RawFd) -> std::io::Result<Mode> {
+    let mut f = [0u8; 208];
+    f[0..4].copy_from_slice(&1u32.to_ne_bytes()); // V4L2_BUF_TYPE_VIDEO_CAPTURE
+    ioctl(fd, v4l2::VIDIOC_G_FMT, f.as_mut_ptr())?;
+    // struct v4l2_streamparm: type, then capability, capturemode, timeperframe (numerator, denominator)
+    let mut p = [0u8; 204];
+    p[0..4].copy_from_slice(&1u32.to_ne_bytes());
+    ioctl(fd, v4l2::VIDIOC_G_PARM, p.as_mut_ptr())?;
+    let word = |b: &[u8], o: usize| u32::from_ne_bytes(b[o..o + 4].try_into().unwrap());
+    Ok(Mode { width: word(&f, 8), height: word(&f, 12), fps: (word(&p, 16) / word(&p, 12).max(1)).max(1) })
+}
+
 /// Set a string control (VIDIOC_S_EXT_CTRLS with one control).
 fn set_string_ctrl(fd: RawFd, id: u32, value: &str) -> std::io::Result<()> {
     let mut text = value.as_bytes().to_vec();
@@ -321,9 +378,10 @@ fn modes_for(max: (u32, u32), sensor: &[(u32, u32)]) -> Vec<Mode> {
     let rate = |w: u32, h: u32| (270_000_000 / ((w as u64) * (h as u64)).max(1)).clamp(1, 30) as u32;
     // the full size with whole 64-pixel groups per line: libcamera's frame lines are padded to 256 bytes, and the
     // camera's source node takes frames of exactly the width's line (4600 -> 4608 bytes too many: QBUF fails)
-    // (the height follows, so the aspect ratio stays)
+    // (the height follows, so the aspect ratio stays; in whole groups of 8 lines: the GPU takes a plane only with a
+    // multiple of 4 lines, and NV12's chroma has half of them)
     let w = max.0 & !63;
-    let max = (w, ((max.1 as u64 * w as u64 / max.0.max(1) as u64) as u32) & !1);
+    let max = (w, ((max.1 as u64 * w as u64 / max.0.max(1) as u64) as u32) & !7);
     let mut sizes = vec![max];
     for s in [(3840, 2880), (3840, 2160), (2560, 1920), (1920, 1440), (1920, 1080), (1280, 960), (1280, 720), (640, 480)] {
         if s.0 <= max.0 && s.1 <= max.1 && s != max {
@@ -373,8 +431,28 @@ fn max_size(id: &str) -> Option<(u32, u32)> {
     Some((w.parse().ok()?, h.parse().ok()?))
 }
 
+/// Which of the camera's frames the reader gets: libcamera's simple pipeline runs a sensor mode at its own rate, so a
+/// binned mode also gives 60 when 30 were asked for.
+#[derive(Default)]
+struct Pace(Option<Instant>);
+
+impl Pace {
+    fn takes(&mut self, now: Instant, fps: u32) -> bool {
+        let period = Duration::from_secs(1) / fps.max(1);
+        let due = self.0.unwrap_or(now);
+        // frames don't come evenly
+        if now + period / 4 < due {
+            return false;
+        }
+        self.0 = Some((due + period).max(now));
+        true
+    }
+}
+
 /// One VM's view of one camera: the mship-vcam camera we write.
 struct Node {
+    /// its camera's name
+    name: String,
     /// its capture node (the VM's) and source node (the camera pipeline's)
     nr: i32,
     src_nr: i32,
@@ -382,6 +460,7 @@ struct Node {
     fd: Option<OwnedFd>,
     /// the mode the guest chose (the writer follows): width, height, frames per second
     mode: Mode,
+    pace: Pace,
     /// a reader in the guest streams
     streaming: bool,
     /// what the guest wants from the lens and the light (the node's focus and flash controls)
@@ -410,12 +489,22 @@ struct Changes {
     light: bool,
 }
 
+/// The nodes an earlier run of this service left for a VM's camera, if they are still that and large enough.
+fn kept(saved: &Value, vm: &str, camera: &str, max: (u32, u32), sys: &Path) -> Option<(i32, i32)> {
+    let k: [u32; 4] = serde_json::from_value(saved[vm][camera].clone()).ok()?;
+    let is = |nr: u32, name: String| std::fs::read_to_string(sys.join(format!("video{nr}/name"))).is_ok_and(|n| n.trim_end() == name);
+    // the kernel cuts a card name to 31 characters
+    let label: String = format!("{camera} camera").chars().take(31).collect();
+    (is(k[0], label.clone()) && is(k[1], format!("{label} (source)")) && k[2] >= max.0 && k[3] >= max.1).then_some((k[0] as i32, k[1] as i32))
+}
+
 impl Node {
-    fn new(label: &str, cam: &Cam) -> std::io::Result<Self> {
+    /// `old`: a camera there is already, with the state its reader left it in.
+    fn new(label: &str, cam: &Cam, old: Option<(i32, i32)>) -> std::io::Result<Self> {
         let (facing, rotation) = (cam.facing, cam.rotation);
         let Mode { width, height, .. } = cam.default;
-        let max = cam.modes.iter().fold((width, height), |m, x| (m.0.max(x.width), m.1.max(x.height)));
-        let (nr, src_nr) = vcam_add(label, max.0, max.1)?;
+        let max = cam.max();
+        let (nr, src_nr) = old.map_or_else(|| vcam_add(label, max.0, max.1), Ok)?;
         // non-blocking: VIDIOC_DQEVENT must not wait
         let open = || {
             std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(format!("/dev/video{nr}"))
@@ -450,6 +539,12 @@ impl Node {
         if let Err(e) = set_string_ctrl(fd.as_raw_fd(), v4l2::CID_MODES, &list) {
             log(format!("video{nr}: modes: {e}"));
         } else {
+            // the one it starts in (the kernel's own choice is the size nearest to 640x480)
+            if old.is_none()
+                && let Err(e) = set_size(fd.as_raw_fd(), width, height)
+            {
+                log(format!("video{nr}: {width}x{height}: {e}"));
+            }
             let mut sub = [0u8; 32];
             sub[0..4].copy_from_slice(&v4l2::EVENT_MODE.to_ne_bytes());
             ioctl(fd.as_raw_fd(), v4l2::VIDIOC_SUBSCRIBE_EVENT, sub.as_mut_ptr())?;
@@ -462,9 +557,16 @@ impl Node {
             let mut sub = [0u8; 32];
             sub[0..4].copy_from_slice(&ty.to_ne_bytes());
             sub[4..8].copy_from_slice(&id.to_ne_bytes());
+            if id == v4l2::CID_FOCUS_AUTO || id == v4l2::CID_FLASH_LED_MODE {
+                sub[8..12].copy_from_slice(&1u32.to_ne_bytes()); // SEND_INITIAL: what the guest wants already
+            }
             let _ = ioctl(fd.as_raw_fd(), v4l2::VIDIOC_SUBSCRIBE_EVENT, sub.as_mut_ptr());
         }
-        Ok(Self { nr, src_nr, fd: Some(fd), mode: cam.default, streaming: false, focus: af::Want::Continuous, triggers: 0,
+        let mode = old.and_then(|_| mode_of(fd.as_raw_fd()).ok()).unwrap_or(cam.default);
+        if old.is_some() {
+            set_ctrl(fd.as_raw_fd(), v4l2::CID_AUTO_FOCUS_STATUS, 0);
+        }
+        Ok(Self { name: cam.name.clone(), nr, src_nr, fd: Some(fd), mode, pace: Pace::default(), streaming: false, focus: af::Want::Continuous, triggers: 0,
                   light: false, af_status: 0, claim, raw: cam.raw.is_some(), black: false, exports: HashMap::new() })
     }
 
@@ -551,6 +653,7 @@ impl Node {
                     let m = Mode { width: word(&ev, 0), height: word(&ev, 1), fps: word(&ev, 2).max(1) };
                     if m.width > 0 && m.height > 0 && m != self.mode {
                         self.mode = m;
+                        self.pace = Pace::default();
                         c.mode = true;
                     }
                 }
@@ -631,6 +734,13 @@ struct Cam {
     raw: Option<RawSensor>,
     /// the sensor's mounting rotation in degrees (the device tree's `rotation`, as libcamera reports it)
     rotation: u32,
+}
+
+impl Cam {
+    /// The largest width and height of its modes.
+    fn max(&self) -> (u32, u32) {
+        self.modes.iter().fold((self.default.width, self.default.height), |m, x| (m.0.max(x.width), m.1.max(x.height)))
+    }
 }
 
 /// A raw-only mono camera (RAW10 packed frames from libcamera): its size and sensor subdev (exposure, gain).
@@ -759,6 +869,10 @@ fn discover(conf: &Value) -> Vec<Cam> {
             None => {
                 let default = Mode { width: w, height: h, fps: FPS };
                 let mut modes = max_size(id).map(|m| modes_for(m, &sensor_sizes(id))).unwrap_or_default();
+                // a binned mode isn't faster on every sensor, and the driver doesn't say
+                if let Some(max) = c["max_fps"].as_u64() {
+                    modes.retain(|m| u64::from(m.fps) <= max);
+                }
                 if !modes.contains(&default) {
                     modes.push(default);
                 }
@@ -772,6 +886,16 @@ fn discover(conf: &Value) -> Vec<Cam> {
         cams.push(Cam { id: id.into(), name, width: w, height: h, lens, facing, rotation, modes, default, lights, ranger, raw });
     }
     cams
+}
+
+/// The handle's caps (mship.camera-1.md): each camera's name, facing and size, the largest a VM can have from it.
+fn caps(cams: &[Cam]) -> Value {
+    let cameras: Vec<Value> = cams.iter().map(|c| {
+        let m = c.modes.iter().max_by_key(|m| m.width * m.height).unwrap_or(&c.default);
+        let facing = match c.facing { 0 => "front", 1 => "back", _ => "external" };
+        json!({"name": c.name, "facing": facing, "width": m.width, "height": m.height})
+    }).collect();
+    json!({"cameras": cameras})
 }
 
 /// The VM directories whose manifest has a camera slot.
@@ -794,6 +918,8 @@ struct Service {
     vms: BTreeMap<String, Vec<Node>>,
     pipes: BTreeMap<usize, Pipeline>,
     lent: Option<String>,
+    /// frames reached the VM since the attach
+    seen: bool,
     /// the GPU that renders the frames (None: the CPU does, slowly)
     gpu: Option<gpu::Gpu>,
 }
@@ -815,12 +941,17 @@ impl Service {
             return;
         }
         let want = camera_vms();
+        // what an earlier run of this service left (its first scan takes it over)
+        let saved: Value = if self.vms.is_empty() { std::fs::read_to_string(KEPT).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() } else { Value::Null };
+        let sys = Path::new("/sys/class/video4linux");
+        let (mut changed, mut used) = (false, vec![]);
         let gone: Vec<String> = self.vms.keys().filter(|v| !want.contains(v)).cloned().collect();
         for vm in gone {
             if let (Some(nodes), Some(g)) = (self.vms.remove(&vm), self.gpu.as_mut()) {
                 nodes.iter().for_each(|n| g.forget(n.nr));
             }
             let _ = std::fs::remove_dir_all(Self::links(&vm));
+            changed = true;
         }
         for vm in want {
             if self.vms.contains_key(&vm) {
@@ -831,8 +962,18 @@ impl Service {
             let _ = std::fs::create_dir_all(&dir);
             let mut nodes = vec![];
             for (i, c) in self.cams.iter().enumerate() {
-                match Node::new(&format!("{} camera", c.name), c) {
+                let label = format!("{} camera", c.name);
+                let old = kept(&saved, &vm, &c.name, c.max(), sys);
+                let node = Node::new(&label, c, old).or_else(|e| {
+                    if old.is_none() {
+                        return Err(e);
+                    }
+                    log(format!("{vm}: {label}: its node can't be taken over ({e}): a new one"));
+                    Node::new(&label, c, None)
+                });
+                match node {
                     Ok(n) => {
+                        used.push(n.nr);
                         let _ = std::os::unix::fs::symlink(format!("/dev/video{}", n.nr), dir.join(format!("{i}-{}", c.name.replace(' ', "-"))));
                         nodes.push(n);
                     }
@@ -842,6 +983,25 @@ impl Service {
             for_session(&dir, 0o755);
             log(format!("{vm}: {}", nodes.iter().zip(&self.cams).map(|(n, c)| format!("{} = video{}", c.name, n.nr)).collect::<Vec<_>>().join(", ")));
             self.vms.insert(vm, nodes);
+            changed = true;
+        }
+        // those of a VM or camera there is no more
+        for (vm, cams) in saved.as_object().into_iter().flatten() {
+            for camera in cams.as_object().into_iter().flatten().map(|c| c.0) {
+                if let Some((nr, _)) = kept(&saved, vm, camera, (0, 0), sys).filter(|k| !used.contains(&k.0)) {
+                    vcam_remove(nr);
+                }
+            }
+        }
+        if changed {
+            let v: serde_json::Map<String, Value> = self.vms.iter().map(|(vm, nodes)| (vm.clone(), Value::Object(nodes.iter().filter_map(|n| {
+                let max = self.cams.iter().find(|c| c.name == n.name)?.max();
+                Some((n.name.clone(), json!([n.nr, n.src_nr, max.0, max.1])))
+            }).collect()))).collect();
+            let tmp = format!("{KEPT}.tmp");
+            if let Err(e) = std::fs::write(&tmp, Value::Object(v).to_string()).and_then(|()| std::fs::rename(&tmp, KEPT)) {
+                log(format!("{KEPT}: {e}"));
+            }
         }
     }
 
@@ -939,6 +1099,7 @@ impl Service {
                             && let Some(job) = node.job()
                         {
                             node.fill(&job.dst, Some((&p.frame, w as u32, h as u32, w as u32 * 4)));
+                            self.seen = true;
                         }
                         p.filled = 0;
                     }
@@ -969,6 +1130,10 @@ impl Service {
             node.done(v4l2::DONE_DROP);
             return;
         };
+        if !node.pace.takes(Instant::now(), node.mode.fps) {
+            node.done(v4l2::DONE_DROP);
+            return;
+        }
         let (dst_buf, src_buf) = (node.gpu_buf(v4l2::QUEUE_CAPTURE, &job.dst), node.gpu_buf(v4l2::QUEUE_SOURCE, &src));
         let ok = match (self.gpu.as_mut(), dst_buf, src_buf) {
             (Some(g), Some(d), Some(s)) => g.convert(Some(&s), &d).map_err(|e| log(format!("video{}: {e}", node.nr))).is_ok(),
@@ -980,6 +1145,7 @@ impl Service {
                         let frame = m.bytes();
                         node.fill(&job.dst, Some((frame, src.width, src.height, src.bytesperline)));
                         m.sync(v4l2::DMA_BUF_SYNC_END | v4l2::DMA_BUF_SYNC_READ);
+                        self.seen |= held;
                         return;
                     }
                     Err(_) => false,
@@ -988,6 +1154,7 @@ impl Service {
             _ => false,
         };
         node.done(if ok { 0 } else { v4l2::DONE_ERROR });
+        self.seen |= ok && held;
         // the autofocus looks at the frame (measured on the GPU; without one, a few thousand pixels on the CPU)
         if held
             && let Some(p) = self.pipes.get_mut(&i)
@@ -1055,6 +1222,16 @@ impl Service {
         log(format!("{vm}: released ({reason})"));
     }
 
+    /// How far the cameras got in the VM they are lent to. The guest's driver binds to the nodes at boot, unseen from
+    /// here: until an app streams, only that they are in the VM is known.
+    fn state(&self, vm: &str) -> Report {
+        match self.vms.get(vm).filter(|_| self.lent.as_deref() == Some(vm)) {
+            None => Report::new(Progress::Refused, "not lent"),
+            Some(_) if self.seen => Report::new(Progress::Working, ""),
+            Some(_) => Report::new(Progress::Ready, "no app in the VM has used a camera yet"),
+        }
+    }
+
     fn control(&mut self, msg: &str) -> String {
         self.scan();
         let w: Vec<&str> = msg.split_whitespace().collect();
@@ -1063,12 +1240,14 @@ impl Service {
                 if let Some(old) = self.lent.clone().filter(|o| o != vm) {
                     self.release(&old, "revoked");
                 }
+                self.seen &= self.lent.as_deref() == Some(*vm);
                 self.lent = Some(vm.to_string());
                 self.reconcile();
                 log(format!("{vm}: attached"));
                 "ok".into()
             }
-            ["attach", vm] => format!("error: {vm} has no camera slot (or no cameras found)"),
+            ["attach", vm] => format!("error: {}", if self.cams.is_empty() { "no cameras found".into() } else { format!("{vm} has no camera slot") }),
+            ["state", vm] => self.state(vm).reply(),
             ["detach", vm, rest @ ..] => {
                 let reason = rest.first().filter(|r| REASONS.contains(r)).copied().unwrap_or("user");
                 self.release(vm, reason);
@@ -1080,13 +1259,14 @@ impl Service {
                 "focus": self.pipes.iter().filter_map(|(i, p)| p.af.as_ref().map(|a| (self.cams[*i].name.clone(), a.status_json()))).collect::<serde_json::Map<_, _>>(),
                 "lent": self.lent,
                 "running": self.pipes.keys().map(|i| self.cams[*i].name.clone()).collect::<Vec<_>>(),
+                "light": self.pipes.iter().filter_map(|(i, p)| Some((self.cams[*i].name.clone(), light(&self.cams[*i], p.raw.as_ref().map(|r| &r.1))?))).collect::<serde_json::Map<_, _>>(),
                 "vms": self.vms.iter().map(|(vm, nodes)| (vm.clone(), nodes.iter().zip(&self.cams)
                     .map(|(n, c)| json!({"camera": c.name, "node": format!("/dev/video{}", n.nr), "streaming": n.streaming,
                         "mode": format!("{}x{}@{}", n.mode.width, n.mode.height, n.mode.fps)})).collect::<Value>()))
                     .collect::<serde_json::Map<_, _>>(),
             })
             .to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -1106,14 +1286,17 @@ fn serve() -> std::io::Result<()> {
     std::fs::create_dir_all(NODES)?;
     for_session(Path::new(NODES), 0o755);
     let gpu = gpu::Gpu::new().map_err(|e| log(format!("no GPU for the frames ({e}): the CPU renders them"))).ok();
-    let mut s = Service { conf, cams: vec![], vms: BTreeMap::new(), pipes: BTreeMap::new(), lent: None, gpu };
+    let mut s = Service { conf, cams: vec![], vms: BTreeMap::new(), pipes: BTreeMap::new(), lent: None, seen: false, gpu };
     s.scan();
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL)?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("camera", &[Handle::new("camera:all", "mship.camera", "Cameras", "camera-photo-symbolic", Direction::In, "cameras")
-        .present(!s.cams.is_empty())
+    let publish = |cams: &[Cam]| publish_handles("camera", &[Handle::new("camera:all", "mship.camera", "Cameras", "camera-photo-symbolic", Direction::In, "cameras")
+        .caps(caps(cams))
+        .present(!cams.is_empty())
         .control(CTL, None)]);
+    let mut found = !s.cams.is_empty();
+    publish(&s.cams);
     let mut last = Instant::now();
     loop {
         let mut fds: Vec<(RawFd, i16)> = vec![(ctl.as_raw_fd(), libc::POLLIN)];
@@ -1177,6 +1360,11 @@ fn serve() -> std::io::Result<()> {
         }
         if last.elapsed() >= Duration::from_secs(10) {
             s.scan();
+            if found == s.cams.is_empty() {
+                // the sensors probed after this service started
+                found = !found;
+                publish(&s.cams);
+            }
             // a camera that died while wanted starts again
             s.reconcile();
             last = Instant::now();
@@ -1215,9 +1403,31 @@ mod tests {
         assert_eq!(v4l2::VCAM_PUT_JOB, ioc(1, b'V', 192 + 0x23, 32));
         assert_eq!(v4l2::DMA_BUF_IOCTL_SYNC, ioc(1, b'b', 0, 8));
         assert_eq!(gpu::FOURCC_XR24, 0x3432_5258);
+        assert_eq!(v4l2::VIDIOC_G_FMT, ioc(3, b'V', 4, 208));
+        assert_eq!(v4l2::VIDIOC_S_FMT, ioc(3, b'V', 5, 208));
+        assert_eq!(v4l2::VIDIOC_G_PARM, ioc(3, b'V', 21, 204));
+        assert_eq!(v4l2::VIDIOC_G_CTRL, ioc(3, b'V', 27, 8));
+        assert_eq!(v4l2::VIDIOC_QUERYCTRL, ioc(3, b'V', 36, 68));
         assert_eq!(v4l2::VIDIOC_S_EXT_CTRLS, ioc(3, b'V', 72, 32));
         assert_eq!(v4l2::VIDIOC_SUBDEV_ENUM_MBUS_CODE, ioc(3, b'V', 2, 48));
         assert_eq!(v4l2::VIDIOC_SUBDEV_ENUM_FRAME_SIZE, ioc(3, b'V', 74, 64));
+    }
+
+    #[test]
+    fn the_handles_caps() {
+        let cam = |name: &str, facing, modes: &[(u32, u32)]| {
+            let default = Mode { width: 1280, height: 720, fps: 30 };
+            Cam {
+                id: String::new(), name: name.into(), width: 1280, height: 720, lens: None, facing, modes: modes.iter().map(|&(width, height)| Mode { width, height, fps: 30 }).collect(),
+                default, lights: vec![], ranger: None, raw: None, rotation: 0,
+            }
+        };
+        assert_eq!(caps(&[]), json!({"cameras": []}));
+        assert_eq!(caps(&[cam("back", 1, &[(1280, 720), (4608, 3464), (640, 480)]), cam("front 2", 0, &[]), cam("usb", 2, &[(640, 480)])]), json!({"cameras": [
+            {"name": "back", "facing": "back", "width": 4608, "height": 3464},
+            {"name": "front 2", "facing": "front", "width": 1280, "height": 720},
+            {"name": "usb", "facing": "external", "width": 640, "height": 480},
+        ]}));
     }
 
     #[test]
@@ -1232,6 +1442,39 @@ mod tests {
     }
 
     #[test]
+    fn nodes_kept_over_a_restart() {
+        let sys = std::env::temp_dir().join(format!("mship-camera-kept-{}", std::process::id()));
+        for (nr, name) in [(40, "front camera"), (42, "front camera (source)"), (50, "Venus decoder")] {
+            std::fs::create_dir_all(sys.join(format!("video{nr}"))).unwrap();
+            std::fs::write(sys.join(format!("video{nr}/name")), format!("{name}\n")).unwrap();
+        }
+        let saved = json!({"a": {"front": [40, 42, 2560, 1920], "back": [50, 51, 2560, 1920]}});
+        let k = |vm, camera, max| kept(&saved, vm, camera, max, &sys);
+        assert_eq!(k("a", "front", (2560, 1920)), Some((40, 42)));
+        assert_eq!(k("a", "front", (3840, 2160)), None, "too small for the camera's modes");
+        assert_eq!(k("a", "back", (640, 480)), None, "another device has the number now");
+        assert_eq!((k("b", "front", (640, 480)), k("a", "depth", (640, 480))), (None, None));
+        assert_eq!(kept(&Value::Null, "a", "front", (640, 480), &sys), None);
+        std::fs::remove_dir_all(sys).unwrap();
+    }
+
+    #[test]
+    fn the_rate_asked_for() {
+        // (the camera's rate, the rate asked for, frames in 2 s)
+        for (camera, fps, want) in [(60, 30, 60), (119, 60, 120), (30, 30, 60), (59, 60, 118), (30, 22, 44), (17, 30, 34), (119, 30, 60)] {
+            let (start, mut pace) = (Instant::now(), Pace::default());
+            // each frame up to 2 ms early or late
+            let n = (0..camera * 2u64).filter(|i| pace.takes(start + Duration::from_micros(2000 + i * 1_000_000 / camera + i * 7919 % 4000 - 2000), fps)).count();
+            assert!(n.abs_diff(want) <= 2, "{fps} of {camera}: {n} frames, not {want}");
+        }
+        // after a pause no burst
+        let (start, mut pace) = (Instant::now(), Pace::default());
+        assert!(pace.takes(start, 30));
+        let n = (0..60u64).filter(|i| pace.takes(start + Duration::from_millis(5000 + i * 1000 / 60), 30)).count();
+        assert!(n <= 32, "{n}");
+    }
+
+    #[test]
     fn modes() {
         let names = |m: Vec<Mode>| m.iter().map(|m| format!("{}x{}@{}", m.width, m.height, m.fps)).collect::<Vec<_>>().join(",");
         // one sensor mode (the full size): no high-speed modes
@@ -1239,6 +1482,6 @@ mod tests {
             "4608x3464@16,3840x2880@24,3840x2160@30,2560x1920@30,1920x1440@30,1920x1080@30,1280x960@30,1280x720@30,640x480@30");
         // a binned 1080p mode: 60 fps up to 1080p
         assert_eq!(names(modes_for((3256, 2448), &[(3264, 2448), (1920, 1080)])),
-            "3200x2404@30,2560x1920@30,1920x1440@30,1920x1080@30,1920x1080@60,1280x960@30,1280x960@60,1280x720@30,1280x720@60,640x480@30,640x480@60");
+            "3200x2400@30,2560x1920@30,1920x1440@30,1920x1080@30,1920x1080@60,1280x960@30,1280x960@60,1280x720@30,1280x720@60,640x480@30,640x480@60");
     }
 }

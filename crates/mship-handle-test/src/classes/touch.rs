@@ -7,8 +7,9 @@ pub mod evdev;
 pub mod rig;
 
 use evdev::*;
-use mship_core::device;
-use rig::{Bridge, INPUTD, Rig, caps, fail, on_bridge, on_phone};
+use mship_core::device::{self, KEY_WAKEUP as WAKE};
+use mship_core::{api::Op, client, gesture};
+use rig::{Bridge, INPUTD, Phone, Rig, caps, fail, on_bridge, on_phone};
 use serde_json::json;
 
 use crate::{Case, Ctx, Level, Outcome};
@@ -26,6 +27,10 @@ pub fn cases() -> Vec<Case> {
         c("bridge-back", "mothershipOS doesn't react to touch after the VM", Host, |x| on_bridge(x, |r| back(r))),
         c("bridge-rebind", "touch in the VM stays dead after the touchscreen's driver restarts", Host, |x| on_bridge(x, rebind)),
         c("bridge-new-vm", "touch is dead or stuck after a VM was killed", Host, |x| on_bridge(x, new_vm)),
+        c("bridge-gesture", "a VM wakes from a double tap though it is turned off in it, or never does", Host, |x| on_bridge(x, bridge_gesture)),
+        c("gesture-offered", "double tap to wake is missing, or promised where there is none", Host, gesture_offered),
+        c("gesture-own-screen", "a double tap doesn't wake mothershipOS's own screen", Host, gesture_own_screen),
+        c("gesture-finger", "the dark touchscreen doesn't notice a double tap", Host, gesture_finger),
         // the display group's quick proof (the generic lifecycle cases run it again)
         c("display: corners", "touches land in the wrong place in the VM", Data, |x| on_phone(x, |r| corners(r))),
         c("device", "the VM's system doesn't take the device for a touchscreen", Data, guest_device),
@@ -33,6 +38,7 @@ pub fn cases() -> Vec<Case> {
         c("after-host", "the first touch after the VM is shown lands where another one was", Lifecycle, |x| on_phone(x, |r| after_host(r))),
         c("held", "the finger that opened the VM also presses something in it", Lifecycle, |x| on_phone(x, |r| held(r))),
         c("cancel", "leaving the VM with a finger down clicks or long-presses in it", Lifecycle, |x| on_phone(x, |r| cancel(r))),
+        c("gesture", "a VM can't turn double tap to wake on or off", Lifecycle, |x| on_phone(x, vm_gesture)),
         c("back", "mothershipOS doesn't react to touch after the VM", Lifecycle, |x| on_phone(x, |r| back(r))),
     ]
 }
@@ -348,6 +354,135 @@ fn guest_device(ctx: &mut dyn Ctx) -> Outcome {
     }
 }
 
+// ---------------------------------------------------------------- the wake gesture
+
+const GESTURE: &str = "mship_core::gesture, crates/mothershipd/src/gesture.rs and powerkey.rs; the touch driver's wakeup_gesture";
+
+/// The caps say what the touch driver has.
+fn judge_offered(caps: &[&str], driver: &[&str]) -> Result<String, String> {
+    if caps != driver {
+        return Err(format!("the handle offers wake gestures {caps:?}, the touch driver has {driver:?}"));
+    }
+    Ok(caps.join(", "))
+}
+
+fn gesture_offered(ctx: &mut dyn Ctx) -> Outcome {
+    let Some(h) = ctx.handles("touch").into_iter().next() else { return Outcome::NotHere { why: "no touch handle".into() } };
+    let Some(caps) = h["caps"]["wake_gestures"].as_array() else {
+        return fail("the touch handle has no wake_gestures in its caps (mship.touch 1.1)", "crates/mothershipd/src/handles.rs builtins()");
+    };
+    let caps: Vec<&str> = caps.iter().filter_map(|g| g.as_str()).collect();
+    match judge_offered(&caps, &gesture::offered()) {
+        Ok(g) if g.is_empty() => Outcome::NotHere { why: "this phone's touchscreen has no wake gesture (its driver or its firmware)".into() },
+        Ok(g) => Outcome::Pass { evidence: format!("{g}, from \"{}\"", gesture::device().map(|d| d.0.name).unwrap_or_default()) },
+        Err(e) => fail(e, GESTURE),
+    }
+}
+
+/// The gesture's event (injected: no finger) on mothershipOS's own dark screen.
+fn gesture_own_screen(_: &mut dyn Ctx) -> Outcome {
+    let Some((dev, switch)) = gesture::device() else { return Outcome::NotHere { why: "no wake gesture on this phone".into() } };
+    let ask = |op: Op| client::call(op).map_err(|e| e.to_string());
+    let on = || ask(Op::ScreenStatus).map(|v| v == true);
+    let until = |want: bool| -> Result<bool, String> {
+        for _ in 0..40 {
+            if on()? == want {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(false)
+    };
+    let r = (|| -> Result<Outcome, String> {
+        if ask(Op::PowerStatus)?["double_tap_wake"] == false {
+            return Ok(Outcome::Manual { todo: "Settings, Display: turn on Double tap to wake, then run this again".into() });
+        }
+        if std::fs::read_to_string(&switch).map_err(|e| format!("{}: {e}", switch.display()))?.trim() != "1" {
+            return Ok(fail(format!("the setting is on and {} is 0", switch.display()), GESTURE));
+        }
+        let mut n = Node::open(&dev.node)?;
+        if n.taken() {
+            return Err(format!("{} is grabbed though mothershipOS has the screen", dev.node));
+        }
+        ask(Op::ScreenSet { on: false })?;
+        if !until(false)? {
+            return Err("the screen didn't turn off".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500)); // the driver is in gesture mode
+        n.inject(&[(EV_KEY, WAKE, 1), SYN, (EV_KEY, WAKE, 0), SYN])?;
+        if !until(true)? {
+            return Ok(fail("4 s after the gesture's KEY_WAKEUP the screen is still off", GESTURE));
+        }
+        n.inject(&[(EV_KEY, WAKE, 1), SYN, (EV_KEY, WAKE, 0), SYN])?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if !on()? {
+            return Ok(fail("a second gesture turned the screen off", GESTURE));
+        }
+        Ok(Outcome::Pass { evidence: "the injected gesture turned the dark screen on, and leaves a lit one on".into() })
+    })();
+    let _ = ask(Op::ScreenSet { on: true });
+    r.unwrap_or_else(|e| fail(e, GESTURE))
+}
+
+fn gesture_finger(_: &mut dyn Ctx) -> Outcome {
+    match gesture::device() {
+        Some(_) => Outcome::Manual { todo: "turn the screen off with the power key, wait 2 s, tap the glass twice quickly: it turns on. Again after 1 min (asleep), and with a VM on the screen".into() },
+        None => Outcome::NotHere { why: "no wake gesture on this phone".into() },
+    }
+}
+
+const TAP: [(u16, i32); 2] = [(WAKE, 1), (WAKE, 0)];
+
+fn tap_twice(r: &mut dyn Rig) -> Result<Vec<(u16, i32)>, String> {
+    r.key(WAKE, 1)?;
+    r.key(WAKE, 0)?;
+    r.keyed()
+}
+
+/// The guest gets the gesture, unless it turned it off.
+fn bridge_gesture(b: &mut Bridge) -> Result<Outcome, String> {
+    b.lend("display", true)?;
+    b.keyed()?; // the wake-up press
+    for (said, want) in [(None, &TAP[..]), (Some(false), &[]), (Some(true), &TAP[..])] {
+        if let Some(on) = said {
+            b.gesture(on)?;
+        }
+        let got = tap_twice(b)?;
+        if got != want {
+            return Ok(fail(format!("the guest's wish: {said:?} (none: on); a double tap gave it {got:?}, expected {want:?}"), INPUTD));
+        }
+    }
+    Ok(Outcome::Pass { evidence: "on until the guest says otherwise; off: nothing arrives; on again: one press".into() })
+}
+
+/// The guest's line reaches the touch driver and the bridge.
+fn vm_gesture(p: &mut Phone) -> Result<Outcome, String> {
+    let Some((_, switch)) = gesture::device() else { return Ok(Outcome::NotHere { why: "no wake gesture on this phone".into() }) };
+    if p.platform() != "cuttlefish-arm64" {
+        return Ok(Outcome::NotHere { why: "this platform has no line for it (docs/contracts/mship.touch-1.md)".into() });
+    }
+    let r = (|| {
+        p.lend("display", true)?;
+        std::thread::sleep(std::time::Duration::from_millis(2500)); // the wake-up press, and one for a guest still blanked
+        p.keyed()?;
+        for on in [false, true] {
+            p.guest("touch.gestures", json!({"want": if on { gesture::DOUBLE_TAP } else { "none" }}))?;
+            let is = || std::fs::read_to_string(&switch).is_ok_and(|s| s.trim() == if on { "1" } else { "0" });
+            if !(0..30).any(|_| is() || { std::thread::sleep(std::time::Duration::from_millis(100)); false }) {
+                return Ok(fail(format!("3 s after the guest turned the gesture {} {} doesn't say so", if on { "on" } else { "off" }, switch.display()),
+                               "mship-launch/src/android.rs (the kernel log's follower), <vm dir>/wake.gestures, crates/mothershipd/src/gesture.rs"));
+            }
+            let (got, want) = (tap_twice(p)?, if on { &TAP[..] } else { &[] });
+            if got != want {
+                return Ok(fail(format!("the guest turned the gesture {}: a double tap gave it {got:?}", if on { "on" } else { "off" }), INPUTD));
+            }
+        }
+        Ok(Outcome::Pass { evidence: "off: the driver's switch is 0 and nothing arrives; on: 1, and KEY_WAKEUP arrives (injected)".into() })
+    })();
+    let _ = p.guest("touch.gestures", json!({"want": gesture::DOUBLE_TAP})); // it outlives the case
+    r
+}
+
 #[cfg(test)]
 pub mod fake {
     //! A bridge that keeps the contract, and its faults.
@@ -570,6 +705,13 @@ mod tests {
             let o = f(&mut Fake::new(None)).unwrap();
             assert!(matches!(o, Outcome::Pass { .. }), "{o:?}");
         }
+    }
+
+    #[test]
+    fn gestures_offered_as_the_driver_has_them() {
+        assert_eq!(judge_offered(&["double-tap"], &["double-tap"]).unwrap(), "double-tap");
+        assert_eq!(judge_offered(&[], &[]).unwrap(), "");
+        assert!(judge_offered(&["double-tap"], &[]).is_err() && judge_offered(&[], &["double-tap"]).is_err());
     }
 
     #[test]

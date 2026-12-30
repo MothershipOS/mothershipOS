@@ -200,7 +200,7 @@ pub fn partition_backup(part: &str, nas_dir: &str, nas: &Nas, level: i32) -> Res
     let mut up = Upload::new(nas, &format!("{dst}.part"), level)?;
     let mut meter = Meter::new(&format!("BACKUP {part}"), size, Duration::from_secs(5));
     let mut got = 0u64;
-    pull(format!("dd if=/dev/{dev} bs=4M 2>/dev/null | nc 10.42.0.1 {port}; echo SENT"), port, 6 * 3600, |d| {
+    pull(format!("dd if=/dev/{dev} bs=4M 2>/dev/null | busybox nc 10.42.0.1 {port}; echo SENT"), port, 6 * 3600, |d| {
         got += d.len() as u64;
         meter.tick(got);
         up.write(d)
@@ -322,7 +322,7 @@ pub fn chunked(a: Chunked, nas: Nas) -> Result<i32> {
                     let r = (|| -> Result<(String, u64)> {
                         let mut enc = zstd::stream::write::Encoder::new(std::fs::File::create(&file)?, level)?;
                         let mut h = sha2::Sha256::new();
-                        let got = pull(format!("dd if=/dev/{dev} bs=4M skip={} count={blocks} 2>/dev/null | nc 10.42.0.1 {}", i * blocks, 9500 + i % 400),
+                        let got = pull(format!("dd if=/dev/{dev} bs=4M skip={} count={blocks} 2>/dev/null | busybox nc 10.42.0.1 {}", i * blocks, 9500 + i % 400),
                                        (9500 + i % 400) as u16, 1800, |d| {
                             h.update(d);
                             enc.write_all(d)?;

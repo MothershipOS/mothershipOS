@@ -35,7 +35,7 @@ fn summary(r: &Report) -> (&'static str, &'static str, String, String) {
 }
 
 fn icon(name: &str, class: &str) -> gtk::Image {
-    let i = gtk::Image::from_icon_name(name);
+    let i = crate::ui::icon(name);
     if !class.is_empty() {
         i.add_css_class(class);
     }

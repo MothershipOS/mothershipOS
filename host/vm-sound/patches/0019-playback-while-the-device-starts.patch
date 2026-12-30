@@ -1,0 +1,95 @@
+mothershipOS: a playback stream survives the start of the phone's output. Linux fails a write (EIO) once a stream has
+completed nothing for 100 ms, or for its buffer and a tenth of it if that is more (wait_for_avail in pcm_lib.c). A
+codec and a DSP path need about that long from the first sample to the first one played, longer on a busy phone, and
+the guest's sound was lost. While the device stands still, one period of what it already holds is completed ahead each
+period and 50 ms. Nothing is dropped, and it ends with the device's buffer: a device that is dead still fails. The
+worker looks every 20 ms while it waits for room (it was 100, as long as the guest waits).
+
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -199,6 +199,8 @@
+     pub inflight: VecDeque<(Request, u64)>,
+     /// frames written to the device since it was prepared
+     pub written: u64,
++    /// mothershipOS: when a playback request was last completed, or there was none to complete
++    pub moved: std::time::Instant,
+ }
+ 
+ impl Default for Stream {
+@@ -215,6 +217,7 @@
+             requests: VecDeque::new(),
+             inflight: VecDeque::new(),
+             written: 0,
++            moved: std::time::Instant::now(),
+         }
+     }
+ }
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -8,7 +8,7 @@
+     sync::{Arc, Mutex, RwLock},
+     thread,
+     thread::sleep,
+-    time::Duration,
++    time::{Duration, Instant},
+ };
+ 
+ use alsa::{
+@@ -341,6 +341,16 @@
+     Ok(())
+ }
+ 
++/// mothershipOS: how long the device may stand still, beyond a period, before the guest is told that one was played
++const STANDSTILL: Duration = Duration::from_millis(50);
++
++/// mothershipOS: how long this request plays
++fn plays(p: &alsa::PCM, bytes: usize) -> Duration {
++    let rate = p.hw_params_current().and_then(|h| h.get_rate()).unwrap_or(48000).max(1);
++    let frames = p.bytes_to_frames(isize::try_from(bytes).unwrap_or(0));
++    Duration::from_micros(u64::try_from(frames).unwrap_or(0) * 1_000_000 / u64::from(rate))
++}
++
+ // Returns `Ok(true)` if the function should be called again, because there are
+ // are more data left to write.
+ fn write_samples_io(
+@@ -365,6 +375,20 @@
+         let played = stream.written.saturating_sub(held);
+         while stream.inflight.front().is_some_and(|(_, end)| *end <= played) {
+             stream.inflight.pop_front();
++            stream.moved = Instant::now();
++        }
++        // the phone's output is still starting (its codec and DSP take a while): Linux gives a stream up (EIO) that
++        // completes nothing for 100 ms, or for its buffer and a tenth. Period after period of what the device already
++        // has is completed ahead then, slower than it would play; nothing is dropped, and with the device's buffer
++        // told off it ends, so a dead device still fails
++        match stream.inflight.front() {
++            None => stream.moved = Instant::now(),
++            Some((r, _)) if stream.moved.elapsed() >= plays(p, r.len()) + STANDSTILL => {
++                mtrace!("stream {stream_id}: the device stands still, a period completed ahead");
++                stream.inflight.pop_front();
++                stream.moved = Instant::now();
++            }
++            Some(_) => {}
+         }
+     }
+     if avail != 0 {
+@@ -402,6 +426,9 @@
+         if request.pos >= request.len() {
+             let end = stream.written;
+             if let Some(done) = stream.requests.pop_front() {
++                if stream.inflight.is_empty() {
++                    stream.moved = Instant::now(); // nothing was waiting: the stand-still counts from here
++                }
+                 stream.inflight.push_back((done, end));
+             }
+         }
+@@ -565,7 +592,8 @@
+                     std::thread::sleep(std::time::Duration::from_millis(2));
+                     continue 'empty_buffers;
+                 }
+-                alsa::poll::poll(&mut fds, 100)?;
++                // playback: woken in time to see a device that stands still (write_samples_io)
++                alsa::poll::poll(&mut fds, if matches!(direction, Direction::Output) { 20 } else { 100 })?;
+                 let lck = pcm.lock().unwrap();
+                 let _ = lck.revents(&fds);
+             }

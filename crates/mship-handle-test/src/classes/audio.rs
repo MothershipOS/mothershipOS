@@ -11,10 +11,11 @@
 //! its device and no other, channels and pitch right, no underruns (speaker, earpiece, headset); mics (microphone,
 //! headset mic: by hand); empty streams run in real time, silent both ways (empty); jacks (headset jack); at once on
 //! attach, a playing stream included, silence at once on release, the host's afterwards (speaker lifecycle, microphone
-//! lifecycle). A restarted service and a killed VM: the generic lifecycle cases. No case: exclusive between two VMs (there is
+//! lifecycle); each speaker protected, also from programs that go past the service (protection.rs). A restarted service and a killed VM: the generic lifecycle cases. No case: exclusive between two VMs (there is
 //! one test VM); a phone without a device still has its stream (devices sees it on such a phone).
 
 mod dsp;
+mod protection;
 mod rig;
 #[cfg(test)]
 mod world;
@@ -37,6 +38,13 @@ pub fn cases() -> Vec<Case> {
         Case { name: "external display: sound", what: "A VM on the external display is heard on the monitor's speakers.", level: Level::Host, run: |_| dp(&mut Phone::new()) },
         Case { name: "speaker: a tone from the VM arrives", what: "You hear the VM on the speaker.", level: Level::Data, run: |c| output(c, &mut Phone::new(), &OUTPUTS[0], seed()) },
         Case { name: "earpiece: a tone from the VM arrives", what: "You hear the VM on the earpiece.", level: Level::Data, run: |c| output(c, &mut Phone::new(), &OUTPUTS[1], seed()) },
+        Case { name: "protection: every speaker in the phone has one", what: "Nothing a VM or an app plays can burn a speaker, and no speaker is offered without something that prevents it.", level: Level::Host, run: |c| protection::said(c, &mut Phone::new()) },
+        Case { name: "speaker: its protection was measured", what: "It is known, not only written, that the speaker survives the loudest sound.", level: Level::Host, run: |c| protection::proven(c, &Phone::new(), "speaker") },
+        Case { name: "speaker: no program gets past its protection", what: "A program that opens the sound card itself can't harm the speaker either.", level: Level::Host, run: |c| protection::raw(c, &mut Phone::new(), &OUTPUTS[0]) },
+        Case { name: "speaker: protected while the VM plays", what: "The speaker is protected all the time a VM plays.", level: Level::Data, run: |c| protection::playing(c, &mut Phone::new(), &OUTPUTS[0]) },
+        Case { name: "earpiece: its protection was measured", what: "It is known, not only written, that the earpiece survives the loudest sound.", level: Level::Host, run: |c| protection::proven(c, &Phone::new(), "earpiece") },
+        Case { name: "earpiece: no program gets past its protection", what: "A program that opens the sound card itself can't harm the earpiece either.", level: Level::Host, run: |c| protection::raw(c, &mut Phone::new(), &OUTPUTS[1]) },
+        Case { name: "earpiece: protected while the VM plays", what: "The earpiece is protected all the time a VM plays.", level: Level::Data, run: |c| protection::playing(c, &mut Phone::new(), &OUTPUTS[1]) },
         Case { name: "headset: a tone from the VM arrives", what: "You hear the VM on wired headphones.", level: Level::Data, run: |c| output(c, &mut Phone::new(), &OUTPUTS[2], seed()) },
         Case { name: "microphone: the VM records what the phone hears", what: "The VM's calls and recordings have your voice.", level: Level::Data, run: |c| microphone(c, &mut Phone::new()) },
         Case { name: "devices: six streams and the jack", what: "The VM finds each sound device in its place.", level: Level::Data, run: |c| devices(c, &mut Phone::new()) },
@@ -84,9 +92,10 @@ fn end(r: Step<Outcome>) -> Outcome {
     r.unwrap_or_else(|o| o)
 }
 
-/// audio.json's node for a key: a name, or the first of a list that exists.
+/// audio.json's node for a key (an output's is in its `node`): a name, or the first of a list that exists.
 fn device(conf: &Value, g: &[Value], key: &str) -> Option<String> {
-    let names: Vec<&str> = match &conf[key] {
+    let entry = &conf[key];
+    let names: Vec<&str> = match if entry.is_object() { &entry["node"] } else { entry } {
         Value::String(s) => vec![s],
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => vec![],

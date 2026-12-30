@@ -1,20 +1,31 @@
-//! The root made of the read-only images (yocto/): on the data partition of a phone without a partition for it, the folder
-//! `mship-images` with `system.erofs` and `port.erofs`. The port lies over the system, both read-only; only the folders
-//! of `WRITABLE` keep changes, in `mship-images/state/<folder>/upper`. So /usr is always exactly what was built.
+//! The phone's one layout (host-layout.json): the data partition, found by its label, holds everything but the boot image.
+//!
+//! - `mship-images/current/` has `system.erofs` and `port.erofs`. The port lies over the system, both read-only; only the
+//!   folders of `WRITABLE` keep changes, in `mship-images/state/<folder>/upper`. So /usr is always exactly what was built.
+//! - `mship-images/previous/` is the set before: it takes over when `current` can't be mounted or doesn't come up.
+//! - `FOLDERS` are mounted where the programs look for them; the partition itself is at `AT`.
 
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::{cstr, log, mount};
 
+// host-layout.json; a test compares them
+const LABEL: &str = "mship-data";
+const AT: &str = "/persist";
 const DIR: &str = "mship-images";
+const FILES: [&str; 2] = ["system.erofs", "port.erofs"];
 /// the folders that can be written: settings and the machine's identity, state and logs, the session's user, root's
 const WRITABLE: [&str; 4] = ["etc", "var", "home", "root"];
+const FOLDERS: [(&str, &str); 2] = [("mothership", "/var/lib/mothership"), ("bluetooth", "/var/lib/bluetooth")];
 /// where the two images are mounted while the overlays are made (in the initramfs)
 const LAYERS: &str = "/newlayers";
+/// starts that didn't come up, counted here and reset by `mship-system boot-ok` (/var/lib/mship-boot/attempts)
+const ATTEMPTS: &str = "state/var/upper/lib/mship-boot/attempts";
+const MAX_ATTEMPTS: u32 = 3;
 
 // include/uapi/linux/loop.h
 const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
@@ -47,10 +58,88 @@ struct LoopConfig {
     reserved: [u64; 8],
 }
 
-/// The folder of the images on the mounted data partition, if both are there
-pub fn find(data: &str) -> Option<PathBuf> {
-    let d = Path::new(data).join(DIR);
-    ["system.erofs", "port.erofs"].iter().all(|f| d.join(f).is_file()).then_some(d)
+fn is_data(start: &[u8]) -> bool {
+    let (magic, label) = (start.get(1024 + 56..1024 + 58), start.get(1024 + 120..1024 + 136));
+    magic == Some(&[0x53, 0xef]) && label.is_some_and(|l| l.split(|b| *b == 0).next() == Some(LABEL.as_bytes()))
+}
+
+/// The phone's data partition: the one internal ext4 with the label. Two of them: neither, it isn't clear whose data is meant.
+pub fn data_partition() -> Result<String, String> {
+    let mut found = vec![];
+    for e in fs::read_dir("/sys/class/block").into_iter().flatten().flatten() {
+        let on_usb = fs::canonicalize(e.path()).is_ok_and(|p| p.to_string_lossy().contains("/usb"));
+        if on_usb || !e.path().join("partition").exists() {
+            continue;
+        }
+        let dev = format!("/dev/{}", e.file_name().to_string_lossy());
+        let mut start = [0u8; 2048];
+        if fs::File::open(&dev).and_then(|f| f.read_exact_at(&mut start, 0)).is_ok() && is_data(&start) {
+            found.push(dev);
+        }
+    }
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(format!("no partition labelled {LABEL}")),
+        _ => Err(format!("{} partitions labelled {LABEL}: {}", found.len(), found.join(", "))),
+    }
+}
+
+fn complete(set: &Path) -> bool {
+    FILES.iter().all(|f| set.join(f).is_file())
+}
+
+/// Images that lie directly in `mship-images` (as before there were sets) become `current`. Hard links: the boot image from
+/// before finds them too, until `mship-dev install` removes them.
+fn adopt(images: &Path) -> io::Result<()> {
+    if !complete(images) || images.join("current").exists() || images.join("previous").exists() {
+        return Ok(());
+    }
+    let new = images.join("adopt");
+    let _ = fs::remove_dir_all(&new);
+    fs::create_dir(&new)?;
+    for f in FILES {
+        fs::hard_link(images.join(f), new.join(f))?;
+    }
+    fs::rename(&new, images.join("current"))
+}
+
+/// `previous` becomes `current` (which is kept as `failed`), if there is one.
+fn back(images: &Path) -> bool {
+    let at = |n: &str| images.join(n);
+    if !complete(&at("previous")) {
+        return false;
+    }
+    if at("current").exists() {
+        let _ = fs::remove_dir_all(at("failed"));
+        if fs::rename(at("current"), at("failed")).is_err() {
+            return false;
+        }
+    }
+    fs::rename(at("previous"), at("current")).is_ok()
+}
+
+/// The set to start, after 3 starts that didn't come up the one before it: (its folder, unfinished starts). The partition is
+/// mounted at `data`, the overlays aren't yet.
+fn choose(data: &Path) -> Result<(PathBuf, u32), String> {
+    let images = data.join(DIR);
+    adopt(&images).map_err(|e| format!("{}: {e}", images.display()))?;
+    let mut n = fs::read_to_string(images.join(ATTEMPTS)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    if n >= MAX_ATTEMPTS {
+        let _ = fs::write(images.join(ATTEMPTS), "0\n");
+        unsafe { libc::sync() };
+        if !back(&images) {
+            return Err(format!("{n} starts didn't come up, and there are no images from before"));
+        }
+        log(&format!("IMAGES_BACK {n} starts didn't come up: the images from before"));
+        n = 0;
+    } else if !complete(&images.join("current")) {
+        // an update that was cut off between its two renames, or no images at all
+        if !back(&images) {
+            return Err(format!("no images in {DIR}/current"));
+        }
+        log("IMAGES_BACK current is not complete: the images from before");
+    }
+    Ok((images.join("current"), n))
 }
 
 /// The mounts made so far; undone, the last one first, unless `keep` is called.
@@ -125,18 +214,60 @@ fn stack(layers: &[String], state: &Path, root: &str, mounts: &mut Mounts) -> Re
     Ok(())
 }
 
-/// The images of `dir` as the new root. On an error nothing stays mounted.
-pub fn mount_root(dir: &Path, root: &str) -> Result<Mounts, String> {
+/// The images of `set` as the new root.
+fn mount_set(set: &Path, state: &Path, root: &str) -> Result<Mounts, String> {
     let layers = [format!("{LAYERS}/port"), format!("{LAYERS}/system")];
     // only needed until the overlays have them
     let mut images = Mounts(vec![]);
     for (l, f) in layers.iter().zip(["port.erofs", "system.erofs"]) {
-        mount_image(&dir.join(f), l, &mut images)?;
+        mount_image(&set.join(f), l, &mut images)?;
     }
     let mut mounts = Mounts(vec![]);
-    stack(&layers, &dir.join("state"), root, &mut mounts)?;
-    log(&format!("IMAGES {} mounted, changes in state/ ({})", dir.display(), WRITABLE.join(", ")));
+    stack(&layers, state, root, &mut mounts)?;
     Ok(mounts)
+}
+
+/// The partition (mounted at `data`) at its place in the root too, and its folders at theirs.
+fn place(data: &str, root: &str, mounts: &mut Mounts) -> Result<(), String> {
+    let at = format!("{root}{AT}");
+    for (f, _) in FOLDERS {
+        let d = Path::new(data).join(f);
+        if !d.is_dir() {
+            fs::DirBuilder::new().mode(if f == "bluetooth" { 0o700 } else { 0o755 }).create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+    }
+    let flags = libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV;
+    mounts.add(data, &at, "", libc::MS_BIND, None)?;
+    mount("none", &at, "", libc::MS_REMOUNT | libc::MS_BIND | flags, None).map_err(|e| format!("{at}: {e}"))?;
+    for (f, to) in FOLDERS {
+        mounts.add(&format!("{at}/{f}"), &format!("{root}{to}"), "", libc::MS_BIND, None)?;
+    }
+    Ok(())
+}
+
+/// The whole phone at `root`, from its partition mounted at `data`: (the mounts, this start's number). On an error nothing
+/// stays mounted.
+pub fn mount_root(data: &str, root: &str) -> Result<(Mounts, u32), String> {
+    let images = Path::new(data).join(DIR);
+    let (set, n) = choose(Path::new(data))?;
+    let mut mounts = mount_set(&set, &images.join("state"), root).or_else(|e| {
+        log(&format!("IMAGES_FAIL {e}"));
+        if !back(&images) {
+            return Err(e);
+        }
+        log("IMAGES_BACK they can't be mounted: the images from before");
+        mount_set(&set, &images.join("state"), root)
+    })?;
+    if !Path::new(root).join("usr/lib/systemd/systemd").exists() {
+        return Err("no systemd in the images".into());
+    }
+    place(data, root, &mut mounts)?;
+    let attempts = Path::new(root).join("var/lib/mship-boot");
+    let _ = fs::create_dir_all(&attempts);
+    let _ = fs::write(attempts.join("attempts"), format!("{}\n", n + 1));
+    unsafe { libc::sync() };
+    log(&format!("IMAGES {} mounted, changes in {DIR}/state ({})", set.display(), WRITABLE.join(", ")));
+    Ok((mounts, n + 1))
 }
 
 #[cfg(test)]
@@ -158,15 +289,100 @@ mod tests {
     }
 
     #[test]
-    fn both_images_or_none() {
-        let d = scratch("find");
-        let data = d.to_str().unwrap();
-        fs::create_dir_all(d.join(DIR)).unwrap();
-        fs::write(d.join(DIR).join("system.erofs"), "").unwrap();
-        assert_eq!(find(data), None);
-        fs::write(d.join(DIR).join("port.erofs"), "").unwrap();
-        assert_eq!(find(data), Some(d.join(DIR)));
+    fn as_in_host_layout_json() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../../host-layout.json")).unwrap();
+        assert_eq!((&v["data"]["label"], &v["data"]["at"], &v["images"]["folder"]), (&LABEL.into(), &AT.into(), &DIR.into()));
+        assert_eq!((&v["images"]["files"], &v["images"]["writable"]), (&FILES.to_vec().into(), &WRITABLE.to_vec().into()));
+        let folders: Vec<_> = v["folders"].as_object().unwrap().iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap())).collect();
+        assert_eq!(folders, FOLDERS);
+    }
+
+    #[test]
+    fn the_partition_is_known_by_its_label() {
+        let mut b = vec![0u8; 2048];
+        assert!(!is_data(&b) && !is_data(&[]));
+        b[1080..1082].copy_from_slice(&[0x53, 0xef]);
+        b[1144..1154].copy_from_slice(b"mship-data");
+        assert!(is_data(&b));
+        b[1154] = b'2';
+        assert!(!is_data(&b), "another label that starts the same");
+    }
+
+    fn set(d: &Path, name: &str, text: &str) {
+        fs::create_dir_all(d.join(DIR).join(name)).unwrap();
+        FILES.iter().for_each(|f| fs::write(d.join(DIR).join(name).join(f), text).unwrap());
+    }
+
+    fn started(d: &Path) -> Result<(String, u32), String> {
+        choose(d).map(|(s, n)| (fs::read_to_string(s.join(FILES[0])).unwrap(), n))
+    }
+
+    #[test]
+    fn which_images_start() {
+        let d = scratch("choose");
+        let fails = |n: &str| {
+            let f = d.join(DIR).join(ATTEMPTS);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, n).unwrap();
+        };
+        assert!(started(&d).is_err(), "nothing there");
+        // as before there were sets: they start, and the boot image from before still finds them
+        set(&d, "", "flat");
+        assert_eq!(started(&d), Ok(("flat".into(), 0)));
+        assert!(complete(&d.join(DIR)) && complete(&d.join(DIR).join("current")));
+        FILES.iter().for_each(|f| fs::remove_file(d.join(DIR).join(f)).unwrap());
+        // two starts that didn't come up are fine, three aren't; without images from before: the RAM host, and then again
+        fails("2\n");
+        assert_eq!(started(&d), Ok(("flat".into(), 2)));
+        fails("3\n");
+        assert!(started(&d).is_err());
+        assert_eq!(started(&d), Ok(("flat".into(), 0)));
+        // with them: they are current from then on
+        set(&d, "previous", "before");
+        fails("3\n");
+        assert_eq!(started(&d), Ok(("before".into(), 0)));
+        assert_eq!(started(&d), Ok(("before".into(), 0)));
+        assert!(!d.join(DIR).join("previous").exists() && complete(&d.join(DIR).join("failed")));
+        // an update cut off between its renames
+        fs::rename(d.join(DIR).join("current"), d.join(DIR).join("previous")).unwrap();
+        set(&d, "next", "new");
+        assert_eq!(started(&d), Ok(("before".into(), 0)));
+        // half a set is none
+        fs::remove_file(d.join(DIR).join("current").join(FILES[1])).unwrap();
+        assert!(started(&d).is_err());
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// As the_stack: the partition and its folders in their places, with the VMs in their folder and with a link in its place
+    #[test]
+    #[ignore = "needs a mount namespace"]
+    fn the_places() {
+        // the VMs in their folder; a link in its place; nothing but the images, as on a new phone
+        for (link, vms) in [(false, true), (true, true), (false, false)] {
+            let d = scratch("place");
+            let (data, root) = (d.join("data"), d.join("root"));
+            for x in ["persist", "var/lib/mothership", "var/lib/bluetooth"] {
+                fs::create_dir_all(root.join(x)).unwrap();
+            }
+            fs::create_dir_all(data.join(DIR)).unwrap();
+            if vms {
+                fs::create_dir_all(data.join(if link { "vms/a" } else { "mothership/vms/a" })).unwrap();
+            }
+            if link {
+                std::os::unix::fs::symlink(".", data.join("mothership")).unwrap();
+            }
+            let mut m = Mounts(vec![]);
+            place(data.to_str().unwrap(), root.to_str().unwrap(), &mut m).unwrap();
+            assert_eq!(root.join("var/lib/mothership/vms/a").is_dir(), vms);
+            fs::write(root.join("var/lib/mothership/y"), "").unwrap();
+            assert!(root.join("persist/mothership/y").exists());
+            assert_eq!(fs::metadata(data.join("bluetooth")).unwrap().mode() & 0o777, 0o700);
+            fs::write(root.join("var/lib/bluetooth/x"), "").unwrap();
+            assert!(root.join("persist/bluetooth/x").exists());
+            drop(m);
+            assert_eq!(fs::read_dir(root.join("persist")).unwrap().count(), 0);
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 
     /// unshare -Urm <test binary> --ignored: mounts for real, folders in the place of the images

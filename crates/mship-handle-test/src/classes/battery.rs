@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -181,6 +182,16 @@ fn nudge() {
     let _ = std::fs::write("/sys/devices/virtual/mem/null/uevent", "change");
 }
 
+/// `c` runs in the mount namespace of process `pid`.
+fn in_mounts_of(mut c: Command, pid: u32) -> Result<Command, String> {
+    let ns = format!("/proc/{pid}/ns/mnt");
+    let ns = std::fs::File::open(&ns).map_err(|e| format!("{ns}: {e}"))?;
+    unsafe {
+        c.pre_exec(move || if libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
+    }
+    Ok(c)
+}
+
 /// Another file in place of `target` as process `pid` sees it, until dropped or this process ends (its end closes the
 /// pipe).
 struct Instead(Child);
@@ -188,8 +199,9 @@ struct Instead(Child);
 impl Instead {
     fn new(pid: u32, target: &Path, file: &Path) -> Result<Self, String> {
         let script = r#"mount --bind "$1" "$2" || exit 1; echo ok; read x; umount "$2""#;
-        let mut c = Command::new("nsenter").args(["-t", &pid.to_string(), "-m", "sh", "-c", script, "sh"]).arg(file).arg(target)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("nsenter: {e}"))?;
+        let mut c = Command::new("sh");
+        c.args(["-c", script, "sh"]).arg(file).arg(target).stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut c = in_mounts_of(c, pid)?.spawn().map_err(|e| format!("sh in the service's mounts: {e}"))?;
         let mut b = [0u8; 2];
         let ok = c.stdout.as_mut().is_some_and(|o| o.read_exact(&mut b).is_ok());
         if ok { Ok(Self(c)) } else { Err(format!("could not mount over {}", target.display())) }
@@ -260,7 +272,18 @@ fn changed(ctx: &mut dyn Ctx, restart: bool) -> Result<Outcome, String> {
     let took = t.elapsed();
     drop(held);
     nudge();
-    let after = ctx.guest("battery.wait", json!({"prop": "temp", "value": line(SOCK)?.get("temp").cloned().unwrap_or_default(), "ms": 3000}))?;
+    // the real values go on changing: the guest has to have what the service says now, and that not the made-up level
+    let t = Instant::now();
+    let after = loop {
+        let now = line(SOCK)?;
+        let of = |k: &str| now.get(k).cloned().unwrap_or_default();
+        let mut r = ctx.guest("battery.wait", json!({"prop": "temp", "value": of("temp"), "ms": 300}))?;
+        let back = r["reached"] == true && !of("percent").is_empty() && of("percent") != cap.to_string();
+        r["reached"] = json!(back);
+        if back || t.elapsed() > Duration::from_secs(5) {
+            break r;
+        }
+    };
     if got["reached"] != true {
         return Ok(fail(format!("the host's level became {cap}%: 3 s later the guest has {}%", got["now"]), SERVICE));
     }
@@ -453,6 +476,13 @@ mod tests {
         let e = judge_guest(&sent(), &g).unwrap_err();
         assert!(e.contains("capacity") && e.contains("status") && !e.contains("temp"));
         assert!(judge_guest(&sent(), &json!({})).is_err());
+    }
+
+    #[test]
+    fn a_process_that_ended_has_no_mounts() {
+        let mut c = Command::new("true").spawn().unwrap();
+        c.wait().unwrap();
+        assert!(in_mounts_of(Command::new("true"), c.id()).unwrap_err().starts_with(&format!("/proc/{}/ns/mnt: ", c.id())));
     }
 
     #[test]

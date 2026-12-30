@@ -4,6 +4,7 @@
 //! side: crates/mship-testguest) and the frames must be a sensor's: no two alike (noise), not one colour, their lines
 //! in place, at the rate of the mode, while the host runs exactly that camera in exactly that mode, and none any more
 //! once the host has switched it off. A camera that looks into the dark still passes on its noise; the evidence says so.
+//! One that stays black at its longest exposure and highest gain is covered: that is for a person.
 //!
 //! The contract's MUSTs and their cases: one device per camera, names by facing, both formats, sizes and rates,
 //! controls, the starting mode (devices); frames within about a second, size, rate, layout, camera off when unused
@@ -232,6 +233,17 @@ fn black(f: &Value) -> bool {
     num(f, "max") <= top && (!nv12 || ((num(f, "u") - 128.0).abs() <= 2.0 && (num(f, "v") - 128.0).abs() <= 2.0))
 }
 
+/// a picture darker than this (luma) shows little more than the sensor's noise
+const DARK: f64 = 24.0;
+/// how far a camera's rate may be from what it says
+const RATE: f64 = 0.15;
+
+/// Frames a second, by the frames' own times.
+fn rate(frames: &[Value]) -> f64 {
+    let (Some(first), Some(last)) = (frames.first(), frames.last()) else { return f64::NAN };
+    (frames.len() - 1) as f64 * 1000.0 / (num(last, "ts") - num(first, "ts"))
+}
+
 /// The frames are a running camera's: Ok(what they show), Err(what is wrong).
 fn live(frames: &[Value], fps: f64) -> Result<String, String> {
     if frames.len() < 4 {
@@ -257,20 +269,22 @@ fn live(frames: &[Value], fps: f64) -> Result<String, String> {
     let skews: Vec<i64> = frames.iter().filter_map(|f| f["skew"].as_i64()).collect();
     let bent: Vec<i64> = skews.iter().copied().filter(|s| s.abs() > 1).collect();
     if bent.len() * 2 > skews.len() {
-        return Err(format!("the picture leans: each line is shifted by {} pixels against the one before (a wrong stride)", bent[bent.len() / 2]));
+        // the figures decide between a stride and a slanted pattern in a dark sensor's noise
+        let luma = frames.iter().map(|f| num(f, "mean")).sum::<f64>() / frames.len() as f64;
+        return Err(format!("the picture leans: each line is shifted by {} pixels against the one before (a wrong stride{}; luma {luma:.0}, shifts {skews:?})", bent[bent.len() / 2],
+            if luma < DARK { ", or, as it is dark, a pattern in the sensor's noise: repeat it in the light" } else { "" }));
     }
     let mut gaps: Vec<f64> = frames.windows(2).map(|w| (num(&w[1], "ts") - num(&w[0], "ts")) / (num(&w[1], "seq") - num(&w[0], "seq")).max(1.0)).collect();
     gaps.sort_by(f64::total_cmp);
-    let (first, last) = (&frames[0], &frames[frames.len() - 1]);
-    let rate = (frames.len() - 1) as f64 * 1000.0 / (num(last, "ts") - num(first, "ts"));
+    let rate = rate(frames);
     if gaps[0] <= 0.0 || !rate.is_finite() {
         return Err("the frames' times don't move forward".into());
     }
-    if (rate / fps - 1.0).abs() > 0.15 {
+    if (rate / fps - 1.0).abs() > RATE {
         return Err(format!("expected {fps:.0} frames a second, measured {rate:.1}"));
     }
     let mean = frames.iter().map(|f| num(f, "mean")).sum::<f64>() / frames.len() as f64;
-    let seen = if mean < 24.0 { "dark, only its noise" } else if skews.is_empty() { "without texture: point it at something to judge the lines" } else { "straight lines" };
+    let seen = if mean < DARK { "dark, only its noise" } else if skews.is_empty() { "without texture: point it at something to judge the lines" } else { "straight lines" };
     Ok(format!("{rate:.1} fps, luma {mean:.0}, {seen}"))
 }
 
@@ -280,7 +294,7 @@ fn shoot(c: &mut dyn Ctx, r: &mut dyn Rig, args: Value, n: usize) -> Step<(Value
     // "within about a second"; the pipeline's start and a mode change take another
     let mut waited = 0;
     let mut frames = vec![];
-    while waited < 4000 {
+    while waited < 4000 + 50 * n {
         let v = guest(c, "camera.frames", json!({"id": s["id"]}))?;
         frames = list(&v["frames"]).to_vec();
         if frames.len() > n || (v["streams"] == false && waited > 0) {
@@ -303,6 +317,22 @@ fn shoot(c: &mut dyn Ctx, r: &mut dyn Rig, args: Value, n: usize) -> Step<(Value
     Ok((s["format"].clone(), frames, first, st))
 }
 
+/// Frames after which the exposure has settled, from its start to its most.
+const EXPOSED: usize = 100;
+
+/// A picture that stays black: covered (nothing to see at the most the sensor exposes), or not exposed at all.
+fn dark(name: &str, asked: &str, light: &Value) -> Outcome {
+    let share = |k: &str| num(light, k) / num(light, &format!("{k}_max"));
+    let (e, g) = (share("exposure"), share("gain"));
+    if e >= 0.9 && g >= 0.9 {
+        return Outcome::Manual { todo: format!("The {name} camera sees no light (black at its longest exposure and highest gain): it is covered or in the dark. Uncover it \
+            (the phone lies on it? turn it over) or repeat it in daylight. If the picture stays black then, the camera is broken.") };
+    }
+    let how = if e.is_nan() || g.is_nan() { "its exposure isn't known".to_string() } else { format!("exposure at {:.0} %, gain at {:.0} % of the most", e * 100.0, g * 100.0) };
+    fail(format!("{name} camera, {asked}: every frame is black, and it isn't for want of light: {how} after {EXPOSED} frames"),
+         format!("{SOURCE} light(), RawAe; libcamera's exposure control; the sensor's driver (dmesg)"))
+}
+
 /// One camera streams as asked, the host runs it and nothing else, and switches it off after.
 fn check(c: &mut dyn Ctx, r: &mut dyn Rig, vm_cam: &Value, name: &str, want: (u64, u64, f64), extra: Value) -> Step<(String, Value)> {
     let mut a = json!({"node": vm_cam["node"], "width": want.0, "height": want.1, "fps": want.2, "fourcc": "NV12"});
@@ -310,10 +340,11 @@ fn check(c: &mut dyn Ctx, r: &mut dyn Rig, vm_cam: &Value, name: &str, want: (u6
         a[k] = v.clone();
     }
     let asked = format!("{}x{}@{:.0} {}", want.0, want.1, want.2, a["fourcc"].as_str().unwrap_or("?"));
-    let (format, frames, first, st) = shoot(c, r, a.clone(), 14).map_err(|o| match o {
+    let named = |o| match o {
         Outcome::Fail { what, look_at } => fail(format!("{name} camera, {asked}: {what}"), look_at),
         o => o,
-    })?;
+    };
+    let (format, mut frames, first, mut st) = shoot(c, r, a.clone(), 14).map_err(named)?;
     let bad = |what: String, look: &str| Err(fail(format!("{name} camera, {asked}: {what}"), look));
     if format["width"] != want.0 || format["height"] != want.1 || format["fourcc"] != a["fourcc"] {
         return bad(format!("the VM got {format}"), "the kernel's mship-vcam (S_FMT)");
@@ -322,6 +353,22 @@ fn check(c: &mut dyn Ctx, r: &mut dyn Rig, vm_cam: &Value, name: &str, want: (u6
         && format["stride"] != s
     {
         return bad(format!("asked for {s} bytes a line, got {}", format["stride"]), "the kernel's mship-vcam vcam_fill_cap()");
+    }
+    if frames.iter().skip(2).all(black) {
+        // dark: the exposure takes some seconds to rise
+        let (_, more, _, now) = shoot(c, r, a.clone(), EXPOSED).map_err(named)?;
+        frames = more[more.len().saturating_sub(14)..].to_vec();
+        st = now;
+        if frames.iter().all(black) {
+            return Err(dark(name, &asked, &st["light"][name]));
+        }
+    }
+    // the service leaves whole frames out to keep the rate: over a dozen frames one more or less, and the first ones'
+    // uneven start, are most of the allowed 15 %. Off there: counted over many frames, with the same limit
+    let short = rate(&frames[2.min(frames.len() - 1)..]);
+    if short.is_finite() && short > 0.0 && (short / want.2 - 1.0).abs() > RATE {
+        let (_, more, _, now) = shoot(c, r, a.clone(), EXPOSED).map_err(named)?;
+        (frames, st) = (more, now);
     }
     let settled = &frames[2.min(frames.len() - 1)..];
     let shows = match live(settled, want.2) {
@@ -379,10 +426,18 @@ fn turns(c: &mut dyn Ctx, r: &mut dyn Rig) -> Outcome {
         }
         lend(c, true)?;
         let vm = guest_cameras(c, &cams)?;
-        let mut told = vec![];
+        let (mut told, mut covered) = (vec![], vec![]);
         // the first once more at the end: it has to come back after the others
         for i in (1..cams.len()).chain([0]) {
-            told.push(check(c, r, &vm[i], cams[i]["name"].as_str().unwrap_or("?"), start_mode(&cams[i], &vm[i]), json!({}))?.0);
+            match check(c, r, &vm[i], cams[i]["name"].as_str().unwrap_or("?"), start_mode(&cams[i], &vm[i]), json!({})) {
+                Ok((s, _)) => told.push(s),
+                // a covered one doesn't keep the others from their turn (a phone always lies on one side)
+                Err(Outcome::Manual { todo }) => covered.push(todo),
+                Err(o) => return Err(o),
+            }
+        }
+        if !covered.is_empty() {
+            return Err(Outcome::Manual { todo: format!("{}{}", covered.join(" "), if told.is_empty() { String::new() } else { format!(" The others work: {}", told.join("; ")) }) });
         }
         Ok(Outcome::Pass { evidence: told.join("; ") })
     })())
@@ -497,10 +552,11 @@ fn playing(c: &mut dyn Ctx, r: &mut dyn Rig) -> Outcome {
             if !black(&last) {
                 return Err(fail(format!("taken back: the VM's last picture is still the camera's (luma {:.0}); it must get one black frame", num(&last, "mean")), look));
             }
-            let blacks = rest.iter().filter(|f| black(f)).count();
+            // the black ones after the camera's last picture (a sensor's first frames can be black, too)
+            let blacks = rest.iter().rev().take_while(|f| black(f)).count();
             let still = rest[before.min(rest.len())..].iter().filter(|f| !black(f)).count();
             if blacks > 1 {
-                return Err(fail(format!("taken back: {blacks} black frames came, one is expected and then nothing"), look));
+                return Err(fail(format!("taken back: {blacks} black frames came, one is expected and then nothing (black: {:?} of {}, {before} had come when it was taken)", rest.iter().enumerate().filter(|f| black(f.1)).map(|f| f.0).collect::<Vec<_>>(), rest.len()), look));
             }
             // a frame or two were under way
             if still > 3 {

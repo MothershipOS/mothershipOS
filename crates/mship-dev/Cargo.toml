@@ -1,6 +1,6 @@
 [package]
 name = "mship-dev"
-description = "mothershipOS developer tools (on the PC, for the port MSHIP_PORT names): dev link shell, proxy, console, FIT deploy, EDL, UART monitor, NAS backups"
+description = "mothershipOS developer tools (on the PC, for the port MSHIP_PORT names): dev link shell, proxy, console, images onto the phone, EDL, UART monitor, NAS backups"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,3 +12,6 @@ serde_json.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 sha2 = "0.10"
 zstd = { version = "0.13", features = ["zstdmt"] }
+
+[dev-dependencies]
+tempfile = "3"

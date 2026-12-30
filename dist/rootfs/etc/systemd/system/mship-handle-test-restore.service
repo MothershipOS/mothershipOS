@@ -1,0 +1,13 @@
+[Unit]
+Description=mothershipOS handle tests: put back what a run that was cut off left changed
+# only where `mship-dev handles install` put the tests, and after a run that the phone's restart cut off
+ConditionPathExists=/var/lib/mothership/handle-test/mship-handle-test
+ConditionPathExists=/var/lib/mothership/handle-tests.restore.json
+After=mothershipd.service
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/mothership/handle-test/mship-handle-test --restore
+
+[Install]
+WantedBy=multi-user.target

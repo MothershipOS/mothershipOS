@@ -148,11 +148,13 @@ pub struct PowerConf {
     /// s the screen stays off before the phone suspends
     pub sleep_delay: u64,
     pub stay_awake_usb: bool,
+    /// a double tap on mothershipOS's dark screen turns it on (a VM's screen: its own setting)
+    pub double_tap_wake: bool,
 }
 
 impl Default for PowerConf {
     fn default() -> Self {
-        Self { screen_timeout: 60, sleep: true, sleep_delay: 10, stay_awake_usb: true }
+        Self { screen_timeout: 60, sleep: true, sleep_delay: 10, stay_awake_usb: true, double_tap_wake: true }
     }
 }
 
@@ -165,6 +167,9 @@ pub struct PowerStatus {
     /// the daemon's last sleep decision
     pub sleepd: String,
     pub suspends: u64,
+    /// the wake gestures the touchscreen has (mship_core::gesture)
+    #[serde(default)]
+    pub wake_gestures: Vec<String>,
 }
 
 // ---------------------------------------------------------------- battery

@@ -31,7 +31,7 @@ python () {
 
 do_compile[cleandirs] = "${B}/root"
 python do_compile() {
-    import hashlib, json, re, shutil, subprocess
+    import hashlib, json, re, shutil, subprocess, time
     b, u, port = d.getVar('B'), d.getVar('UNPACKDIR'), d.getVar('PORT_DIR')
     root = b + '/root'
     shutil.copytree(u + '/in' + port + '/rootfs', root, symlinks=True, dirs_exist_ok=True)
@@ -52,10 +52,10 @@ python do_compile() {
                 o.write(data)
     if (d.getVar('PORT_PACKAGES') or '').strip():
         shutil.copytree(d.getVar('STAGING_DIR_HOST') + '/usr/local/lib/mothership', root + '/usr/local/lib/mothership', dirs_exist_ok=True)
-    # which sources this is, for the handle tests' results
+    # which sources this is, for the handle tests' results; when, for the clock of a phone that was never online
     os.makedirs(root + '/usr/share/mothership', exist_ok=True)
     with open(root + '/usr/share/mothership/build.json', 'w') as f:
-        json.dump({'device': os.path.basename(port), 'system': d.getVar('SYSTEM_STAMP')}, f)
+        json.dump({'device': os.path.basename(port), 'system': d.getVar('SYSTEM_STAMP'), 'built': int(time.time())}, f)
     # its units: enabled by their [Install], as systemctl enable would
     units = root + '/etc/systemd/system'
     for n in sorted(os.listdir(units)) if os.path.isdir(units) else []:

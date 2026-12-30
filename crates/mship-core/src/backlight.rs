@@ -29,15 +29,19 @@ pub fn get() -> u64 {
     read("brightness").unwrap_or(0)
 }
 
-/// The saved brightness as a raw level (default 50 %).
-pub fn saved() -> u64 {
-    let pct = std::fs::read_to_string(DISPLAY_CONF)
+/// The saved brightness in percent (default 50).
+pub fn saved_percent() -> u32 {
+    std::fs::read_to_string(DISPLAY_CONF)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v["brightness"].as_u64())
         .unwrap_or(50)
-        .clamp(1, 100);
-    (max() * pct / 100).max(1)
+        .clamp(1, 100) as u32
+}
+
+/// The saved brightness as a raw level.
+pub fn saved() -> u64 {
+    (max() * saved_percent() as u64 / 100).max(1)
 }
 
 /// The raw levels of a fade from `from` to `to` (both raw, of `max`), `steps` of them after `from`.

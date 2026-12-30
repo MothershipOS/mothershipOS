@@ -23,7 +23,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles, rd, read_uevent, uevents};
 use serde::Serialize;
 use serde_json::json;
@@ -300,6 +300,24 @@ impl Service {
         }
     }
 
+    /// How far the devices got in the VM they are lent to.
+    fn state(&self, vm: &str) -> Report {
+        if self.owner.as_deref() != Some(vm) {
+            return Report::new(Progress::Refused, "not lent");
+        }
+        // crosvm claims a device's interfaces when the guest's driver takes them
+        let used = |p: &String| drivers(p).values().any(|d| d.as_deref() == Some("usbfs"));
+        if self.attached.keys().any(used) {
+            Report::new(Progress::Working, "")
+        } else if !self.failed.is_empty() {
+            Report::new(Progress::Lent, "the VM refused a device that is plugged in")
+        } else if self.attached.is_empty() {
+            Report::new(Progress::Ready, "nothing is plugged in")
+        } else {
+            Report::new(Progress::Ready, "the VM doesn't use what is plugged in")
+        }
+    }
+
     fn control(&mut self, msg: &str) -> String {
         let w: Vec<&str> = msg.split_whitespace().collect();
         let valid = |vm: &str| vm.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)) && Path::new(VMS).join(vm).is_dir();
@@ -322,6 +340,7 @@ impl Service {
                 }
                 "ok".into()
             }
+            ["state", vm] => self.state(vm).reply(),
             ["status", ..] => json!({
                 "owner": self.owner,
                 "devices": devices().into_iter().map(|(p, d)| {
@@ -331,7 +350,7 @@ impl Service {
                 }).collect::<serde_json::Map<_, _>>(),
             })
             .to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -351,6 +370,8 @@ fn serve() -> std::io::Result<()> {
     for_session(Path::new(CTL), 0o660);
     publish_handles("usb", &[Handle::new("usb:host", "mship.usb", "USB devices", "media-removable-symbolic", Direction::Both, "usb")
         .caps(json!({"max_speed": max_speed(), "ports": PORTS}))
+        // crosvm keeps a port that failed to attach while the guest's xHCI wasn't running
+        .needs_guest()
         .control(CTL, None)]);
     log(format!("serving {CTL}; {} USB devices, lent to {}", devices().len(), s.owner.as_deref().unwrap_or("nobody")));
     loop {
@@ -403,6 +424,16 @@ fn max_speed() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_works_without_a_device_in_use() {
+        let mut s = Service { exclude: vec![], owner: None, attached: BTreeMap::new(), failed: BTreeMap::new(), revoked: "revoked", billboards: vec![] };
+        assert_eq!(s.state("a").state, Progress::Refused);
+        s.owner = Some("a".into());
+        assert_eq!(s.state("a").state, Progress::Ready);
+        s.failed.insert(("1-1".into(), 1, "a".into()), Instant::now());
+        assert_eq!(s.state("a").state, Progress::Lent);
+    }
 
     #[test]
     fn names_and_answers() {

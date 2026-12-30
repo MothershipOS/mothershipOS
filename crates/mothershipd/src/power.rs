@@ -1,17 +1,21 @@
-//! Power: mship.power 1.0 (docs/contracts/mship.power-1.md).
+//! Power: mship.power 1.x (docs/contracts/mship.power-1.md).
 //!
 //! Every participant states what it wants; the host decides. Participants: "mothershipOS" (built here from the
 //! phone's screen, USB dev link, external display, charging) and every running VM. A VM's vote comes from its guest
 //! adapter over vsock if it has one (host CID 2, port 7720; 4-byte big-endian length + UTF-8 JSON, as mship.wifi),
-//! identified by the peer CID (vm.json "cid"); otherwise the host builds it from what it sees of the VM: its
+//! identified by the peer CID (mship_core::vmnet); otherwise the host builds it from what it sees of the VM: its
 //! display (on, or blanked: the presenter reports `vm.display`) and its video decoder sessions (crosvm has the
 //! decoder open). A running VM without either is "unknown" and blocks sleep.
 //!
-//! Every pass (2 s): sleep is allowed when every participant is fresh and either sleeping/suspended or not active
+//! Every pass (when something changed: events.rs): sleep is allowed when every participant is fresh and either sleeping/suspended or not active
 //! with may_sleep; floors (the highest level asked for) go to CPU scaling_min_freq and GPU devfreq min_freq, below
 //! the caps the host sets (CPU mode, CPU guard); codec is recorded only. A VM's own display output follows its vote.
 //! The phone suspends (suspend-to-idle) once its screen has been off for the sleep delay and sleep is allowed; it
 //! powers off at critical battery.
+//!
+//! A VM whose vm.json has the slot mship.power decides itself when it sleeps (Android's wakelocks): with its screen off it
+//! still blocks until it has suspended itself. Its next alarm (mship.alarm) comes with vm.sleep; [`alarm`] wakes the phone
+//! and the VM before it is due. Whoever has something else for a sleeping VM asks for vm.wake with the reason.
 //!
 //! VM sleep: a guest suspends itself (its kernel's PSCI SYSTEM_SUSPEND: crosvm parks it and asks for vm.sleep;
 //! or "sleep" over a guest adapter's channel), or the host puts it to sleep (vm.sleep). The VM's vCPUs are frozen (crosvm suspend), its display output
@@ -21,14 +25,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use mship_core::api::{Level, PowerState, Resource, SleepVerdict, Vote, VoteRequest, VoteState, POWER_VSOCK_PORT};
+use mship_core::api::{Level, PowerState, Resource, SleepStats, SleepVerdict, Vote, VoteRequest, VoteState, WakeReason, POWER_VSOCK_PORT};
+use mship_core::crosvm;
 use mship_core::status::GuardState;
 use mship_host::util::{Result, fail, load_value, rd, rd_u64, run, wr};
 use mship_host::{power as hpower, vm};
 use serde_json::{Value, json};
+
+use crate::alarm;
+use crate::events;
 
 const CPUFREQ: &str = "/sys/devices/system/cpu/cpufreq";
 /// the GPU's devfreq, the battery and the USB device controller's state (mship_core::device; empty paths read as
@@ -44,13 +52,18 @@ fn batt() -> PathBuf {
 fn udc_state() -> PathBuf {
     std::fs::read_dir("/sys/class/udc").ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).map(|e| e.path().join("state")).unwrap_or_default()
 }
-const CROSVM: &str = "/opt/mship-gpu/bin/crosvm";
 const USB_CTL: &str = "/run/mothership/usb.sock";
-const VERSIONS: &[&str] = &["1.0"];
+const VERSIONS: &[&str] = &["1.0", "1.1"];
 /// s without a set/heartbeat from a guest: its vote no longer counts
 const STALE: f64 = 150.0;
 const MAX_MSG: u32 = 64 * 1024;
 const CRITICAL_PCT: i64 = 2;
+/// The phone sleeps again this long after a wake that didn't turn the screen on, once every VM sleeps
+const AGAIN: Duration = Duration::from_secs(1);
+/// A wake asked for a VM that still ran counts for a suspend this soon after it: the two crossed
+const CROSSED: Duration = Duration::from_secs(2);
+/// a phone about to suspend that has a VM to run: it wakes again this much later, in case it did suspend
+const GUARD_MS: u64 = 4000;
 /// _IOW('E', 0x90, int)
 const EVIOCGRAB: libc::c_ulong = 0x40044590;
 const EV_KEY: u16 = 1;
@@ -146,9 +159,7 @@ fn running_vms() -> BTreeMap<String, Value> {
 }
 
 fn vm_for_cid(cid: u32) -> Option<String> {
-    vm::names().into_iter().find(|n| {
-        load_value(Path::new(vm::VMS).join(n).join("vm.json")).is_some_and(|c| c["cid"].as_u64() == Some(cid as u64))
-    })
+    mship_core::vmnet::by_cid(cid).map(|n| n.vm)
 }
 
 /// The phone's own vote: what mothershipOS itself needs.
@@ -245,32 +256,61 @@ pub fn vm_display(vm: &str, on: bool) {
 
 /// The vote of a VM without a guest adapter, from what the host sees: its display, and its video decoder sessions
 /// (crosvm has the decoder's /dev/video* open while the guest decodes).
-fn seen_vote(vm: &str, display_on: bool, name: Option<String>) -> Vote {
+/// `itself`: the guest suspends itself when nothing in it needs to run ([`sleeps_itself`]), so a dark screen says nothing yet.
+fn seen_vote(vm: &str, display_on: bool, itself: bool, name: Option<String>) -> Vote {
     let decoding = decoder_open(vm);
     let demand = if decoding { BTreeMap::from([(Resource::Codec, Level::High)]) } else { BTreeMap::new() };
     let (state, reason) = match (display_on, decoding) {
         (true, _) => (VoteState::Active, "display on"),
         (false, true) => (VoteState::ScreenOff, "display blanked, decoding video"),
+        (false, false) if itself => (VoteState::ScreenOff, "display blanked, something in it still runs"),
         (false, false) => (VoteState::ScreenOff, "display blanked"),
     };
-    Vote { state, may_sleep: !display_on && !decoding, demand, reason: reason.into(), seq: 0, updated: Some(now()),
+    Vote { state, may_sleep: !display_on && !decoding && !itself, demand, reason: reason.into(), seq: 0, updated: Some(now()),
            source: "host".into(), name }
 }
 
-/// The VM's crosvm (the process with its control socket on the command line) has a video device open.
+/// Does this VM suspend itself (its vm.json has the slot mship.power)?
+fn sleeps_itself(conf: &Value) -> bool {
+    conf["slots"].as_object().is_some_and(|s| s.values().any(|x| x["contract"] == "mship.power"))
+}
+
+/// ms the phone was suspended since it started
+fn suspended_ms() -> u64 {
+    alarm::clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(alarm::clock_ms(libc::CLOCK_MONOTONIC))
+}
+
+/// The interrupt that ended the last suspend: "35 pm8xxx_rtc_alarm".
+fn wake_irq() -> Option<String> {
+    let n = rd("/sys/power/pm_wakeup_irq", "");
+    let n = n.trim();
+    (!n.is_empty()).then(|| irq_name(n, &rd("/proc/interrupts", "")))
+}
+
+fn irq_name(n: &str, table: &str) -> String {
+    let line = table.lines().find(|l| l.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(':')));
+    match line.and_then(|l| l.split_whitespace().last()) {
+        Some(name) => format!("{n} {name}"),
+        None => n.to_string(),
+    }
+}
+
+/// Is the display of `vm` off: its guest blanked it, or mothershipd switched it off by the VM's vote?
+fn dark(vm: &str, screens: &BTreeMap<String, bool>, off: &BTreeMap<String, bool>) -> bool {
+    screens.get(vm) == Some(&false) || off.get(vm) == Some(&true)
+}
+
+/// The VM's crosvm has a video device open.
 fn decoder_open(vm: &str) -> bool {
-    let sock = Path::new(vm::VMS).join(vm).join("crosvm.sock");
-    let sock = sock.to_string_lossy();
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
-        std::fs::read(e.path().join("cmdline")).is_ok_and(|raw| raw.split(|b| *b == 0).any(|a| a == sock.as_bytes()))
-            && std::fs::read_dir(e.path().join("fd")).into_iter().flatten().flatten().any(|fd| {
-                std::fs::read_link(fd.path()).is_ok_and(|l| l.to_string_lossy().starts_with("/dev/video"))
-            })
+    mship_core::vmm::of(&Path::new(vm::VMS).join(vm)).into_iter().any(|p| {
+        std::fs::read_dir(format!("/proc/{p}/fd")).into_iter().flatten().flatten().any(|fd| {
+            std::fs::read_link(fd.path()).is_ok_and(|l| l.to_string_lossy().starts_with("/dev/video"))
+        })
     })
 }
 
-fn crosvm(cmd: &str, vm: &str) -> bool {
-    run("timeout", &["20", CROSVM, cmd, &Path::new(vm::VMS).join(vm).join("crosvm.sock").to_string_lossy()]).ok()
+fn socket(vm: &str) -> PathBuf {
+    vm::socket(&Path::new(vm::VMS).join(vm))
 }
 
 /// Event devices of USB input hardware (the devices the host took back from sleeping VMs).
@@ -285,6 +325,33 @@ fn usb_inputs() -> Vec<String> {
         .collect()
 }
 
+/// Wait for a suspend that was asked for to end: ms it lasted, 0 if there was none. `before`: [`suspended_ms`] before it.
+/// systemctl returns before logind has let the programs prepare (at most 5 s) and the sleep hooks have run.
+fn wait_suspended(before: u64) -> u64 {
+    let (start, mut began) = (Instant::now(), false);
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let ms = suspended_ms().saturating_sub(before);
+        if ms > 20 {
+            return ms;
+        }
+        let state = std::process::Command::new("systemctl").args(["is-active", "systemd-suspend.service"]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let runs = state == "activating" || state == "active";
+        began |= runs;
+        if (began && !runs) || (!began && start.elapsed() > Duration::from_secs(8)) || start.elapsed() > Duration::from_secs(120) {
+            return suspended_ms().saturating_sub(before);
+        }
+    }
+}
+
+fn asleep_text(alarm: Option<u64>, now: u64) -> String {
+    match alarm {
+        Some(a) => format!("asleep; its next alarm is in {} s", a.saturating_sub(now) / 1000),
+        None => "asleep; it set no alarm".into(),
+    }
+}
+
 fn battery_critical() -> bool {
     let cap: Option<i64> = rd(batt().join("capacity"), "").parse().ok();
     cap.is_some_and(|c| c <= CRITICAL_PCT) && rd(batt().join("status"), "") == "Discharging"
@@ -293,6 +360,10 @@ fn battery_critical() -> bool {
 // ---------------------------------------------------------------- the domain
 struct Frozen {
     since: f64,
+    /// CLOCK_BOOTTIME, ms
+    from: u64,
+    /// its next alarm, CLOCK_BOOTTIME, ms
+    alarm: Option<u64>,
     /// it held the USB devices
     usb: bool,
     /// the guest's suspend call, answered "resumed" after the wake
@@ -313,13 +384,39 @@ struct Inner {
     screens: BTreeMap<String, bool>,
     /// the VM the panel is lent to (the handover's display holder)
     panel_holder: Option<String>,
+    slept: BTreeMap<String, SleepStats>,
+    /// VM -> it was to be woken while it ran
+    crossed: HashMap<String, (Instant, WakeReason)>,
+    /// VMs woken so far: a decision to suspend made before the last one doesn't count
+    woken: u64,
+    /// the phone is about to suspend, or does
+    suspending: bool,
+    /// ... but a VM runs: wake it then (CLOCK_BOOTTIME, ms)
+    guard: Option<u64>,
+}
+
+impl Inner {
+    /// When the phone has to run next: a sleeping VM's alarm, early enough.
+    fn next_wake(&self) -> Option<u64> {
+        self.frozen.values().filter_map(|f| f.alarm).map(|a| a.saturating_sub(alarm::EARLY_MS)).chain(self.guard).min()
+    }
+
+    /// The VMs whose alarm is due.
+    fn due(&self, now: u64) -> Vec<String> {
+        self.frozen.iter().filter(|(_, f)| f.alarm.is_some_and(|a| a.saturating_sub(alarm::EARLY_MS) <= now)).map(|(n, _)| n.clone()).collect()
+    }
 }
 
 pub struct Power {
     inner: Mutex<Inner>,
+    /// a VM went to sleep (with [`Self::inner`]): the wake-up watch starts
+    slept: Condvar,
     state: Mutex<PowerState>,
-    /// the phone's screen went off at
-    off_since: Mutex<Option<Instant>>,
+    /// the phone's screen went off at, and how long after that it may suspend
+    off_since: Mutex<Option<(Instant, Duration)>>,
+    /// one freeze or thaw at a time
+    gate: Mutex<()>,
+    clock: alarm::Clock,
     last_log: Mutex<String>,
     /// the daemon's latest sleep line (Settings › Display shows it)
     pub last_decision: Mutex<String>,
@@ -330,8 +427,11 @@ impl Power {
     pub fn new(publish: impl Fn(&PowerState) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner::default()),
+            slept: Condvar::new(),
             state: Mutex::new(PowerState::default()),
             off_since: Mutex::new(None),
+            gate: Mutex::new(()),
+            clock: alarm::Clock::new(),
             last_log: Mutex::new(String::new()),
             last_decision: Mutex::new(String::new()),
             publish: Box::new(publish),
@@ -343,6 +443,8 @@ impl Power {
         std::thread::Builder::new().name("power-vsock".into()).spawn(move || p.vsock_loop()).unwrap();
         let p = self.clone();
         std::thread::Builder::new().name("power-wake".into()).spawn(move || p.wake_loop()).unwrap();
+        let p = self.clone();
+        std::thread::Builder::new().name("power-alarm".into()).spawn(move || p.alarm_loop()).unwrap();
     }
 
     pub fn state(&self) -> PowerState {
@@ -365,7 +467,7 @@ impl Power {
             return false;
         }
         let i = self.inner.lock().unwrap();
-        !i.panel_holder.as_ref().is_some_and(|vm| i.screens.get(vm) == Some(&false))
+        !i.panel_holder.as_ref().is_some_and(|vm| dark(vm, &i.screens, &i.display_off))
     }
 
     // ------------------------------------------------ table
@@ -376,16 +478,19 @@ impl Power {
         let mut i = self.inner.lock().unwrap();
         i.frozen.retain(|n, _| running.contains_key(n)); // stopped while asleep
         i.screens.retain(|n, _| running.contains_key(n));
+        i.slept.retain(|n, _| n == HOST || running.contains_key(n));
+        i.crossed.retain(|_, (t, _)| t.elapsed() < CROSSED);
+        self.clock.set(i.next_wake()); // a VM killed asleep takes its alarm along
         for (n, conf) in &running {
             let name = Some(conf["name"].as_str().unwrap_or(n).to_string());
             let v = if let Some(f) = i.frozen.get(n) {
                 Vote { state: VoteState::Suspended, may_sleep: true, demand: BTreeMap::new(),
-                       reason: "asleep (vCPUs frozen); wakes on a key or the mouse, or Wake".into(), seq: 0,
+                       reason: asleep_text(f.alarm, alarm::clock_ms(libc::CLOCK_BOOTTIME)), seq: 0,
                        updated: Some(f.since), source: "host".into(), name }
             } else {
                 match i.entries.get(n) {
                     Some(e) if t - e.updated.unwrap_or(0.0) <= STALE => Vote { name, ..e.clone() },
-                    None if i.screens.contains_key(n) => seen_vote(n, i.screens[n], name),
+                    None if i.screens.contains_key(n) => seen_vote(n, i.screens[n], sleeps_itself(conf), name),
                     e => Vote {
                         state: VoteState::Unknown, may_sleep: false, demand: BTreeMap::new(),
                         reason: match e {
@@ -397,6 +502,12 @@ impl Power {
                 }
             };
             out.insert(n.clone(), v);
+        }
+        // a phone that can't wake for an alarm stays awake for it
+        if i.frozen.values().any(|f| f.alarm.is_some()) && let Some(why) = alarm::cannot_wake() {
+            let host = out.get_mut(HOST).unwrap();
+            host.reason = if host.may_sleep { format!("a VM's alarm: {why}") } else { format!("{}, a VM's alarm: {why}", host.reason) };
+            host.may_sleep = false;
         }
         // host-side agents count while their vote is fresh
         for (n, e) in &i.entries {
@@ -425,13 +536,21 @@ impl Power {
         i.display_off.retain(|n, _| table.contains_key(n));
     }
 
-    // ------------------------------------------------ the 2 s pass
+    /// When the pass has something to do without anything having changed: the sleep delay is over.
+    pub fn due(&self) -> Option<Duration> {
+        let (off, delay) = (*self.off_since.lock().unwrap())?;
+        let allowed = self.state.lock().unwrap().sleep.allowed;
+        allowed.then(|| delay.saturating_sub(off.elapsed()).max(Duration::from_millis(500)))
+    }
+
+    // ------------------------------------------------ the pass
     pub fn tick(&self, guard: &GuardState) {
         if battery_critical() {
             println!("battery at {}% and discharging: powering off", rd(batt().join("capacity"), "?"));
             run("systemctl", &["poweroff"]);
             return;
         }
+        let woken = self.inner.lock().unwrap().woken;
         let table = self.table();
         let (blockers, floors) = decide(&table);
         self.follow_displays(&table);
@@ -444,6 +563,7 @@ impl Power {
             applied,
             participants: table,
             guard: guard.clone(),
+            slept: self.slept(),
         };
         *self.state.lock().unwrap() = st.clone();
         (self.publish)(&st);
@@ -459,29 +579,85 @@ impl Power {
             *last = line;
         }
         drop(last);
-        self.maybe_suspend(blockers.is_empty());
+        self.maybe_suspend(blockers.is_empty(), woken);
     }
 
-    /// Suspend-to-idle once the screen has been off for the sleep delay and every participant agrees; after every
-    /// wake that did not turn the screen on (RTC, volume key, Wi-Fi) the delay starts again.
-    fn maybe_suspend(&self, allowed: bool) {
+    fn slept(&self) -> BTreeMap<String, SleepStats> {
+        let i = self.inner.lock().unwrap();
+        let mut s = i.slept.clone();
+        for (n, f) in &i.frozen {
+            s.entry(n.clone()).or_default().alarm_ms = f.alarm;
+        }
+        s
+    }
+
+    /// Suspend-to-idle once the screen has been off for the sleep delay and every participant agrees; after a wake that
+    /// did not turn the screen on (an alarm, traffic) as soon as every VM sleeps again.
+    fn maybe_suspend(&self, allowed: bool, woken: u64) {
         let lit = self.panel_lit();
         let mut off = self.off_since.lock().unwrap();
         if lit {
             *off = None;
             return;
         }
-        let since = *off.get_or_insert_with(Instant::now);
-        if !allowed || since.elapsed() < Duration::from_secs(hpower::power_conf().sleep_delay) {
+        let (since, delay) = *off.get_or_insert_with(|| (Instant::now(), Duration::from_secs(hpower::power_conf().sleep_delay)));
+        if !allowed || since.elapsed() < delay {
             return;
+        }
+        *off = Some((Instant::now(), AGAIN)); // the next try, however this one ends
+        drop(off);
+        {
+            // decided from a table that may be old by now: who was woken since, and is an alarm about to be due?
+            let mut i = self.inner.lock().unwrap();
+            let now = alarm::clock_ms(libc::CLOCK_BOOTTIME);
+            if i.woken != woken || i.next_wake().is_some_and(|t| t < now + 3000) {
+                return;
+            }
+            i.suspending = true;
         }
         println!("suspend");
         *self.last_decision.lock().unwrap() = "suspend".into();
-        let t = now();
+        let before = suspended_ms();
         run("systemctl", &["suspend"]);
-        std::thread::sleep(Duration::from_secs(3)); // systemctl returns at once; this runs again after the resume
-        println!("resumed after {:.0} s", now() - t);
-        *off = Some(Instant::now());
+        let slept = wait_suspended(before);
+        let irq = (slept > 0).then(wake_irq).flatten();
+        let mut i = self.inner.lock().unwrap();
+        i.suspending = false;
+        i.guard = None;
+        self.clock.set(i.next_wake());
+        if slept > 0 {
+            let s = i.slept.entry(HOST.into()).or_default();
+            s.sleeps += 1;
+            s.asleep_ms += slept;
+            s.irq = irq.clone();
+        }
+        drop(i);
+        match slept {
+            0 => println!("did not suspend"),
+            ms => println!("suspended {}.{:03} s, woken by {}", ms / 1000, ms % 1000, irq.as_deref().unwrap_or("?")),
+        }
+        *self.off_since.lock().unwrap() = Some((Instant::now(), AGAIN));
+        events::kick();
+    }
+
+    /// Alarms of sleeping VMs, and a VM that was woken while the phone went to sleep.
+    fn alarm_loop(self: Arc<Self>) {
+        loop {
+            if !self.clock.wait() {
+                println!("mship.alarm: no timer: a phone with a VM's alarm stays awake");
+                return;
+            }
+            let now = alarm::clock_ms(libc::CLOCK_BOOTTIME);
+            let due = self.inner.lock().unwrap().due(now);
+            for vm in &due {
+                self.thaw(vm, WakeReason::Alarm);
+            }
+            let mut i = self.inner.lock().unwrap();
+            if i.guard.is_some_and(|g| g <= now) {
+                i.guard = i.suspending.then_some(now + GUARD_MS);
+            }
+            self.clock.set(i.next_wake());
+        }
     }
 
     // ------------------------------------------------ API
@@ -489,6 +665,7 @@ impl Power {
     pub fn set_display(&self, vm: &str, on: bool) {
         if self.inner.lock().unwrap().screens.insert(vm.into(), on) != Some(on) {
             println!("{vm}: guest display {}", if on { "on" } else { "blanked" });
+            events::kick();
         }
     }
 
@@ -499,6 +676,7 @@ impl Power {
 
     pub fn set_vote(&self, participant: &str, r: VoteRequest) {
         self.inner.lock().unwrap().entries.insert(participant.into(), vote_from(r, "host-agent"));
+        events::kick();
     }
 
     // ------------------------------------------------ guest channel (vsock)
@@ -518,17 +696,17 @@ impl Power {
                 };
                 match op.as_str() {
                     "hello" => {
-                        let ok = m["contract"] == "mship.power"
-                            && m["versions"].as_array().is_some_and(|v| v.iter().any(|x| VERSIONS.contains(&x.as_str().unwrap_or(""))));
-                        if !ok {
+                        // the newest both speak
+                        let version = VERSIONS.iter().rev().find(|v| m["contract"] == "mship.power" && m["versions"].as_array().is_some_and(|o| o.iter().any(|x| x == *v)));
+                        let Some(version) = version else {
                             send(&mut conn, &reply(-71, json!({"error": format!("supported: {VERSIONS:?}")})))?;
                             return Ok(());
-                        }
+                        };
                         hello = true;
-                        send(&mut conn, &reply(0, json!({"version": VERSIONS[0], "states": ["active", "idle", "screen_off", "sleeping", "suspended"],
+                        send(&mut conn, &reply(0, json!({"version": version, "states": ["active", "idle", "screen_off", "sleeping", "suspended"],
                                                           "levels": ["low", "balanced", "high"], "resources": ["cpu", "gpu", "codec"],
                                                           "heartbeat_s": 60, "stale_s": STALE})))?;
-                        println!("{vm}: hello {}", VERSIONS[0]);
+                        println!("{vm}: hello {version}");
                     }
                     _ if !hello => send(&mut conn, &reply(-71, json!({"error": "hello first"})))?,
                     "set" => {
@@ -555,13 +733,14 @@ impl Power {
                             println!("{vm}: {}{}{} ({})", state_name(v.state), if v.may_sleep { " may sleep" } else { "" },
                                      if v.demand.is_empty() { String::new() } else { format!(" {}", serde_json::to_string(&v.demand).unwrap()) },
                                      v.reason);
+                            events::kick();
                         }
                         send(&mut conn, &reply(0, json!({})))?;
                     }
                     "sleep" => {
                         // the guest's own suspend: freeze it, answer "resumed" after the wake
                         let waiter = conn.try_clone().ok();
-                        match self.freeze(&vm, waiter) {
+                        match self.freeze(&vm, waiter, false, None) {
                             Ok(()) => send(&mut conn, &reply(0, json!({})))?,
                             Err(e) => send(&mut conn, &reply(-16, json!({"error": e.0})))?,
                         }
@@ -586,6 +765,7 @@ impl Power {
             // no connection left: no vote, it blocks
             i.sessions.remove(&vm);
             i.entries.remove(&vm);
+            events::kick();
         }
     }
 
@@ -617,8 +797,10 @@ impl Power {
     }
 
     // ------------------------------------------------ VM sleep (host-side freeze)
-    /// Put a running crosvm VM to sleep.
-    pub fn freeze(&self, vm_name: &str, waiter: Option<vsock::VsockStream>) -> Result<()> {
+    /// Put a running crosvm VM to sleep. `by_guest`: it suspended itself and is parked already. `alarm`: when it has to run
+    /// again (CLOCK_BOOTTIME, ms).
+    pub fn freeze(&self, vm_name: &str, waiter: Option<vsock::VsockStream>, by_guest: bool, alarm: Option<u64>) -> Result<()> {
+        let _gate = self.gate.lock().unwrap();
         if self.inner.lock().unwrap().frozen.contains_key(vm_name) {
             return Ok(());
         }
@@ -626,7 +808,20 @@ impl Power {
         if !vm::running(&d) || !d.join("crosvm.sock").exists() {
             return fail("not a running crosvm VM");
         }
-        self.inner.lock().unwrap().frozen.insert(vm_name.into(), Frozen { since: now(), usb: false, waiter });
+        let crossed = self.inner.lock().unwrap().crossed.remove(vm_name);
+        if by_guest && let Some((_, reason)) = crossed.filter(|(t, _)| t.elapsed() < CROSSED) {
+            // what should wake it came while it went to sleep
+            println!("{vm_name}: suspended itself, runs again ({})", reason.name());
+            let mut i = self.inner.lock().unwrap();
+            let s = i.slept.entry(vm_name.into()).or_default();
+            s.sleeps += 1;
+            *s.wakes.entry(reason).or_default() += 1;
+            s.last_wake = Some(reason);
+            drop(i);
+            return crosvm::resume(&socket(vm_name)).or_else(|e| fail(format!("crosvm resume failed: {e}")));
+        }
+        self.inner.lock().unwrap().frozen.insert(vm_name.into(),
+            Frozen { since: now(), from: alarm::clock_ms(libc::CLOCK_BOOTTIME), alarm: None, usb: false, waiter });
         let owner = serde_json::from_str::<Value>(&usb_ctl("status")).ok().and_then(|v| v["owner"].as_str().map(String::from));
         if owner.as_deref() == Some(vm_name) {
             // take the keyboard/mouse back: the host watches them for the wake-up
@@ -635,36 +830,79 @@ impl Power {
                 f.usb = taken;
             }
         }
-        if !crosvm("suspend", vm_name) {
-            self.thaw(vm_name, "freeze failed");
-            return fail("crosvm suspend failed");
+        if let Err(e) = crosvm::suspend(&socket(vm_name)) {
+            self.thaw_now(vm_name, WakeReason::Other);
+            return fail(format!("crosvm suspend failed: {e}"));
         }
         vm_display(vm_name, false);
         let mut i = self.inner.lock().unwrap();
         i.display_off.insert(vm_name.into(), true);
-        let usb = i.frozen.get(vm_name).is_some_and(|f| f.usb);
-        println!("{vm_name}: asleep{}", if usb { " (USB devices back on the host)" } else { "" });
+        i.slept.entry(vm_name.into()).or_default().sleeps += 1;
+        let usb = i.frozen.get_mut(vm_name).is_some_and(|f| {
+            f.alarm = alarm;
+            f.usb
+        });
+        self.clock.set(i.next_wake());
+        println!("{vm_name}: asleep{}{}", alarm.map_or(String::new(), |a| format!(", alarm in {} s", a.saturating_sub(alarm::clock_ms(libc::CLOCK_BOOTTIME)) / 1000)),
+                 if usb { " (USB devices back on the host)" } else { "" });
+        drop(i);
+        self.slept.notify_all();
+        events::kick();
         Ok(())
     }
 
-    pub fn thaw(&self, vm_name: &str, why: &str) -> bool {
-        let Some(f) = self.inner.lock().unwrap().frozen.remove(vm_name) else { return false };
-        vm_display(vm_name, true);
+    /// Something is there for a VM: it runs if it slept. false: it doesn't sleep (one just falling asleep runs again).
+    pub fn wake(&self, vm_name: &str, reason: WakeReason) -> bool {
+        if self.thaw(vm_name, reason) {
+            return true;
+        }
+        self.inner.lock().unwrap().crossed.insert(vm_name.into(), (Instant::now(), reason));
+        // parked, and mothershipd doesn't know (it restarted since): harmless for one that runs
+        if reason != WakeReason::Network && vm::running(&Path::new(vm::VMS).join(vm_name)) {
+            let _ = crosvm::resume(&socket(vm_name));
+        }
+        false
+    }
+
+    pub fn thaw(&self, vm_name: &str, why: WakeReason) -> bool {
+        let _gate = self.gate.lock().unwrap();
+        self.thaw_now(vm_name, why)
+    }
+
+    fn thaw_now(&self, vm_name: &str, why: WakeReason) -> bool {
+        let f = {
+            let mut i = self.inner.lock().unwrap();
+            let Some(f) = i.frozen.remove(vm_name) else { return false };
+            let s = i.slept.entry(vm_name.into()).or_default();
+            s.asleep_ms += alarm::clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(f.from);
+            *s.wakes.entry(why).or_default() += 1;
+            s.last_wake = Some(why);
+            i.woken += 1;
+            if i.suspending {
+                i.guard = Some(alarm::clock_ms(libc::CLOCK_BOOTTIME) + GUARD_MS);
+            }
+            self.clock.set(i.next_wake());
+            f
+        };
+        vm_display(vm_name, true); // stays off if the guest itself blanked it
         // the next pass switches it off again if the guest is still blanked
         self.inner.lock().unwrap().display_off.insert(vm_name.into(), false);
-        let ok = crosvm("resume", vm_name);
+        let ok = crosvm::resume(&socket(vm_name)).is_ok();
         if f.usb {
             usb_ctl(&format!("attach {vm_name}"));
         }
         if let Some(mut w) = f.waiter {
             // the guest's suspend call returns: its resume path runs (GNOME shows the lock screen)
-            let _ = send(&mut w, &json!({"op": "resumed", "id": 0, "reason": why}));
+            let _ = send(&mut w, &json!({"op": "resumed", "id": 0, "reason": why.name()}));
         }
         // keep its pre-sleep vote (it could not refresh it while frozen)
         if let Some(e) = self.inner.lock().unwrap().entries.get_mut(vm_name) {
             e.updated = Some(now());
         }
-        println!("{vm_name}: woken ({why}){}", if ok { "" } else { ", crosvm resume FAILED" });
+        println!("{vm_name}: woken ({}){}{}", why.name(),
+                 f.alarm.filter(|_| why == WakeReason::Alarm).map_or(String::new(), |a| format!(", {} ms before its alarm", a as i64 - alarm::clock_ms(libc::CLOCK_BOOTTIME) as i64)),
+                 if ok { "" } else { ", crosvm resume FAILED" });
+        events::kick();
         ok
     }
 
@@ -679,13 +917,14 @@ impl Power {
             fds.clear();
         };
         loop {
-            let sleepers: Vec<String> =
-                self.inner.lock().unwrap().frozen.iter().filter(|(_, f)| f.usb).map(|(n, _)| n.clone()).collect();
-            if sleepers.is_empty() {
+            let sleepers = |i: &Inner| i.frozen.iter().filter(|(_, f)| f.usb).map(|(n, _)| n.clone()).collect::<Vec<String>>();
+            let mut i = self.inner.lock().unwrap();
+            if sleepers(&i).is_empty() {
                 close_all(&mut fds);
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
+                i = self.slept.wait_while(i, |i| sleepers(i).is_empty()).unwrap();
             }
+            let sleepers = sleepers(&i);
+            drop(i);
             for dev in usb_inputs() {
                 if fds.contains_key(&dev) {
                     continue;
@@ -698,11 +937,11 @@ impl Power {
                 }
             }
             if fds.is_empty() {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_secs(2));
                 continue;
             }
             let mut pfds: Vec<libc::pollfd> = fds.values().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
-            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 500) };
+            unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 2000) };
             let mut woke = false;
             let mut dead = vec![];
             for p in pfds.iter().filter(|p| p.revents != 0) {
@@ -731,7 +970,7 @@ impl Power {
             if woke {
                 close_all(&mut fds); // release before the devices go back to the VM
                 for v in &sleepers {
-                    self.thaw(v, "input");
+                    self.thaw(v, WakeReason::Input);
                 }
             }
         }
@@ -745,6 +984,15 @@ mod tests {
     fn vote(state: VoteState, may_sleep: bool, demand: &[(Resource, Level)]) -> Vote {
         Vote { state, may_sleep, demand: demand.iter().copied().collect(), reason: state_name(state), seq: 0,
                updated: None, source: "guest".into(), name: None }
+    }
+
+    #[test]
+    fn a_display_is_dark_by_its_guest_or_by_our_order() {
+        let m = |on: bool| BTreeMap::from([("a".to_string(), on)]);
+        assert!(dark("a", &m(false), &m(false)));
+        assert!(dark("a", &m(true), &m(true)), "switched off by the VM's vote, the guest didn't blank");
+        assert!(!dark("a", &m(true), &m(false)));
+        assert!(!dark("b", &m(false), &m(true)));
     }
 
     #[test]
@@ -785,6 +1033,51 @@ mod tests {
         assert_eq!(freq_floor(&t, 1800, Level::Low), 300);
         assert_eq!(freq_floor(&t, 1800, Level::Balanced), 900);
         assert_eq!(freq_floor(&t, 1200, Level::High), 1200); // never above the cap
+    }
+
+    #[test]
+    fn a_vm_that_sleeps_itself_blocks_until_it_does() {
+        assert!(asleep(&seen_vote("none", false, false, None)));
+        assert!(!asleep(&seen_vote("none", false, true, None)));
+        assert!(sleeps_itself(&json!({"slots": {"system_power": {"contract": "mship.power", "version": "1.1"}}})));
+        assert!(!sleeps_itself(&json!({"slots": {"power": {"contract": "mship.display-power", "version": "1.0"}}})));
+    }
+
+    fn frozen(alarm: Option<u64>) -> Frozen {
+        Frozen { since: 0.0, from: 0, alarm, usb: false, waiter: None }
+    }
+
+    #[test]
+    fn the_earliest_alarm_wakes_the_phone_and_only_its_vm() {
+        let mut i = Inner::default();
+        assert_eq!(i.next_wake(), None);
+        i.frozen.insert("silent".into(), frozen(None));
+        assert_eq!(i.next_wake(), None);
+        i.frozen.insert("late".into(), frozen(Some(900_000)));
+        i.frozen.insert("early".into(), frozen(Some(300_000)));
+        assert_eq!(i.next_wake(), Some(300_000 - alarm::EARLY_MS));
+        assert!(i.due(300_000 - alarm::EARLY_MS - 1).is_empty());
+        assert_eq!(i.due(300_000 - alarm::EARLY_MS), ["early"]);
+        // killed with its alarm: the other's is next
+        i.frozen.remove("early");
+        assert_eq!(i.next_wake(), Some(900_000 - alarm::EARLY_MS));
+        // in the past, and before the lead: at once
+        i.frozen.insert("past".into(), frozen(Some(5)));
+        assert_eq!((i.next_wake(), i.due(10)), (Some(0), vec!["past".to_string()]));
+    }
+
+    #[test]
+    fn a_vm_woken_while_the_phone_falls_asleep_wakes_it() {
+        let mut i = Inner { suspending: true, guard: Some(7000), ..Default::default() };
+        i.frozen.insert("b".into(), frozen(Some(60_000)));
+        assert_eq!(i.next_wake(), Some(7000));
+    }
+
+    #[test]
+    fn names_the_irq() {
+        let t = "           CPU0\n 35:  1  pmic_arb 6357248 Edge      pm8xxx_rtc_alarm\n135: 0 GICv3 5 Level other\n";
+        assert_eq!(irq_name("35", t), "35 pm8xxx_rtc_alarm");
+        assert_eq!(irq_name("5", t), "5");
     }
 
     #[test]

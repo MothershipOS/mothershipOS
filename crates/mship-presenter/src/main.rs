@@ -8,9 +8,10 @@
 //! - MSHIP_VM_MODE=<W>x<H>: preferred mode on it (highest refresh of that size), when the display has it
 //! - MSHIP_VM_PRESENT: "zerocopy" = scan out the guest's own buffers; "copy" = scan out a GPU copy of each frame.
 //!   A guest whose flips complete at once (stock virtio-gpu has no real vblank) draws its next frame into the buffer
-//!   still on screen: half-drawn frames flash. The copy can't be touched. Default: zero copy until the guest is seen
-//!   drawing into a buffer on screen (a GPU write pending on it as the next frame replaces it), copies from then on;
-//!   guests that fence their flushes (guest/drivers/virtio_gpu) never do and stay zero copy
+//!   still on screen: half-drawn frames flash. The copy can't be touched. Default: zero copy, and copies for a while
+//!   when the guest is seen drawing into buffers on screen again and again (a GPU write pending on one as the next frame
+//!   replaces it; `copying`); guests that fence their flushes (guest/drivers/virtio_gpu) do so only after a frame that
+//!   took longer than they wait
 //! - MSHIP_VM_DISPLAY_STATS=1: once a second the frames, and how many reached the display unfinished ("unfinished")
 //!   or were drawn into while on screen ("overdrawn")
 //!
@@ -20,21 +21,25 @@
 //! display (`swaymsg lease_output DSI-1 on`, done by mothershipd when the VM gets it) it takes the lease and
 //! page-flips the VM's frames on the leased CRTC/plane with atomic KMS, pacing the guest with real vsync (frame
 //! callbacks complete on page flip). When sway revokes the lease the display goes back to sway and frames are just
-//! dropped. The guest's display power drives the display: SIGUSR1 = off (CRTC off: panel and backlight off, frames
-//! dropped), SIGUSR2 = on again (modeset + the current frame); the launcher sends these on Android's display power
-//! changes, mothershipd when a VM's mship.power vote says its screen is off or the VM sleeps.
+//! dropped. The guest's display power drives the display: off = CRTC off (panel and backlight off, the newest frame
+//! kept), on = modeset + that frame. The launcher writes the guest's word (GUEST_POWER) and sends SIGHUP; mothershipd
+//! sends SIGUSR1 (off) and SIGUSR2 (on) when a VM's mship.power vote says its screen is off or the VM sleeps.
+//!
+//! What it saw of the display (lease, frames, the guest's screen) is in `<vm dir>/display.state` for mothershipd's handover
+//! states.
 //!
 //! Frames: client dmabufs are scanned out directly (or copied, MSHIP_VM_PRESENT=copy), wl_shm frames are copied
-//! into dumb buffers. With the gfxstream GL shim the guest's scanout buffers arrive as dmabufs over <socket>-zc
-//! ([`zc`]) and crosvm's own frames only pace.
+//! into dumb buffers.
 
+mod copying;
 mod kms;
 mod lease;
-mod zc;
+mod report;
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use drm::control::framebuffer;
@@ -61,7 +66,9 @@ use smithay::wayland::shell::xdg::{PopupSurface, PositionerState, ToplevelSurfac
 use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::{delegate_compositor, delegate_dmabuf, delegate_seat, delegate_shm, delegate_xdg_shell};
 
+use copying::{Auto, Copying};
 use kms::{Commit, Kms, Planes};
+use mship_core::handle::{DISPLAY_STATE, GUEST_POWER, Progress, Report, Seen};
 
 pub fn log(msg: impl AsRef<str>) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -79,19 +86,88 @@ struct CopySlot {
 
 /// What is (or goes) on screen.
 enum Scan {
-    /// a dumb buffer (copied shm frame) or nothing held
     None,
+    /// one of ours a shm frame was copied into
+    Dumb(framebuffer::Handle),
     /// a client dmabuf scanned out directly (held until replaced)
     Client(WlBuffer, framebuffer::Handle),
     Copy(usize),
-    Zc(usize),
+}
+
+/// The guest's screen. Each of these alone keeps it off: a guest whose screen is off may still set up its display (a
+/// new window), and that must not light the panel.
+#[derive(Clone, Copy, Default)]
+struct Screen {
+    /// its own word (mship.display-power)
+    off: bool,
+    /// the host switched the VM's display off (SIGUSR1), until it switches it on (SIGUSR2) or the guest shows anew
+    host_off: bool,
+    /// it blanked its display (crosvm closed its window), until it shows a frame again
+    blanked: bool,
+}
+
+impl Screen {
+    fn on(self) -> bool {
+        self.guest_on() && !self.host_off
+    }
+
+    /// What mothershipd hears: without its own order. That one follows from the guest's state and can come late, when the
+    /// guest shows again already; told back as the guest's, it would never be taken back.
+    fn guest_on(self) -> bool {
+        !self.off && !self.blanked
+    }
+}
+
+/// Is the guest's screen off by its last word (GUEST_POWER's text)?
+fn guest_off(said: Option<&str>) -> bool {
+    said.is_some_and(|s| s.trim() == "off")
+}
+
+/// The display goes off with `flipping` on its way in place of `shown`: the one to show when it comes on again (the
+/// newest), and the one to give back.
+fn kept(shown: Scan, flipping: Scan) -> (Scan, Scan) {
+    match flipping {
+        Scan::None => (shown, Scan::None),
+        f => (f, shown),
+    }
+}
+
+/// When frames that aren't shown are done: one per refresh of the panel.
+struct Pace {
+    period: Duration,
+    last: Option<Instant>,
+    /// a timer is set for the next
+    waiting: bool,
+}
+
+impl Pace {
+    fn new(hz: u32) -> Self {
+        Self { period: Duration::from_secs(1) / hz.max(1), last: None, waiting: false }
+    }
+
+    /// A frame came: how long until it is done (None: now, the last one was a refresh ago or more).
+    fn next(&mut self, now: Instant) -> Option<Duration> {
+        let wait = self.last.map_or(Duration::ZERO, |l| (l + self.period).saturating_duration_since(now));
+        if wait.is_zero() {
+            self.sent(now);
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// One is done, on the grid of the one before: a late timer doesn't slow the rate.
+    fn sent(&mut self, now: Instant) {
+        self.last = Some(match self.last.map(|l| l + self.period) {
+            Some(due) if due <= now && now - due < self.period => due,
+            _ => now,
+        });
+    }
 }
 
 /// A frame waiting for the flip in progress (the newest wins).
 enum Queued {
     Client(WlBuffer),
     Copy(usize),
-    Zc(usize),
 }
 
 #[derive(Default)]
@@ -121,10 +197,17 @@ pub struct State {
     seat_state: SeatState<State>,
     _seat: Seat<State>,
     renderer: GlesRenderer,
-    /// copy mode: the allocator and its buffers (at the leased mode's size)
-    copy: Option<(GbmAllocator<OwnedFd>, Vec<CopySlot>)>,
-    /// zero copy by default: the allocator for copies, should the guest draw into a buffer on screen
-    fallback: Option<GbmAllocator<OwnedFd>>,
+    /// for copies: the allocator and its buffers (at the leased mode's size; none while nothing is copied)
+    copier: (GbmAllocator<OwnedFd>, Vec<CopySlot>),
+    copying: Copying,
+    /// a frame couldn't be shown and the guest was told it is done: it may draw into the buffer still on screen
+    unshown: bool,
+    /// frames refused by the display in a row, and why
+    refused: (u32, String),
+    /// a frame of the guest was on the display since the lease began
+    seen: bool,
+    /// what display.state says
+    told: Option<Now>,
     /// stats: the buffer on screen was already counted as drawn into
     overdrawn: bool,
     pub lease: lease::Lease,
@@ -138,18 +221,85 @@ pub struct State {
     early: Option<WlBuffer>,
     /// surfaces waiting for a frame callback
     pending_frame: Vec<WlSurface>,
+    pace: Pace,
     pub toplevel: Option<ToplevelSurface>,
     /// the guest's screen is off
     pub panel_off: bool,
-    /// the guest blanked its display (crosvm closed its window)
-    blanked: bool,
-    /// the VM (its directory's name), told to mothershipd with its display state
-    vm: Option<String>,
-    pub zc: zc::Zc,
+    /// why it is off
+    screen: Screen,
+    /// the guest's display state, to mothershipd (a thread sends it, in order)
+    teller: Option<Sender<bool>>,
+    report: report::Report,
     start: Instant,
 }
 
+/// What display.state is made of.
+#[derive(Debug, Clone, PartialEq)]
+struct Now {
+    output: String,
+    lease: bool,
+    window: bool,
+    seen: bool,
+    off: bool,
+    copying: bool,
+    refused: Option<String>,
+}
+
+impl Now {
+    fn report(&self) -> Report {
+        let off = "the VM's screen is off";
+        let (state, why) = if !self.lease {
+            (Progress::Lent, "the display hasn't changed over to the VM".to_string())
+        } else if let Some(e) = &self.refused {
+            (Progress::Lent, format!("the display refuses the VM's frames: {e}"))
+        } else if self.seen {
+            (Progress::Working, if self.off { off } else if self.copying { "its frames are copied: it draws into the picture on screen" } else { "" }.into())
+        } else if self.off {
+            (Progress::Ready, off.into())
+        } else if self.window {
+            (Progress::Ready, String::new())
+        } else {
+            (Progress::Lent, "the VM hasn't switched its display on yet".into())
+        };
+        Report::new(state, why)
+    }
+}
+
 impl State {
+    fn write_state(&mut self) {
+        let Some(d) = &self.vm_dir else { return };
+        let now = Now {
+            output: self.output.clone(),
+            lease: self.kms.is_some(),
+            window: self.toplevel.is_some(),
+            seen: self.seen,
+            off: self.panel_off,
+            copying: matches!(self.copying, Copying::Auto(_)) && self.copying.on(),
+            refused: (self.refused.0 >= 3).then(|| self.refused.1.clone()),
+        };
+        if self.told.as_ref() == Some(&now) {
+            return;
+        }
+        let group = if now.output.is_empty() || now.output == mship_core::device::panel_output() { "display" } else { "display-ext" };
+        if let Err(e) = Seen::new([(group.to_string(), now.report())].into()).save(&d.join(DISPLAY_STATE)) {
+            self.report.warn_once(&format!("{DISPLAY_STATE}: {e}"));
+        }
+        self.told = Some(now);
+    }
+
+    /// The copies' buffers go once none is on its way to the display.
+    fn free_copies(&mut self) {
+        let used = matches!(self.shown, Scan::Copy(_)) || matches!(self.flipping, Scan::Copy(_)) || matches!(self.queued, Some(Queued::Copy(_)));
+        if self.copying.on() || used {
+            return;
+        }
+        for s in self.copier.1.drain(..) {
+            if let (Some(k), Some(fb)) = (&self.kms, s.fb) {
+                k.rm_fb(fb);
+            }
+        }
+    }
+
     fn send_frame_done(&mut self) {
         let t = self.start.elapsed().as_millis() as u32;
         for s in self.pending_frame.drain(..) {
@@ -169,19 +319,7 @@ impl State {
                 }
                 b.release();
             }
-            Scan::Zc(i) => self.zc.off_screen(i, self.kms.as_ref()),
-            Scan::None | Scan::Copy(_) => {}
-        }
-    }
-
-    /// Is this zero-copy buffer shown or flipping?
-    pub fn on_screen_zc(&self, i: usize) -> bool {
-        matches!(self.shown, Scan::Zc(j) if j == i) || matches!(self.flipping, Scan::Zc(j) if j == i)
-    }
-
-    pub fn unqueue_zc(&mut self, i: usize) {
-        if matches!(self.queued, Some(Queued::Zc(j)) if j == i) {
-            self.queued = None;
+            Scan::None | Scan::Dumb(_) | Scan::Copy(_) => {}
         }
     }
 
@@ -193,13 +331,13 @@ impl State {
 
     /// Stats: count the buffer on screen once if the GPU is drawing into it.
     fn check_overdrawn(&mut self) {
-        if self.zc.stats.on
+        if self.report.stats.on
             && !self.overdrawn
             && let Scan::Client(b, _) = &self.shown
             && being_drawn(b)
         {
             self.overdrawn = true;
-            self.zc.stats.overdrawn += 1;
+            self.report.stats.overdrawn += 1;
         }
     }
 
@@ -212,33 +350,63 @@ impl State {
         // that it doesn't wait for its flips
         self.check_overdrawn();
         if let Scan::Client(b, _) = &self.shown
-            && self.fallback.is_some()
+            && !std::mem::take(&mut self.unshown)
+            && self.copying.watches()
             && being_drawn(b)
+            && let Some(d) = self.copying.hit(Instant::now())
         {
-            log("the guest draws into the buffer on screen (its flips don't wait for the display): copying its frames");
-            self.copy = self.fallback.take().map(|a| (a, vec![]));
+            log(format!("the guest draws into the buffer on screen (its flips don't wait for the display): copying its frames for {} s", d.as_secs()));
         }
         self.overdrawn = false;
+        self.seen = true;
         let old = std::mem::replace(&mut self.shown, std::mem::replace(&mut self.flipping, Scan::None));
         self.release(old);
-        self.zc.stats.flip();
+        self.free_copies();
+        self.report.stats.flip();
         // Frame callbacks say "your frame is on screen": crosvm completes the guest's flush fence on them, and the
         // guest then draws into the buffer it showed before. A frame queued behind this flip isn't on screen yet:
         // its callbacks wait for its own flip (sent now only if nothing more is flipping).
         match self.queued.take() {
             Some(Queued::Client(b)) => self.present_client(b),
             Some(Queued::Copy(i)) => self.present_copy(i),
-            Some(Queued::Zc(i)) => self.present_zc(i),
             None => {}
         }
-        self.frame_done_unless_flipping();
+        if !self.flipping() {
+            // the display paced it
+            self.pace.last = Some(Instant::now());
+            self.send_frame_done();
+        }
     }
 
-    /// Frame callbacks of frames that won't flip (nothing pending: panel off, no lease, a failed commit) complete now,
-    /// so the guest is never left waiting for a frame that is not coming.
+    fn flipping(&self) -> bool {
+        self.kms.as_ref().is_some_and(|k| k.flip_pending)
+    }
+
+    /// Frame callbacks of frames that won't flip (nothing pending: panel off, no lease, a failed commit): the guest is
+    /// never left waiting for a frame that is not coming. They complete at the display's rate, as if it were shown: at
+    /// once, a VM in the background would draw as fast as its GPU can.
     fn frame_done_unless_flipping(&mut self) {
-        if self.kms.as_ref().is_none_or(|k| !k.flip_pending) {
-            self.send_frame_done();
+        if self.flipping() || self.pace.waiting {
+            return;
+        }
+        match self.pace.next(Instant::now()) {
+            None => self.send_frame_done(),
+            Some(wait) => {
+                self.pace.waiting = true;
+                let timer = self.lh.insert_source(Timer::from_duration(wait), |_, _, st: &mut State| {
+                    st.pace.waiting = false;
+                    // (a flip that began meanwhile completes them)
+                    if !st.flipping() {
+                        st.pace.sent(Instant::now());
+                        st.send_frame_done();
+                    }
+                    TimeoutAction::Drop
+                });
+                if timer.is_err() {
+                    self.pace.waiting = false;
+                    self.send_frame_done();
+                }
+            }
         }
     }
 
@@ -248,8 +416,15 @@ impl State {
         }
         let Some(k) = self.kms.as_mut() else { return false };
         match k.commit(fb, w, h) {
-            Commit::Ok => true,
-            Commit::Failed => false,
+            Commit::Ok => {
+                self.refused.0 = 0;
+                true
+            }
+            Commit::Failed(e) => {
+                self.refused = (self.refused.0 + 1, e);
+                self.unshown = true;
+                false
+            }
             Commit::Drop => {
                 // the display came back after an unplug: give the lease back, once this frame is done with its buffers
                 self.lh.insert_idle(|st| {
@@ -263,9 +438,22 @@ impl State {
         }
     }
 
+    /// The guest's newest frame, for when the display is there and on (the one before it goes back).
+    fn keep(&mut self, b: WlBuffer) {
+        if let Some(old) = self.early.replace(b) {
+            old.release();
+        }
+    }
+
     /// Show a guest frame: its copy in copy mode, else (or without a free slot) its own buffer.
     fn present_client(&mut self, b: WlBuffer) {
-        if self.copy.is_some()
+        if self.panel_off {
+            return self.keep(b);
+        }
+        if self.copying.over(Instant::now()) {
+            log("zero copy again");
+        }
+        if self.copying.on()
             && let Some(i) = self.copy_frame(&b)
         {
             b.release();
@@ -282,7 +470,7 @@ impl State {
         }
         if k.flip_pending {
             if self.queued.is_some() {
-                self.zc.stats.dropped += 1;
+                self.report.stats.dropped += 1;
             }
             self.drop_queued();
             self.queued = Some(Queued::Client(b));
@@ -292,11 +480,11 @@ impl State {
             // zero copy: scan the guest's buffer out directly
             let planes = planes_of(d);
             let (w, h) = planes.size;
-            self.zc.log_path(&format!("frames: dmabuf {w}x{h} format {:?} modifier {:#x} (zero copy)", d.format().code, planes.modifier));
+            self.report.log_path(&format!("frames: dmabuf {w}x{h} format {:?} modifier {:#x} (zero copy)", d.format().code, planes.modifier));
             match k.add_fb(&planes) {
                 Ok(fb) => {
-                    if self.zc.stats.on && being_drawn(&b) {
-                        self.zc.stats.unfinished += 1;
+                    if self.report.stats.on && being_drawn(&b) {
+                        self.report.stats.unfinished += 1;
                     }
                     if self.commit(fb, w, h) {
                         self.flipping = Scan::Client(b, fb);
@@ -308,7 +496,9 @@ impl State {
                     }
                 }
                 Err(e) => {
-                    self.zc.warn_once(&format!("kms: dmabuf not scanout-capable ({e})"));
+                    self.report.warn_once(&format!("kms: dmabuf not scanout-capable ({e})"));
+                    self.refused = (self.refused.0 + 1, e.to_string());
+                    self.unshown = true;
                     b.release();
                 }
             }
@@ -323,11 +513,11 @@ impl State {
         .ok()
         .flatten();
         b.release();
-        self.zc.log_path("frames: shm (one copy)");
+        self.report.log_path("frames: shm (one copy)");
         if let Some(fb) = fb {
             let (w, h) = self.kms.as_ref().unwrap().size();
             if self.commit(fb, w, h) {
-                self.flipping = Scan::None;
+                self.flipping = Scan::Dumb(fb);
             }
         }
     }
@@ -339,14 +529,14 @@ impl State {
         }
         if k.flip_pending {
             if self.queued.is_some() {
-                self.zc.stats.dropped += 1;
+                self.report.stats.dropped += 1;
             }
             self.drop_queued();
             self.queued = Some(Queued::Copy(i));
             return;
         }
         let (w, h) = k.size();
-        let Some((_, slots)) = self.copy.as_mut() else { return };
+        let slots = &mut self.copier.1;
         if slots[i].fb.is_none() {
             slots[i].fb = k.add_fb(&planes_of(&slots[i].dmabuf)).map_err(|e| log(format!("copy: addfb: {e}"))).ok();
         }
@@ -357,30 +547,11 @@ impl State {
         }
     }
 
-    pub fn present_zc(&mut self, i: usize) {
-        let Some(k) = self.kms.as_ref() else { return };
-        if self.zc.dead(i) || self.panel_off {
-            return;
-        }
-        if k.flip_pending {
-            if matches!(self.queued, Some(Queued::Zc(_))) {
-                self.zc.stats.dropped += 1;
-            }
-            self.drop_queued();
-            self.queued = Some(Queued::Zc(i));
-            return;
-        }
-        let Some((fb, w, h)) = self.zc.fb(i, k) else { return };
-        if self.commit(fb, w, h) {
-            self.flipping = Scan::Zc(i);
-        }
-    }
-
     /// copy mode: the guest frame drawn by the GPU into one of our scanout buffers (taken now: the guest may reuse
     /// its buffer right away); None if no buffer is free or the copy failed
     fn copy_frame(&mut self, b: &WlBuffer) -> Option<usize> {
         let (w, h) = self.kms.as_ref()?.size();
-        let (alloc, slots) = self.copy.as_mut()?;
+        let (alloc, slots) = &mut self.copier;
         if slots.first().is_some_and(|s| s.dmabuf.size() != Size::from((w as i32, h as i32))) {
             slots.clear();
         }
@@ -410,11 +581,11 @@ impl State {
             None => match queued {
                 Some(j) => {
                     self.queued = None;
-                    self.zc.stats.dropped += 1;
+                    self.report.stats.dropped += 1;
                     j
                 }
                 None => {
-                    self.zc.stats.no_slot += 1;
+                    self.report.stats.no_slot += 1;
                     return None;
                 }
             },
@@ -447,9 +618,9 @@ impl State {
         .ok()?;
         let _ = sync.wait();
         let us = t0.elapsed().as_micros() as u64;
-        self.zc.stats.copies += 1;
-        self.zc.stats.copy_us += us;
-        self.zc.stats.copy_max_us = self.zc.stats.copy_max_us.max(us);
+        self.report.stats.copies += 1;
+        self.report.stats.copy_us += us;
+        self.report.stats.copy_max_us = self.report.stats.copy_max_us.max(us);
         Some(i)
     }
 
@@ -468,18 +639,7 @@ impl State {
         if self.pending_frame.len() < 8 {
             self.pending_frame.push(s.clone());
         }
-        self.zc.stats.commits += 1;
-        let not_flipping = self.kms.as_ref().is_none_or(|k| !k.flip_pending);
-        if self.zc.active {
-            // the frame itself arrived (or arrives) as a dmabuf from the shim
-            if let Some(b) = buffer {
-                b.release();
-            }
-            if not_flipping {
-                self.send_frame_done();
-            }
-            return;
-        }
+        self.report.stats.commits += 1;
         // the VM's frame (not a cursor or popup): about the leased mode's size
         let big = |b: &WlBuffer| {
             let (bw, bh) = buffer_size(b);
@@ -492,7 +652,7 @@ impl State {
             let (bw, bh) = buffer_size(b);
             let kind = if get_dmabuf(b).is_ok() { "dmabuf" } else { "shm" };
             let shown = if self.kms.is_none() { "not shown: no lease" } else if big(b) { "shown" } else { "not shown: smaller than the display" };
-            self.zc.log_frame_kind(format!("{kind} {bw}x{bh}, {shown}"));
+            self.report.log_frame_kind(format!("{kind} {bw}x{bh}, {shown}"));
         }
         match buffer {
             Some(b) if big(&b) => {
@@ -500,20 +660,14 @@ impl State {
                 self.frame_done_unless_flipping();
             }
             Some(b) if self.kms.is_none() => {
-                if let Some(old) = self.early.replace(b) {
-                    old.release();
-                }
-                if not_flipping {
-                    self.send_frame_done();
-                }
+                self.keep(b);
+                self.frame_done_unless_flipping();
             }
             other => {
                 if let Some(b) = other {
                     b.release();
                 }
-                if not_flipping {
-                    self.send_frame_done(); // not on screen: let the guest keep rendering
-                }
+                self.frame_done_unless_flipping(); // not on screen: let the guest keep rendering
             }
         }
     }
@@ -535,15 +689,9 @@ impl State {
                     })
                     .ok();
                 self.kms = Some(k);
-                let early = self.early.take();
                 if self.panel_off {
                     self.kms.as_mut().unwrap().power_off();
-                    if let Some(b) = early {
-                        b.release();
-                    }
-                } else if let Some(i) = self.zc.last {
-                    self.present_zc(i); // the newest guest frame right away
-                } else if let Some(b) = early {
+                } else if let Some(b) = self.early.take() {
                     // the frame drawn before the lease (a boot splash): on screen now
                     self.present_client(b);
                 }
@@ -607,12 +755,10 @@ impl State {
         self.release(shown);
         self.release(flipping);
         self.drop_queued();
-        if let Some((_, slots)) = self.copy.as_mut() {
-            for s in slots {
-                s.fb = None;
-            }
+        for s in &mut self.copier.1 {
+            s.fb = None;
         }
-        self.zc.forget_fbs();
+        (self.seen, self.unshown, self.refused.0) = (false, false, 0);
         if let Some(k) = self.kms.take() {
             k.close();
         }
@@ -621,29 +767,43 @@ impl State {
 
     /// mothershipd builds the power vote of a VM without a guest adapter from its display state.
     fn tell_display(&self, on: bool) {
-        let Some(vm) = self.vm.clone() else { return };
-        std::thread::spawn(move || {
-            if let Err(e) = mship_core::client::call(mship_core::api::Op::VmDisplay { vm, on }) {
-                log(format!("mothershipd: vm.display: {e}"));
-            }
-        });
+        if let Some(t) = &self.teller {
+            let _ = t.send(on);
+        }
+    }
+
+    /// The guest said or did something about its screen.
+    fn screen(&mut self, now: Screen) {
+        self.screen = now;
+        self.power(!now.on());
+        self.tell_display(now.guest_on());
     }
 
     /// The guest's display power: CRTC off (panel + backlight off) / back on with the current frame.
     fn power(&mut self, off: bool) {
-        if off == self.panel_off || (!off && self.blanked) {
-            return; // (on again once the guest shows a frame: a new window)
+        if off == self.panel_off {
+            return;
         }
         log(format!("guest display {}", if off { "off: panel off" } else { "on: panel on" }));
         if off {
-            self.drop_queued();
             if let Some(k) = self.kms.as_mut() {
                 k.power_off();
             }
-            // the frame in flight is not shown: give it back with the rest
-            let flipping = std::mem::replace(&mut self.flipping, Scan::None);
-            self.release(flipping);
             self.panel_off = true;
+            // the newest frame is the one that comes with "on", also if it isn't on the display yet
+            let (shown, flipping) = (std::mem::replace(&mut self.shown, Scan::None), std::mem::replace(&mut self.flipping, Scan::None));
+            let (mut keep, back) = kept(shown, flipping);
+            self.release(back);
+            match self.queued.take() {
+                Some(Queued::Client(b)) => self.keep(b),
+                Some(Queued::Copy(i)) => {
+                    let (newest, back) = kept(keep, Scan::Copy(i));
+                    self.release(back);
+                    keep = newest;
+                }
+                None => {}
+            }
+            self.shown = keep;
             self.send_frame_done();
             return;
         }
@@ -651,10 +811,10 @@ impl State {
         if self.kms.is_none() {
             return;
         }
-        if let Some(i) = self.zc.last {
-            return self.present_zc(i);
+        // the newest frame at once: a guest that only stopped blanking (no damage) may not send another
+        if let Some(b) = self.early.take() {
+            return self.present_client(b);
         }
-        // the last frame again at once: a guest that only stopped blanking (no damage) may not send a new one
         match std::mem::replace(&mut self.shown, Scan::None) {
             Scan::Client(b, fb) => {
                 let (w, h) = buffer_size(&b);
@@ -665,9 +825,29 @@ impl State {
                 }
             }
             Scan::Copy(i) => self.present_copy(i),
-            other => self.shown = other,
+            Scan::Dumb(fb) => {
+                let (w, h) = self.kms.as_ref().unwrap().size();
+                if self.commit(fb, w, h) {
+                    self.flipping = Scan::Dumb(fb);
+                }
+            }
+            Scan::None => {}
         }
     }
+}
+
+/// The thread that tells mothershipd: one, so that the last thing told is the last that happened.
+fn teller(vm: String) -> Sender<bool> {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        while let Ok(on) = rx.recv() {
+            let on = rx.try_iter().last().unwrap_or(on);
+            if let Err(e) = mship_core::client::call(mship_core::api::Op::VmDisplay { vm: vm.clone(), on }) {
+                log(format!("mothershipd: vm.display: {e}"));
+            }
+        }
+    });
+    tx
 }
 
 fn configure(tl: &ToplevelSurface, (w, h): (u32, u32)) {
@@ -737,11 +917,7 @@ impl XdgShellHandler for State {
         });
         log(format!("crosvm window: {}", title.as_deref().unwrap_or("(untitled)"))); // the launcher waits for this line
         self.toplevel = Some(surface);
-        if self.blanked {
-            self.blanked = false;
-            self.power(false);
-        }
-        self.tell_display(true);
+        self.screen(Screen { blanked: false, host_off: false, ..self.screen });
     }
 
     /// crosvm closes its window when the guest disables its scanout (it blanked its screen): the output goes off
@@ -752,9 +928,7 @@ impl XdgShellHandler for State {
                 b.release();
             }
             self.toplevel = None;
-            self.blanked = true;
-            self.power(true);
-            self.tell_display(false);
+            self.screen(Screen { blanked: true, ..self.screen });
         }
     }
 
@@ -812,7 +986,14 @@ fn render_node() -> Option<PathBuf> {
     n.into_iter().next()
 }
 
+/// The signals run() reads. It blocks them in the calling thread and in those started after it, so it comes before any
+/// thread: in one that doesn't block them (the teller, Mesa's), SIGUSR1 or SIGUSR2 ends the presenter.
+fn signals() -> Result<Signals, String> {
+    Signals::new(&[Signal::SIGHUP, Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGTERM, Signal::SIGINT]).map_err(|e| e.to_string())
+}
+
 fn run(sock: PathBuf) -> Result<(), String> {
+    let signals = signals()?;
     let want_mode = std::env::var("MSHIP_VM_MODE").ok().and_then(|m| {
         let (w, h) = m.split_once('x')?;
         Some((w.parse().ok()?, h.parse().ok()?))
@@ -832,10 +1013,10 @@ fn run(sock: PathBuf) -> Result<(), String> {
     let egl = unsafe { EGLDisplay::new(gbm(&gpu)?) }.map_err(|e| format!("egl: {e}"))?;
     let renderer = unsafe { GlesRenderer::new(EGLContext::new(&egl).map_err(|e| format!("egl context: {e}"))?) }.map_err(|e| format!("gles: {e}"))?;
     let alloc = GbmAllocator::new(gbm(&gpu)?, GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-    let (copy, fallback) = match present.as_str() {
-        "copy" => (Some((alloc, vec![])), None),
-        "zerocopy" => (None, None),
-        _ => (None, Some(alloc)),
+    let copying = match present.as_str() {
+        "copy" => Copying::Always,
+        "zerocopy" => Copying::Never,
+        _ => Copying::Auto(Auto::default()),
     };
 
     let mut dmabuf = DmabufState::new();
@@ -861,8 +1042,12 @@ fn run(sock: PathBuf) -> Result<(), String> {
         seat_state,
         _seat: seat,
         renderer,
-        copy,
-        fallback,
+        copier: (alloc, vec![]),
+        copying,
+        unshown: false,
+        refused: (0, String::new()),
+        seen: false,
+        told: None,
         overdrawn: false,
         lease,
         kms: None,
@@ -872,11 +1057,12 @@ fn run(sock: PathBuf) -> Result<(), String> {
         queued: None,
         early: None,
         pending_frame: vec![],
+        pace: Pace::new(mship_core::device::panel().map_or(60, |p| p.refresh_hz)),
         toplevel: None,
         panel_off: false,
-        blanked: false,
-        vm: std::env::var_os("MSHIP_VM_DIR").and_then(|d| PathBuf::from(d).file_name().map(|n| n.to_string_lossy().into_owned())),
-        zc: zc::Zc::new(std::env::var_os("MSHIP_VM_DISPLAY_STATS").is_some()),
+        screen: Screen::default(),
+        teller: std::env::var_os("MSHIP_VM_DIR").and_then(|d| PathBuf::from(d).file_name().map(|n| teller(n.to_string_lossy().into_owned()))),
+        report: report::Report::new(std::env::var_os("MSHIP_VM_DISPLAY_STATS").is_some()),
         start: Instant::now(),
     };
     lease::start(&mut st, queue)?;
@@ -900,8 +1086,7 @@ fn run(sock: PathBuf) -> Result<(), String> {
             Ok(PostAction::Continue)
         })
         .map_err(|e| e.to_string())?;
-    zc::listen(&mut st, &format!("{}-zc", sock.display()));
-    if st.zc.stats.on {
+    if st.report.stats.on {
         // a write to the buffer on screen can start and end between two flips
         ev.handle()
             .insert_source(Timer::immediate(), |_, _, st: &mut State| {
@@ -911,18 +1096,15 @@ fn run(sock: PathBuf) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     ev.handle()
-        .insert_source(Signals::new(&[Signal::SIGUSR1, Signal::SIGUSR2, Signal::SIGTERM, Signal::SIGINT]).map_err(|e| e.to_string())?, |e, _, st: &mut State| {
+        .insert_source(signals, |e, _, st: &mut State| {
             match e.signal() {
                 // the guest's own display power (Android's power mode): mothershipd hears of it too, as of a blank
                 // (its power vote, the VM pool's share)
-                Signal::SIGUSR1 => {
-                    st.power(true);
-                    st.tell_display(false);
+                Signal::SIGHUP => {
+                    let said = st.vm_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(GUEST_POWER)).ok());
+                    st.screen(Screen { off: guest_off(said.as_deref()), ..st.screen });
                 }
-                Signal::SIGUSR2 => {
-                    st.power(false);
-                    st.tell_display(true);
-                }
+                s @ (Signal::SIGUSR1 | Signal::SIGUSR2) => st.screen(Screen { host_off: s == Signal::SIGUSR1, ..st.screen }),
                 _ => st.stop.stop(),
             }
         })
@@ -935,6 +1117,7 @@ fn run(sock: PathBuf) -> Result<(), String> {
             st.retarget();
         }
         st.lease.flush();
+        st.write_state();
         if st.lease.lost {
             log("sway connection lost");
             st.stop.stop();
@@ -943,7 +1126,6 @@ fn run(sock: PathBuf) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     st.kms_close();
     let _ = std::fs::remove_file(&sock);
-    let _ = std::fs::remove_file(format!("{}-zc", sock.display()));
     Ok(())
 }
 
@@ -995,4 +1177,90 @@ fn import_linear(renderer: &mut GlesRenderer, d: &Dmabuf) -> Result<GlesTexture,
     // the texture keeps the buffer
     unsafe { egl::DestroyImageKHR(**dpy, image) };
     Ok(unsafe { GlesTexture::from_raw(renderer, Some(ffi::RGBA8), true, tex?, d.size()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_doesnt_light_a_screen_that_is_off() {
+        let s = Screen { off: true, host_off: false, blanked: true };
+        assert!(!Screen { blanked: false, ..s }.on());
+        let late = Screen { off: false, blanked: false, host_off: true };
+        assert!(!late.on() && late.guest_on(), "mothershipd's order isn't the guest's state");
+        assert!(!Screen { off: false, ..s }.on());
+        assert!(Screen::default().on());
+        assert!(guest_off(Some("off")) && !guest_off(Some("on")) && !guest_off(None));
+    }
+
+    #[test]
+    fn the_newest_frame_is_kept_while_the_display_is_off() {
+        assert!(matches!(kept(Scan::Copy(0), Scan::Copy(1)), (Scan::Copy(1), Scan::Copy(0))));
+        assert!(matches!(kept(Scan::Copy(0), Scan::None), (Scan::Copy(0), Scan::None)));
+        assert!(matches!(kept(Scan::None, Scan::Copy(1)), (Scan::Copy(1), Scan::None)));
+    }
+
+    #[test]
+    fn frames_nobody_sees_are_done_at_the_panels_rate() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(60);
+        let (mut now, mut done) = (t0, 0);
+        // a guest that draws again 200 us after each frame is done, timers up to 1 ms late
+        while now - t0 < Duration::from_secs(1) {
+            if let Some(wait) = p.next(now) {
+                assert!(wait <= Duration::from_micros(16_667));
+                now += wait + Duration::from_micros(done % 10 * 100);
+                p.sent(now);
+            }
+            done += 1;
+            now += Duration::from_micros(200);
+        }
+        assert!((60..=61).contains(&done), "{done}");
+        // one that draws now and then never waits
+        for _ in 0..3 {
+            now += Duration::from_millis(50);
+            assert_eq!(p.next(now), None);
+        }
+    }
+
+    #[test]
+    fn a_signal_does_not_end_the_presenter_through_its_threads() {
+        std::thread::spawn(|| {
+            let _s = signals().unwrap();
+            let blocked = std::thread::spawn(|| unsafe {
+                let mut set = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut set);
+                [libc::SIGHUP, libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM].map(|s| libc::sigismember(&set, s))
+            });
+            assert_eq!(blocked.join().unwrap(), [1; 4]);
+        })
+        .join()
+        .unwrap();
+        let src = include_str!("main.rs");
+        let run = &src[src.find("fn run(").unwrap()..];
+        assert!(run.lines().nth(1).unwrap().contains("signals()?"), "run() blocks its signals before it does anything else");
+    }
+
+    #[test]
+    fn the_state_is_what_was_seen() {
+        let none = Now { output: "DSI-1".into(), lease: false, window: false, seen: false, off: false, copying: false, refused: None };
+        let lease = Now { lease: true, ..none.clone() };
+        let window = Now { window: true, ..lease.clone() };
+        let seen = Now { seen: true, ..window.clone() };
+        for (now, state, why) in [
+            (none, Progress::Lent, "hasn't changed over"),
+            (lease, Progress::Lent, "hasn't switched its display on"),
+            (window.clone(), Progress::Ready, ""),
+            (Now { window: false, off: true, ..window.clone() }, Progress::Ready, "is off"),
+            (seen.clone(), Progress::Working, ""),
+            (Now { off: true, ..seen.clone() }, Progress::Working, "is off"),
+            (Now { copying: true, ..seen.clone() }, Progress::Working, "copied"),
+            // frames were shown once, and no longer are
+            (Now { refused: Some("busy".into()), ..seen }, Progress::Lent, "busy"),
+        ] {
+            let r = now.report();
+            assert!(r.state == state && r.why.contains(why) && r.why.is_empty() == why.is_empty(), "{now:?}: {r:?}");
+        }
+    }
 }

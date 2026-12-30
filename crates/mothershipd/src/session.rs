@@ -87,25 +87,31 @@ pub fn env() -> BTreeMap<String, String> {
     e
 }
 
+/// A cgroup's list of processes, to write to.
+fn procs_of(cgroup: &Path) -> std::io::Result<std::fs::File> {
+    let p = cgroup.join("cgroup.procs");
+    std::fs::OpenOptions::new().write(true).open(&p).map_err(|e| std::io::Error::other(format!("its cgroup, {}: {e}", p.display())))
+}
+
 /// A command that runs `cmd` as the session user in the session's environment, in `cgroup` if given (a cgroup
 /// directory: the child moves itself there before it drops root, so everything it starts is in it too).
-fn command(cmd: &[&str], extra: &[(&str, &str)], cgroup: Option<&Path>) -> Command {
+fn command(cmd: &[&str], extra: &[(&str, &str)], cgroup: Option<&Path>) -> std::io::Result<Command> {
     let (uid, gid) = user();
-    let procs = cgroup.and_then(|c| std::ffi::CString::new(c.join("cgroup.procs").into_os_string().into_encoded_bytes()).ok());
+    // opened here, not after the fork: an error there reads as if the program were missing
+    let procs = cgroup.map(procs_of).transpose()?;
     let mut c = Command::new(cmd[0]);
     c.args(&cmd[1..]).env_clear().envs(env()).envs(extra.iter().copied());
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     let groups = supplementary_groups(uid, gid);
     // here, not with Command::uid/gid: std drops root before pre_exec runs, and setgroups needs root
     unsafe {
         c.pre_exec(move || {
             // after fork: raw calls only ("0" moves the writer)
-            if let Some(procs) = &procs {
-                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                if fd < 0 || libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                libc::close(fd);
+            if let Some(procs) = &procs
+                && libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1
+            {
+                return Err(std::io::Error::last_os_error());
             }
             if libc::setgroups(groups.len(), groups.as_ptr()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                 return Err(std::io::Error::last_os_error());
@@ -114,7 +120,7 @@ fn command(cmd: &[&str], extra: &[(&str, &str)], cgroup: Option<&Path>) -> Comma
         });
     }
     c.current_dir("/");
-    c
+    Ok(c)
 }
 
 fn supplementary_groups(uid: u32, gid: u32) -> Vec<libc::gid_t> {
@@ -137,7 +143,7 @@ pub fn spawn(cmd: &[&str], extra: &[(&str, &str)], log: Option<&Path>) -> std::i
 
 /// [`spawn`], in `cgroup`.
 pub fn spawn_in(cmd: &[&str], extra: &[(&str, &str)], log: Option<&Path>, cgroup: Option<&Path>) -> std::io::Result<u32> {
-    let mut c = command(cmd, extra, cgroup);
+    let mut c = command(cmd, extra, cgroup)?;
     match log {
         Some(path) => {
             // not through a symlink: the log is in a directory the session user owns
@@ -208,4 +214,16 @@ pub fn output_power(name: &str) -> Option<bool> {
 /// Kill the session user's processes named `name`.
 pub fn pkill(name: &str) {
     run("pkill", &["-u", &user().0.to_string(), "-x", name]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_cgroup_is_named_not_the_program() {
+        let e = procs_of(Path::new("/nowhere/vm-a")).unwrap_err();
+        assert!(e.to_string().starts_with("its cgroup, /nowhere/vm-a/cgroup.procs: "), "{e}");
+        assert_ne!(e.kind(), std::io::ErrorKind::NotFound); // that kind reads as a missing program
+    }
 }

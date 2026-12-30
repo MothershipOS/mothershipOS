@@ -88,6 +88,8 @@ pub struct Shell {
     pub status: RefCell<Option<HostStatus>>,
     clock24: Cell<bool>,
     batt_short: RefCell<String>,
+    /// the running clock timer
+    clock_run: Cell<u64>,
     home: RefCell<Option<Home>>,
     /// the power menu is open
     menu: Cell<bool>,
@@ -134,6 +136,17 @@ impl Shell {
         self.nav.pop();
     }
 
+    pub fn visible_page(&self) -> Option<adw::NavigationPage> {
+        self.nav.visible_page()
+    }
+
+    /// Leave this page, if it is the one shown.
+    pub fn close(&self, p: &adw::NavigationPage) {
+        if self.nav.visible_page().as_ref() == Some(p) {
+            self.nav.pop();
+        }
+    }
+
     pub fn window(&self) -> &adw::ApplicationWindow {
         &self.win
     }
@@ -161,15 +174,17 @@ impl Shell {
         self.on_gone(p, move || ls.iter().for_each(|l| l.stop()));
     }
 
-    /// f every `secs` while the page is on the stack.
+    /// f every `secs` while the page is on the stack and the shell is seen.
     pub fn live(&self, p: &adw::NavigationPage, secs: u32, f: impl Fn() + 'static) {
         let alive = Rc::new(Cell::new(true));
-        let a = alive.clone();
+        let (a, broker) = (alive.clone(), self.broker.clone());
         glib::timeout_add_seconds_local(secs, move || {
             if !a.get() {
                 return glib::ControlFlow::Break;
             }
-            f();
+            if !broker.held() {
+                f();
+            }
             glib::ControlFlow::Continue
         });
         self.on_gone(p, move || alive.set(false));
@@ -298,6 +313,36 @@ impl Shell {
         dlg.present(Some(&self.win));
     }
 
+    /// Whether anybody sees the shell: mothershipOS has the display and the panel is lit.
+    fn seen(&self) -> bool {
+        let power: PowerState = self.broker.state_as(Topic::Power);
+        self.handover().holders.get("display").is_none_or(|h| h == "host")
+            && power.participants.get("mothershipOS").is_none_or(|v| v.state != VoteState::ScreenOff)
+    }
+
+    /// The display or the screen changed: hold everything while the shell isn't seen, catch up when it is again.
+    fn look(self: &Rc<Self>) {
+        let seen = self.seen();
+        if self.broker.hold(!seen) && seen {
+            self.tick_store();
+            self.clock();
+        }
+    }
+
+    /// The clock from now on, until the shell isn't seen: at each new minute, and every 10 s in case the time was set.
+    fn clock(self: &Rc<Self>) {
+        self.tick_clock();
+        let n = self.clock_run.get() + 1;
+        self.clock_run.set(n);
+        let left = 60 - (now_s() % 60) as u32;
+        let me = Rc::downgrade(self);
+        glib::timeout_add_seconds_local_once(left.min(10), move || {
+            if let Some(s) = me.upgrade().filter(|s| s.clock_run.get() == n && !s.broker.held()) {
+                s.clock();
+            }
+        });
+    }
+
     /// The home screen's store line: updates of the installed VMs (mothershipd checks the store).
     fn tick_store(self: &Rc<Self>) {
         let me = Rc::downgrade(self);
@@ -376,15 +421,14 @@ impl Shell {
                 "stopped".into()
             };
             let r = row(&v.name, &sub, Some(if v.manifest { "phone-symbolic" } else { "computer-symbolic" }), false);
-            if v.manifest {
-                r.set_activatable(true);
-                let (me, d) = (Rc::downgrade(self), d.clone());
-                r.connect_activated(move |_| {
-                    if let Some(s) = me.upgrade() {
-                        s.push(&vm::vm_page(&s, &d));
-                    }
-                });
-            }
+            // a broken one too: its page is where it can be removed
+            r.set_activatable(true);
+            let (me, d2) = (Rc::downgrade(self), d.clone());
+            r.connect_activated(move |_| {
+                if let Some(s) = me.upgrade() {
+                    s.push(&vm::vm_page(&s, &d2));
+                }
+            });
             let act = |label: &str, style: Option<&str>, f: fn(&S, &str)| {
                 let (me, d) = (Rc::downgrade(self), d.clone());
                 button(label, style, move || {
@@ -427,7 +471,7 @@ impl Shell {
 
     pub fn vm_power(self: &S, d: &str, wake: bool) {
         self.toast(&if wake { format!("Waking {}…", vm_name(d)) } else { format!("Putting {} to sleep…", vm_name(d)) });
-        let op = if wake { Op::VmWake { vm: d.into() } } else { Op::VmSleep { vm: d.into() } };
+        let op = if wake { Op::VmWake { vm: d.into(), reason: Default::default() } } else { Op::VmSleep { vm: d.into(), by_guest: false, alarm_ms: None } };
         self.ask(op, |_| {});
     }
 
@@ -459,6 +503,10 @@ pub fn batt_text(b: &BatteryStatus) -> String {
     format!("{txt} · {:.0} °C", b.temp)
 }
 
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn activate(app: &adw::Application) {
     if let Some(w) = app.windows().first() {
         w.present();
@@ -483,6 +531,7 @@ fn activate(app: &adw::Application) {
         status: RefCell::default(),
         clock24: Cell::new(true),
         batt_short: RefCell::default(),
+        clock_run: Cell::new(0),
         home: RefCell::default(),
         menu: Cell::new(false),
     });
@@ -513,6 +562,7 @@ fn activate(app: &adw::Application) {
     std::mem::forget(sh.broker.listen(Topic::Host, move |v| {
         if let (Some(s), Some(st)) = (me.upgrade(), v.and_then(|v| serde_json::from_value::<HostStatus>(v.clone()).ok())) {
             s.on_status(st);
+            s.tick_clock(); // the battery is on its line
         }
     }));
     // the power key held; the first value is only where the count stands
@@ -526,6 +576,12 @@ fn activate(app: &adw::Application) {
             s.power_menu();
         }
     }));
+    let me = Rc::downgrade(&sh);
+    sh.broker.always(move |t| {
+        if let Some(s) = me.upgrade().filter(|_| matches!(t, Topic::Handover | Topic::Power)) {
+            s.look();
+        }
+    });
     let home = sh.home_page();
     sh.nav.add(&home);
     win.present();
@@ -558,6 +614,7 @@ fn activate(app: &adw::Application) {
         s.broker.get(Op::RegionStatus, move |r: Result<RegionStatus, String>| {
             if let (Ok(r), Some(s)) = (r, me.upgrade()) {
                 s.clock24.set(r.conf.clock24);
+                s.tick_clock();
             }
         });
         glib::ControlFlow::Break
@@ -565,20 +622,19 @@ fn activate(app: &adw::Application) {
     let me = Rc::downgrade(&sh);
     glib::timeout_add_seconds_local(60, move || {
         let Some(s) = me.upgrade() else { return glib::ControlFlow::Break };
-        s.tick_store();
+        if !s.broker.held() {
+            s.tick_store();
+        }
         glib::ControlFlow::Continue
     });
-    let me = Rc::downgrade(&sh);
-    glib::timeout_add_seconds_local(1, move || {
-        let Some(s) = me.upgrade() else { return glib::ControlFlow::Break };
-        s.tick_clock();
-        glib::ControlFlow::Continue
-    });
+    sh.clock();
     // the shell lives as long as its window
     unsafe { win.set_data("shell", sh) };
 }
 
 fn main() -> glib::ExitCode {
+    // icons/ (build.rs), where GTK looks for this application's icons by itself: <its id>/icons
+    gtk::gio::resources_register_include!("icons.gresource").expect("the icons compiled in");
     let app = adw::Application::builder().application_id("os.mothership.Shell").build();
     app.connect_activate(activate);
     app.run()

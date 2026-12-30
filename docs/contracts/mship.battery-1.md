@@ -13,7 +13,6 @@ does reaches them.
     allocation. A different device set or crosvm version can move it. The guest runs Permissive, so a move goes
     unnoticed until it runs Enforcing.
   - Unverified: two VMs reading the battery at once.
-- **Not implemented:** a battery slot on the gfxstream fallback (Cuttlefish's crosvm has no `mship` monitor).
 
 ## Guest view
 - **Device:** a goldfish battery (`compatible = "google,goldfish-battery"`, MMIO + one interrupt; the platform

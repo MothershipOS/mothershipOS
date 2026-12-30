@@ -65,6 +65,7 @@ fn unit(class: &str) -> Option<&'static str> {
         "gnss" => "mship-gnss",
         "modem" => "mship-modem",
         "net-shared" => "mship-net",
+        "nfc" => "mship-nfc",
         "sensors" => "mship-sensors",
         "usb" => "mship-usb",
         "wifi" => "mship-wifi-bridge",
@@ -127,7 +128,7 @@ impl Phone {
     }
 
     pub fn addr(&self) -> Addr {
-        if self.paths.real() { Addr::Vsock(self.vm.cid) } else { Addr::Unix(self.paths.at("/guest.sock")) }
+        if self.paths.real() { Addr::Vsock(self.vm().cid) } else { Addr::Unix(self.paths.at("/guest.sock")) }
     }
 
     fn assign(&self, group: &str, owner: &str) -> Result<(), String> {
@@ -184,6 +185,13 @@ impl Phone {
         wait(limit, || (!self.running() && self.crosvm().is_empty()).then_some(())).is_some()
     }
 
+    /// After its end nothing of the VM runs on: not its sound, its screen or its keys (their processes are in its cgroup).
+    fn nothing_left(&self) -> Result<(), String> {
+        let procs = format!("/sys/fs/cgroup/system.slice/mothershipd.service/vm-{}/cgroup.procs", self.vm.name);
+        wait(Duration::from_secs(5), || still_runs(&read(&procs)).is_empty().then_some(()))
+            .ok_or_else(|| format!("5 s after the VM's end these still run: {}", still_runs(&read(&procs)).join(", ")))
+    }
+
     fn logs(&self) -> String {
         let log = |n: &str| Some(tail(&self.vm.dir.join(n), 6)).filter(|t| !t.is_empty()).map(|t| format!("{n}:\n{t}"));
         ["qemu.log", "launch.log", "kernel.log", "serial.log"].into_iter().filter_map(log).collect::<Vec<_>>().join("\n")
@@ -201,7 +209,10 @@ impl Phone {
         }
         self.op(Op::VmStop { vm: self.vm.name.clone() })?;
         let _ = guest::call(&self.addr(), "guest.poweroff", Value::Null, Duration::from_secs(5));
-        if self.stopped(Duration::from_secs(90)) { Ok(()) } else { Err(format!("the test VM still runs 90 s after vm.stop\n{}", self.logs())) }
+        if !self.stopped(Duration::from_secs(90)) {
+            return Err(format!("the test VM still runs 90 s after vm.stop\n{}", self.logs()));
+        }
+        self.nothing_left()
     }
 
     /// Whatever still runs of the test VM.
@@ -249,7 +260,7 @@ impl Phone {
 
     /// What of `status` says the test VM has something lent.
     fn lent_in(&self, status: &Value) -> bool {
-        let cid = self.vm.cid.to_string();
+        let cid = self.vm().cid.to_string();
         fn names(v: &Value, who: &[&str]) -> bool {
             match v {
                 Value::String(s) => who.contains(&s.as_str()),
@@ -308,11 +319,17 @@ impl Ctx for Phone {
     }
 
     fn vm(&self) -> TestVm {
-        self.vm.clone()
+        // the CID it got at its start (another may have had its wish)
+        TestVm { cid: mship_core::vmnet::cid(&self.vm.name).unwrap_or(self.vm.cid), ..self.vm.clone() }
     }
 
     fn holder(&mut self, group: &str) -> Result<String, String> {
         self.holders()?.get(group).cloned().ok_or_else(|| format!("no hardware group {group} on this phone"))
+    }
+
+    fn state(&mut self, group: &str) -> Result<mship_core::handle::Report, String> {
+        let s: BTreeMap<String, mship_core::handle::GroupState> = self.get(Op::HandoverStates)?;
+        s.get(group).map(|g| g.report.clone()).ok_or_else(|| format!("{group} has no state: nobody has it"))
     }
 
     fn host_default(&mut self, group: &str) -> Result<String, String> {
@@ -344,6 +361,11 @@ impl Ctx for Phone {
     fn service_status(&mut self, socket: &str) -> Result<Value, String> {
         let r = mship_core::ctl::request(self.paths.at(socket), "status", Duration::from_secs(5)).map_err(|e| e.to_string())?;
         serde_json::from_str(&r).map_err(|_| format!("status: {r}"))
+    }
+
+    fn ported(&self, id: &str) -> bool {
+        use mship_core::handle::{Direction, Handle};
+        Handle::new(id, "", "", "", Direction::Both, "").by_port(mship_core::device::conf()).present
     }
 
     fn unpublished(&mut self, class: &str) -> Outcome {
@@ -389,7 +411,20 @@ impl Ctx for Phone {
             unsafe { libc::kill(p, libc::SIGKILL) };
         }
         self.shown_for_buttons = false;
-        if self.stopped(Duration::from_secs(20)) { Ok(()) } else { Err("20 s after its crosvm was killed mothershipd still has it running (mship-launch didn't end)".into()) }
+        if !self.stopped(Duration::from_secs(20)) {
+            return Err("20 s after its crosvm was killed mothershipd still has it running (mship-launch didn't end)".into());
+        }
+        self.nothing_left()
+    }
+
+    fn kill_launcher(&mut self) -> Result<(), String> {
+        let p = self.launcher_pid().filter(|p| *p > 1).ok_or("no mship-launch runs the test VM")?;
+        unsafe { libc::kill(p, libc::SIGKILL) };
+        self.shown_for_buttons = false;
+        if !self.stopped(Duration::from_secs(20)) {
+            return Err("20 s after its mship-launch was killed the VM still runs".into());
+        }
+        self.nothing_left()
     }
 
     fn start_vm(&mut self) -> Result<(), String> {
@@ -408,9 +443,29 @@ impl Ctx for Phone {
     }
 }
 
+/// A cgroup's processes, by name (one that has ended and waits for its parent doesn't count).
+fn still_runs(procs: &str) -> Vec<String> {
+    procs.lines().filter_map(|p| {
+        let stat = read(&format!("/proc/{}/stat", p.trim()));
+        let (name, rest) = stat.rsplit_once(')')?;
+        (!rest.trim_start().starts_with('Z')).then(|| format!("{} ({p})", name.split_once('(').map_or(name, |x| x.1)))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_what_a_vm_left_behind() {
+        let mut c = Command::new("sleep").arg("60").spawn().unwrap();
+        let procs = format!("{}\n", c.id());
+        assert!(wait(Duration::from_secs(2), || (still_runs(&procs) == [format!("sleep ({})", c.id())]).then_some(())).is_some());
+        c.kill().unwrap();
+        assert!(wait(Duration::from_secs(2), || still_runs(&procs).is_empty().then_some(())).is_some()); // not reaped yet
+        c.wait().unwrap();
+        assert!(still_runs(&procs).is_empty() && still_runs("").is_empty());
+    }
 
     #[test]
     fn finds_a_crosvm_that_renamed_itself() {

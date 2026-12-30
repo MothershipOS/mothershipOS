@@ -1,0 +1,98 @@
+{
+  "_doc": "A complete audio.json, and what a new phone may forget in it: change = path -> new value (null: left out), output = what must then stay silent, says = a word of the reason. Read by crates/mship-core/src/protection.rs and yocto/tests/test_protection.py: both must refuse all of them.",
+  "good": {
+    "speaker": {
+      "node": "alsa_output.platform-sound.HiFi__Speaker__sink",
+      "protection": {
+        "kind": "smart_amp",
+        "state": "Speaker Protection",
+        "gate": {
+          "patch": "0001-amp.patch",
+          "option": "CONFIG_AMP"
+        },
+        "evidence": {
+          "basis": "written",
+          "doc": "docs/audio.md#speaker-protection",
+          "note": "not run on the phone"
+        }
+      }
+    },
+    "earpiece": {
+      "node": [
+        "alsa_output.platform-sound.HiFi__Earpiece__sink"
+      ],
+      "protection": {
+        "kind": "fixed_limit",
+        "limits": {
+          "Ear": 16
+        },
+        "gate": {
+          "hardware": "the codec's highest setting"
+        },
+        "evidence": {
+          "basis": "vendor",
+          "doc": "docs/audio.md#speaker-protection",
+          "note": "the maker's own setting"
+        }
+      }
+    },
+    "headphones": {
+      "node": "alsa_output.platform-sound.HiFi__Headphones__sink",
+      "protection": "external"
+    },
+    "mic": "alsa_input.platform-sound.HiFi__Mic__source",
+    "host_only": {
+      "ultrasound": {
+        "pcm": "hw:0,4",
+        "protection": {
+          "kind": "fixed_limit",
+          "limits": {
+            "Emitter": 30
+          },
+          "gate": {
+            "patch": "0001-amp.patch",
+            "option": "CONFIG_AMP"
+          },
+          "evidence": {
+            "basis": "written",
+            "doc": "docs/audio.md#speaker-protection",
+            "note": "the level isn't measured"
+          }
+        }
+      }
+    }
+  },
+  "forgets": [
+    {"output": "speaker", "says": "what protects it", "change": {"/speaker/protection": null}},
+    {"output": "speaker", "says": "what protects it", "change": {"/speaker": "alsa_output.platform-sound.HiFi__Speaker__sink"}},
+    {"output": "speaker", "says": "kind", "change": {"/speaker/protection/kind": null}},
+    {"output": "speaker", "says": "unknown variant", "change": {"/speaker/protection/kind": "careful"}},
+    {"output": "speaker", "says": "state", "change": {"/speaker/protection/state": null}},
+    {"output": "speaker", "says": "not filled in", "change": {"/speaker/protection/state": ""}},
+    {"output": "speaker", "says": "gate", "change": {"/speaker/protection/gate": null}},
+    {"output": "speaker", "says": "patch", "change": {"/speaker/protection/gate/patch": null}},
+    {"output": "speaker", "says": "option", "change": {"/speaker/protection/gate/option": null}},
+    {"output": "speaker", "says": "unknown field", "change": {"/speaker/protection/gate": {"hardware": "it is small"}}},
+    {"output": "speaker", "says": "evidence", "change": {"/speaker/protection/evidence": null}},
+    {"output": "speaker", "says": "basis", "change": {"/speaker/protection/evidence/basis": null}},
+    {"output": "speaker", "says": "unknown variant", "change": {"/speaker/protection/evidence/basis": "proven"}},
+    {"output": "speaker", "says": "doc", "change": {"/speaker/protection/evidence/doc": null}},
+    {"output": "speaker", "says": "note", "change": {"/speaker/protection/evidence/note": null}},
+    {"output": "speaker", "says": "not filled in", "change": {"/speaker/protection/evidence/note": "TODO: what isn't proven"}},
+    {"output": "speaker", "says": "unknown field", "change": {"/speaker/protection/max": 3}},
+    {"output": "speaker", "says": "no node", "change": {"/speaker/node": null}},
+    {"output": "speaker", "says": "expected", "change": {"/speaker/protection": "external"}},
+    {"output": "speaker", "says": "unknown variant", "change": {"/speaker/protection": {"kind": "external"}}},
+    {"output": "speaker", "says": "none and a node", "change": {"/speaker/protection": {"kind": "none", "why": "no idea"}}},
+    {"output": "earpiece", "says": "limits", "change": {"/earpiece/protection/limits": null}},
+    {"output": "earpiece", "says": "without limits", "change": {"/earpiece/protection/limits": {}}},
+    {"output": "earpiece", "says": "gate", "change": {"/earpiece/protection/gate": null}},
+    {"output": "earpiece", "says": "not filled in", "change": {"/earpiece/protection/gate/hardware": " "}},
+    {"output": "earpiece", "says": "vendor or measured", "change": {"/earpiece/protection/evidence/basis": "written"}},
+    {"output": "headphones", "says": "what protects it", "change": {"/headphones/protection": null}},
+    {"output": "headphones", "says": "unknown variant", "change": {"/headphones/protection": "none"}},
+    {"output": "ultrasound", "says": "what protects it", "change": {"/host_only/ultrasound/protection": null}},
+    {"output": "ultrasound", "says": "pcm", "change": {"/host_only/ultrasound/pcm": null}},
+    {"output": "ultrasound", "says": "none", "change": {"/host_only/ultrasound/protection": {"kind": "none", "why": "quiet anyway"}}}
+  ]
+}

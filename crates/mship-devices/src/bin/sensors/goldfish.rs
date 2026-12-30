@@ -61,8 +61,8 @@ impl Sensor {
 }
 
 /// The `list-sensors` answer: the mask of handles offered.
-pub fn mask() -> u32 {
-    Sensor::ALL.iter().fold(0, |m, s| m | 1 << s.handle())
+pub fn mask(offered: impl Fn(Sensor) -> bool) -> u32 {
+    Sensor::ALL.iter().filter(|s| offered(**s)).fold(0, |m, s| m | 1 << s.handle())
 }
 
 /// What the guest sends.
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(command(b"set-delay:20"), Command::Delay(20));
         assert_eq!(command(b"time:123"), Command::Time);
         assert!(matches!(command(b"set:humidity:1"), Command::Other(_)));
-        assert_eq!(mask(), 0b10_0000_0110_0110_0111);
+        assert_eq!(mask(|_| true), 0b10_0000_0110_0110_0111);
     }
 
     #[test]

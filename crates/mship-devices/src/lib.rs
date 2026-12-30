@@ -4,6 +4,7 @@
 pub mod mw;
 pub mod qrtr;
 pub mod netlink;
+pub mod wow;
 
 use std::path::Path;
 

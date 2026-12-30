@@ -1,0 +1,15 @@
+[package]
+name = "mship-disk"
+description = "A VM's disks as its package declares them: made, updated, repaired and checked by the same code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+crc32fast = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -166,6 +166,11 @@ impl Bridge {
                   screen: Some(screen), _keys: [keys, power], tracker: Tracker::default(), display: false, pressed: Default::default(), _hidden: hidden })
     }
 
+    /// What the VM's launcher writes when the guest asks for its wake gestures.
+    pub fn gesture(&self, on: bool) -> Result<(), String> {
+        mship_core::gesture::save(&self.run.dir, on).map_err(|e| e.to_string())
+    }
+
     fn wire(&mut self, i: usize) -> Vec<Ev> {
         let (mut raw, mut last) = (vec![], Instant::now());
         while last.elapsed() < QUIET {
@@ -300,6 +305,22 @@ impl<'a> Phone<'a> {
         self.ctx.holder(group)
     }
 
+    /// How far a group got, by mothershipd.
+    pub fn state(&mut self, group: &str) -> Result<mship_core::handle::Report, String> {
+        self.ctx.state(group)
+    }
+
+    /// The test VM's platform, by its manifest.
+    pub fn platform(&self) -> String {
+        let m = std::fs::read_to_string(self.ctx.vm().dir.join("vm.json")).unwrap_or_default();
+        serde_json::from_str::<Value>(&m).ok().and_then(|m| Some(m["platform"]["id"].as_str()?.to_string())).unwrap_or_default()
+    }
+
+    /// Ask the test guest something.
+    pub fn guest(&mut self, command: &str, args: Value) -> Result<Value, String> {
+        self.ctx.guest(command, args)
+    }
+
     pub fn new(ctx: &'a mut dyn Ctx, size: (i32, i32), fingers: usize) -> Result<Self, String> {
         let touch = device::touchscreen().map(|t| Node::open(&t.node)).transpose()?;
         let mut keys = vec![];
@@ -309,6 +330,12 @@ impl<'a> Phone<'a> {
                 keys.push((i, n));
             }
         }
+        // awake, as an OS is that people type into: a guest without a picture gets a power key press 2 s after it is
+        // shown (mothershipd's wake_shown), in the middle of the keys a case presses
+        crate::classes::display::first_picture(ctx).map_err(|o| match o {
+            crate::Outcome::Fail { what, .. } => format!("the guest shows no picture: {what}"),
+            o => format!("the guest shows no picture: {o:?}"),
+        })?;
         let st = ctx.guest("touch.start", json!({}))?;
         ctx.guest("keys.start", json!({}))?;
         let pos: Vec<(i32, i32)> = st["slots"].as_array().into_iter().flatten().map(|s| (s[0].as_i64().unwrap_or(0) as i32, s[1].as_i64().unwrap_or(0) as i32)).collect();

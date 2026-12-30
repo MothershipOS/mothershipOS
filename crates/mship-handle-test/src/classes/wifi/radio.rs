@@ -16,8 +16,8 @@ pub struct Combination {
 /// `iw phy <phy> info`, "valid interface combinations".
 pub fn combinations(info: &str) -> Vec<Combination> {
     let Some((_, rest)) = info.split_once("valid interface combinations:") else { return vec![] };
-    // the block's lines are indented deeper than its heading; each combination starts with "* "
-    let block: String = rest.lines().skip(1).take_while(|l| l.starts_with("\t\t")).map(|l| format!("{} ", l.trim())).collect();
+    // the block's lines are indented deeper than its heading, with an empty line between two combinations; each starts with "* "
+    let block: String = rest.lines().skip(1).filter(|l| !l.trim().is_empty()).take_while(|l| l.starts_with("\t\t")).map(|l| format!("{} ", l.trim())).collect();
     let number = |s: &str, key: &str| -> u32 {
         s.split_once(key).and_then(|(_, r)| r.trim_start().trim_start_matches("<=").trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0)
     };
@@ -147,6 +147,10 @@ impl super::Radio for Phone {
         let show = |d: &str| sh("tc", &["-s", "filter", "show", "dev", d, "ingress"]).unwrap_or_default();
         let (tap_to_iface, redirected) = redirect(&show(tap), iface);
         Wiring { tap_up: up(tap), iface_up: up(iface), tap_to_iface, iface_to_tap: redirect(&show(iface), tap).0, redirected }
+    }
+
+    fn own_mac(&mut self) -> String {
+        self.mac(&self.iface.clone())
     }
 
     fn mac(&mut self, iface: &str) -> String {

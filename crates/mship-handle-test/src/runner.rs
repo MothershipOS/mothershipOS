@@ -26,7 +26,6 @@ const STATE: &str = "/var/lib/mothership/handle-tests.restore.json";
 const DETAIL: &str = "/var/lib/mothership/handle-tests-detail.json";
 const ASSOC: &str = "/var/lib/mothership/config/hardware.json";
 const LOCK: &str = "/run/mothership/handle-test.lock";
-const PACKAGE: &str = "/usr/local/share/mothership/handle-test";
 /// the case process writes its outcomes here
 const OUT: &str = "MSHIP_HANDLE_TEST_OUT";
 const LINUX: &str = " (Linux VM)";
@@ -51,18 +50,24 @@ pub struct Options {
     pub restore: bool,
     pub platform: Platform,
     pub package: Option<PathBuf>,
+    /// one of the user's VMs instead of the test VM (crate::realvm)
+    pub vm: Option<String>,
+    pub confirm: Option<String>,
 }
 
 pub const USAGE: &str = "mship-handle-test [class...] [--level host|data|lifecycle]... [--platform android|linux] [--json] [--list]
+mship-handle-test --vm NAME [--confirm WHAT] [--json]
 mship-handle-test --restore
 
 Does the phone's hardware reach a VM? Each handle's cases, against its contract, with a small test VM.
   --level      only these levels: host (no VM, any time), data and lifecycle (a test VM; none of yours may run)
   --platform   the test VM's platform: android (as PixelOS, every slot; default) or linux (as the Ubuntu desktop)
+  --vm         one of your VMs, running, instead of the test VM: each hardware group lent, taken back, lent again
+  --confirm    with --vm: you tried WHAT (a group, or wifi-join) in the VM, and it worked
   --list       the cases of this phone, without running them
   --json       print the detail file instead of text
   --restore    put back what a run that was cut off left changed
-  --package D  the test VM's files (default /usr/local/share/mothership/handle-test, or handle-test/ beside this program)
+  --package D  the test VM's files (default: handle-test/ beside this program)
 Exit: 0 all fine, 1 something failed, 2 it couldn't run, 3 nothing failed but something wasn't tested.
 Results: /var/lib/mothership/handle-tests.json (per class) and handle-tests-detail.json (per case).";
 
@@ -92,6 +97,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                     p => return Err(format!("no platform {p:?} (android, linux)")),
                 }
             }
+            "--vm" => o.vm = Some(value()?.clone()),
+            "--confirm" => o.confirm = Some(value()?.clone()),
             "--package" => o.package = Some(value()?.into()),
             c if c.starts_with('-') => return Err(format!("unknown option {c}")),
             c => {
@@ -102,6 +109,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 o.classes.push(c.into());
             }
         }
+    }
+    if o.confirm.is_some() && o.vm.is_none() {
+        return Err("--confirm needs --vm".into());
     }
     Ok(o)
 }
@@ -332,17 +342,14 @@ fn remove_vm(p: &Phone) -> Result<(), String> {
     if p.running() {
         return Err("the test VM still runs".into());
     }
+    mship_core::installed::forget(&p.paths.at(mship_core::installed::RECORDS), &p.vm.name);
     std::fs::remove_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))
 }
 
-fn package(o: &Options, p: &Paths) -> Result<PathBuf, String> {
+fn package(o: &Options) -> Result<PathBuf, String> {
     let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("handle-test")));
-    let all: Vec<PathBuf> = match &o.package {
-        Some(d) => vec![d.clone()],
-        None => [Some(p.at(PACKAGE)), beside].into_iter().flatten().collect(),
-    };
-    all.iter().find(|d| d.join("vm.json").is_file()).and_then(|d| d.canonicalize().ok())
-        .ok_or_else(|| format!("the test VM isn't there ({})", all.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")))
+    let d = o.package.clone().or(beside).unwrap_or_default();
+    Some(&d).filter(|d| d.join("vm.json").is_file()).and_then(|d| d.canonicalize().ok()).ok_or_else(|| format!("the test VM isn't there ({})", d.display()))
 }
 
 /// The VM's directory, there only while tests run: mothershipd lists every directory under vms/ as a VM.
@@ -368,7 +375,8 @@ fn make_vm(p: &Phone, pkg: &Path, platform: Platform) -> Result<(), String> {
             std::os::unix::fs::chown(&f, Some(uid), Some(gid)).map_err(e)?;
         }
     }
-    Ok(())
+    // without a record it isn't started
+    mship_core::installed::adopt(&p.paths.at(mship_core::installed::RECORDS), d, "the hardware tests")
 }
 
 // ------------------------------------------------ what to run
@@ -550,7 +558,7 @@ fn run_all(p: &mut Phone, jobs: &[Job], o: &Options, say: &dyn Fn(&str)) -> (Vec
         left_out(&mut done, &vm, &why);
         return (done, why);
     }
-    let ready = package(o, &p.paths).and_then(|pkg| {
+    let ready = package(o).and_then(|pkg| {
         write_down(p)?;
         make_vm(p, &pkg, o.platform)
     });
@@ -606,6 +614,41 @@ fn run_all(p: &mut Phone, jobs: &[Job], o: &Options, say: &dyn Fn(&str)) -> (Vec
     drop(guard.stdin.take());
     let _ = guard.wait();
     (done, ended)
+}
+
+/// `--vm`: the user's assignments are put back as after any run; the VM itself is only lent things.
+fn real_vm(p: &Phone, vm: &str, o: &Options) -> Result<i32, String> {
+    let mut all = crate::realvm::load(p);
+    let file = p.paths.at(mship_core::check::VM_TESTS);
+    let save = |all: &BTreeMap<String, mship_core::check::VmTests>| report::save(&file, all).map_err(|e| format!("{}: {e}", file.display()));
+    if let Some(what) = &o.confirm {
+        crate::realvm::confirm(all.get_mut(vm).ok_or(format!("{vm} was never tested here"))?, what, now())?;
+        save(&all)?;
+        return Ok(0);
+    }
+    let v = p.vms()?.into_iter().find(|v| v.vm == vm).ok_or(format!("no VM {vm}"))?;
+    if !v.running || v.busy.is_some() {
+        return Err(format!("start {} first, and let it finish starting", v.name));
+    }
+    let conf = std::fs::read_to_string(p.paths.at(mship_core::vmnet::VMS).join(vm).join("vm.json")).map_err(|e| e.to_string())?;
+    let conf: Value = serde_json::from_str(&conf).map_err(|e| format!("vm.json: {e}"))?;
+    write_down(p)?;
+    let mut guard = guard()?;
+    let r = crate::realvm::run(p, vm, &conf, &stopped, &|s| eprintln!("{s}"));
+    let back = restore(p);
+    drop(guard.stdin.take());
+    let _ = guard.wait();
+    let groups = r?;
+    let package = mship_core::installed::load(vm).unwrap_or_default();
+    let t = mship_core::check::VmTests { time: now(), release: mship_core::RELEASE.into(), version: package.version, digest: package.digest, groups };
+    let failed = t.groups.values().any(|g| g.result == mship_core::check::TestResult::Fail);
+    if o.json {
+        println!("{}", serde_json::to_string_pretty(&t).unwrap());
+    }
+    all.insert(vm.into(), t);
+    save(&all)?;
+    back.map_err(|e| format!("NOT EVERYTHING IS AS IT WAS: {e}"))?;
+    Ok(failed.into())
 }
 
 fn lock(p: &Paths) -> Result<std::fs::File, String> {
@@ -669,6 +712,9 @@ pub fn main(args: &[String]) -> i32 {
     if o.restore {
         return 0;
     }
+    if let Some(vm) = &o.vm {
+        return real_vm(&p, vm, &o).unwrap_or_else(couldnt);
+    }
     let l = match p.list() {
         Ok(l) => l,
         Err(e) => return couldnt(e),
@@ -720,7 +766,8 @@ mod tests {
         assert_eq!(o.classes, ["display", "wifi"]);
         assert_eq!(o.levels, [Level::Data, Level::Host]);
         assert!(o.json && !o.list);
-        for bad in ["screen", "--level all", "--level", "--what"] {
+        assert_eq!(parse(&args("--vm pixelos --confirm wifi-join")).unwrap().confirm.as_deref(), Some("wifi-join"));
+        for bad in ["--confirm wifi-join", "screen", "--level all", "--level", "--what"] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
     }
@@ -741,7 +788,8 @@ mod tests {
         for (m, platform) in [(include_str!("../vm/vm.json"), "cuttlefish-arm64"), (include_str!("../vm/vm-linux.json"), "efi-virt-arm64")] {
             let (d, _) = mship_core::manifest::parse(&serde_json::from_str(m).unwrap()).unwrap();
             assert_eq!(d["platform"]["id"], platform);
-            assert_eq!(d["cid"], crate::TestVm::default().cid);
+            // the Linux one has none, as packages from before it: the default has to do everywhere
+            assert_eq!(d.get("cid").and_then(Value::as_u64), (platform == "cuttlefish-arm64").then_some(crate::TestVm::default().cid.into()));
         }
         let slots = slot_classes(include_str!("../vm/vm.json"));
         let missing: Vec<&str> = crate::classes::all().iter().map(|(c, _)| *c).filter(|c| !slots.contains(*c) && *c != "power").collect(); // mship.power has no slot: every VM takes part

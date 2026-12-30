@@ -20,8 +20,12 @@ the guest serves Cuttlefish's lights protocol on vsock port 6900 (a 4-byte littl
 `{"event": "VIRTUAL_DEVICE_LIGHTS_UPDATE", "lights": [{"id", "color", "light_type"}]}`, light_type 0 = backlight,
 brightness = `colour & 0xffff` of 65535 when the colour's top byte is 0x01 (16 bits), else the colour's low byte of
 255; written at the panel's full resolution; 0 is ignored, the panel's power is the lines above). The host connects
-while the VM runs. When the display goes back to the host, the host's brightness returns. A guest without a
-backlight leaves the panel at the host's brightness.
+while the VM runs. When the display goes back to the host, the host's own brightness (its Display setting, also if it was
+changed meanwhile) returns. A guest without a backlight leaves the panel at the host's brightness. mothershipd's
+`brightness.rs` alone decides the level.
+
+**Panel off:** the backlight is off with the panel, its level kept: the panel's driver does that
+([ports](../ports.md)); the host doesn't switch it for a guest.
 
 **Optional slot:** a guest that never writes the lines keeps the panel on whenever the display is attached.
 

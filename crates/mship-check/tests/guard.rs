@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use mship_check::list::{CHECKS, Check, Need};
-use mship_core::programs::{BASE_PACKAGES, HARDWARE_PACKAGES, HOST_PACKAGES, PROGRAMS, PROMISED};
+use mship_core::programs::{HARDWARE_PROGRAMS, PROGRAMS, PROMISED};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 /// Crates that don't run on the phone as part of mothershipOS.
@@ -36,6 +36,7 @@ const WRAPPERS: &[(&str, &str, &str)] = &[
     ("mship-devices/src/bin/wifi.rs", "cmd", "run"),
     ("mship-devices/src/bin/modem/main.rs", "cmd", "run"),
     ("mship-devices/src/bin/sensors/main.rs", "cmd", "run"),
+    ("mship-devices/src/bin/fingerprint/firmware.rs", "cmd", "run"),
     ("mship-devices/src/bin/audio.rs", "args", "pw"),
     ("mothershipd/src/session.rs", "cmd", "spawn spawn_in command"),
 ];
@@ -43,24 +44,20 @@ const WRAPPERS: &[(&str, &str, &str)] = &[
 /// A program that isn't a literal where it is started: (file, expression), what it can be, why it is fine.
 const NAMED_ELSEWHERE: &[(&str, &str, &[&str], &str)] = &[
     ("mship-system/src/vminstall.rs", "prog", &[], "a VM package's own step; what it runs is its host_programs"),
-    ("mship-launch/src/android.rs", "crosvm", &["/opt/mship-gpu/bin/crosvm"], "ours, or Cuttlefish's with an old PixelOS package (checked per VM: vm.<id>.files)"),
-    ("mothershipd/src/vms.rs", "launcher", &["/usr/local/bin/mship-launch"], "vm.json's launcher is for development"),
+    ("mothershipd/src/vms.rs", "launcher", &["/usr/local/bin/mship-launch"], "vm.json's launcher comes with the VM's package"),
     ("mship-devices/src/bin/usb.rs", "args", &["/opt/mship-gpu/bin/crosvm"], "timeout 10 crosvm"),
     ("mship-host/src/bt.rs", "args", &["bluetoothctl"], "timeout's first arguments"),
 ];
 
-/// One package every Ubuntu root has, checked as one (install.tools): packages and scripts use it without listing it.
+/// One package of the images, checked as one (install.tools): packages and scripts use it without listing it.
 const COREUTILS: &[&str] = &["basename", "cat", "chmod", "chown", "cp", "cut", "date", "dd", "df", "dirname", "du", "fold", "head", "id", "install", "ln", "ls", "mkdir", "mkfifo", "mktemp", "mv",
     "nproc", "od", "paste", "readlink", "realpath", "rm", "rmdir", "sha256sum", "sleep", "sort", "stat", "sync", "tail", "tee", "timeout", "touch", "tr", "truncate", "uname", "uniq", "wc", "sh"];
 
 /// Programs no check covers, and why.
 const PROGRAMS_OK: &[(&str, &str)] = &[
-    ("apt-get", "only mship-system setup, which installs with it; in every Ubuntu root"),
-    ("dpkg-query", "only mship-system setup; in every Ubuntu root"),
-    ("useradd", "only mship-system setup; the result is checked (install.user)"),
-    ("usermod", "only mship-system setup; the result is checked (the group checks)"),
-    ("umount", "only mship-system install, with mount"),
     ("mount", "in every root that booted"),
+    ("umount", "with mount"),
+    ("/var/lib/mothership/handle-test/mship-handle-test", "the hardware tests: put on the phone to run them, their unit is skipped without"),
     ("logger", "a line in the log, nothing depends on it"),
     ("busybox", "mship-telnet, a developer's door: its failed unit is listed"),
     ("env", "coreutils, with the basic tools"),
@@ -71,8 +68,12 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/proc/", "the kernel's"),
     ("/sys/", "the kernel's; the hardware behind it is checked by its probe"),
     ("/tmp", "in every root"),
+    ("/usr/share/mothership/build.json", "part of the images; without it the clock has no lower limit"),
     ("/dev/kmsg", "the kernel's log, always there"),
     ("/dev/zero", "always there"),
+    ("/dev/urandom", "always there"),
+    ("/var/lib/mothership/installed", "made by the first install; each VM's record is checked (vm.<id>.install)"),
+    ("/var/lib/mothership/removing", "made by the first removal of a VM"),
     ("/dev/stdout", "always there"),
     ("/dev/vda1", "the VM's, not the phone's"),
     ("/dev/hvc19", "the VM's, not the phone's"),
@@ -86,14 +87,13 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/usr/local/sbin", "PATH"),
     ("/bin", "PATH"),
     ("/sbin", "PATH"),
-    ("/bin/bash", "the user's login shell, in every Ubuntu root"),
+    ("/bin/bash", "the user's login shell, in the images"),
     ("/etc/localtime", "written by the region settings"),
     ("/etc/localtime.new", "written by the region settings"),
     ("/etc/timezone", "written by the region settings"),
     ("/etc/modprobe.d/mothership-regdom.conf", "written by the region settings"),
     ("/etc/shadow", "a test of a refused path"),
-    ("/etc/sudoers.d/50-mothership", "an old release's, removed by mship-system install"),
-    ("/etc/systemd/system/", "units the release brings: checked as services; old ones removed by mship-system install"),
+    ("/etc/systemd/system/", "units the port brings: checked as services"),
     ("/etc/mothership/battery.json", "optional settings, defaults without it"),
     ("/etc/mothership/bt-bridge.json", "optional settings, defaults without it"),
     ("/etc/mothership/cpu.json", "optional settings, defaults without it"),
@@ -106,18 +106,19 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/etc/mothership/usb.json", "optional settings, defaults without it"),
     ("/etc/mothership/wifi-bridge.json", "optional settings, defaults without it"),
     ("/var/lib/mothership/gnss/", "a cache mship-gnss makes itself"),
+    ("/var/lib/mothership/fingerprint-loading", "a mark, there only while the reader's driver loads (devices/nio mship-fingerprint-module.service)"),
     ("/var/lib/mothership/rtc-offset", "written by mship-system rtc, with its folder"),
     ("/var/lib/mothership/handle-tests.json", "optional: the hardware tests' result"),
+    ("/var/lib/mothership/vm-tests.json", "optional: the hardware tests' result with the user's VMs"),
     ("/var/lib/mship-boot/", "written by mship-system boot-ok, with its folder"),
+    ("/run/udev/data", "udev's own; without it sway starts 30 s late and the session's log says so (mship-system session-setup)"),
+    ("/run/sshd", "sshd's own, made before it is asked to check its settings"),
     ("/run/mship-vm-dnsmasq.pid", "an old release's, removed"),
-    ("/opt/crosvm/", "only for an old PixelOS package: checked per VM (vm.<id>.files)"),
     ("/usr/share/mothership/guest/", "only for an old Linux VM without a kernel of its own: checked per VM (vm.<id>.files)"),
-    ("/usr/local/share/", "an old release's, removed by mship-system install"),
-    ("/usr/local/lib/mothership/", "an old release's, removed by mship-system install; the port's programs run in its services"),
+    ("/usr/local/lib/mothership/", "the port's programs run in its services"),
 ];
 
-/// Packages in a port's list or setup's that need no check: they are libraries or data the checks see another way.
-/// (Not a list to keep up: only what a check names has to be in the package lists, see `package_lists`.)
+/// Words of scripts that look like programs.
 const SCRIPT_WORDS: &[&str] = &["PATH"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,7 +248,7 @@ impl Source<'_> {
         }
     }
 
-    /// `timeout 10 adb ...`, `runuser -u USER -- systemctl ...`: the program the program starts. The arguments are
+    /// `timeout 10 crosvm ...`, `runuser -u USER -- systemctl ...`: the program the program starts. The arguments are
     /// the call's second one or the next `.args([...])`.
     fn behind(&mut self, args: &[TokenTree], rest: &[TokenTree]) {
         let list = args.iter().chain(rest.iter().take(8)).find_map(|t| match t {
@@ -362,6 +363,7 @@ const KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "for", "in", "do
 /// this repository knows ([`PROGRAMS`]), one installed on this computer, or a file system tool by its name. (A
 /// heuristic, not a shell: another unknown word is taken for a function or data.)
 fn shell(s: &str) -> Vec<String> {
+    let listed = |w: &str| PROGRAMS.contains(&w) || HARDWARE_PROGRAMS.iter().any(|(p, _)| *p == w);
     let here = |w: &str| w.len() > 1 && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && mship_core::programs::find(w).is_some();
     let tool = |w: &str| ["mkfs", "fsck.", "resize", "mke2fs", "mkswap"].iter().any(|t| w.starts_with(t));
     let own = |w: &str| s.lines().any(|l| l.trim_start().strip_prefix(w).is_some_and(|r| r.trim_start().starts_with("()")));
@@ -381,7 +383,7 @@ fn shell(s: &str) -> Vec<String> {
             let mut w = part.split_whitespace().filter(|w| !KEYWORDS.contains(w) && !SCRIPT_WORDS.contains(w));
             let Some(first) = w.find(|w| !(w.contains('=') && !w.starts_with('/'))) else { continue };
             let first = first.trim_start_matches(['-', '+', '@', '!']);
-            if (PROGRAMS.iter().any(|(p, _)| *p == first) || here(first) || tool(first)) && !own(first) || first.starts_with('/') && first.contains("bin/") {
+            if (listed(first) || here(first) || tool(first)) && !own(first) || first.starts_with('/') && first.contains("bin/") {
                 out.push(first.to_string());
             }
         }
@@ -484,8 +486,6 @@ fn sources() -> Found {
     for (k, v) in rootfs(&repo().join("dist/rootfs"), "dist/rootfs") {
         f.entry(k).or_default().extend(v);
     }
-    // lines of the removed files' list aren't needs
-    f.retain(|_, at| at.iter().any(|a| a != "mship-system/src/install.rs"));
     f
 }
 
@@ -497,12 +497,59 @@ fn everything_the_sources_need_is_checked() {
     assert!(gone.is_empty(), "\nneeded on the phone, and no check tells when it is missing:\n  {}\n{HOW}", gone.join("\n  "));
 }
 
-/// The two misses of 2026-12-28 this scan can see: without their checks the test above fails and names them.
+/// Where mothershipOS keeps things that are no single VM's, or that go without vm-remove, and why. The rest of these
+/// folders is a VM's: mship_core::vmdata.
+const NOT_A_VMS: &[(&str, &str)] = &[
+    ("/var/lib/mothership/vms", "the VMs' folders themselves: a removed one is moved away first"),
+    ("/var/lib/mothership/removing", "where it is moved, and deleted"),
+    ("/var/lib/mothership/build", "builds under way, removed by themselves; a VM's cut-off download is in PLACES"),
+    ("/var/lib/mothership/config", "the folder of the settings, those of a VM are in PLACES and MAPS"),
+    ("/var/lib/mothership/gnss/", "the satellites' data, for every VM"),
+    ("/var/lib/mothership/fingerprint-loading", "about the phone's reader: its driver was loading when the phone stopped"),
+    ("/var/lib/mothership/modem/", "the modem's own files"),
+    ("/var/lib/mothership/sensors/", "the sensor DSP's own files"),
+    ("/var/lib/mothership/handle-tests.json", "about the phone"),
+    ("/var/lib/mothership/rtc-offset", "the phone's clock"),
+    ("/var/lib/mothership/swapfile", "the phone's"),
+    ("/var/lib/mship-boot/", "the phone's boot counter"),
+    ("/var/cache/mothership/store", "the store's pictures, of what it offers"),
+    ("/run/mothership/bt", "a socket per VM folder: the service removes it with the folder"),
+    ("/run/mothership/firmware", "the phone's own signed programs, for the kernel"),
+    ("/run/mothership/camera", "links per VM folder: the service removes them with the folder"),
+    ("/run/mothership/camera-nodes.json", "the video nodes there are: the service drops a VM's with its folder"),
+    ("/run/mothership/vmnet", "a VM's network cards: mothershipd takes them down once it has stopped"),
+    ("/run/mothership/changing", "the locks of installs and removals: gone with them"),
+    ("/run/mothership/handles", "a file per service"),
+    ("/run/mothership/audio-lent.json", "who has the sound now: only a running VM"),
+    ("/run/mothership/owners.json", "who has the Wi-Fi now: only a running VM"),
+    ("/run/mothership/usb-owner", "who has the USB port now: only a running VM"),
+    ("/run/mothership/handover.recover", "who has what now: only running VMs"),
+    ("/run/mothership/fingerprint.ta", "the reader's, for this boot"),
+    ("/run/mothership/screen", "the phone's screen"),
+    ("/run/mothership/sway/", "the session's settings"),
+];
+
+/// Every place written in the sources that keeps something (a service's own control socket doesn't) is a VM's, and goes with it, or is known not to be.
 #[test]
-fn it_would_have_caught_adb_and_the_config_folder() {
+fn a_removed_vm_leaves_nothing() {
+    use mship_core::vmdata::{MAPS, PLACES};
+    let vms: BTreeSet<&str> = PLACES.iter().map(|p| p.split("{vm}").next().unwrap().trim_end_matches(['/', '-'])).chain(MAPS.iter().map(|(f, _)| *f)).collect();
+    let known = |p: &str| vms.contains(p) || NOT_A_VMS.iter().any(|(x, _)| if x.ends_with('/') { below(p, x) } else { p == *x });
+    let new: Vec<String> = sources().iter().filter_map(|(u, at)| match u {
+        Uses::Path(p) if ["/var/lib/", "/var/cache/", "/run/mothership/"].iter().any(|r| p.starts_with(r)) && !p.ends_with(".sock") && !known(p) => Some(format!("{p} ({})", at.iter().cloned().collect::<Vec<_>>().join(", "))),
+        _ => None,
+    }).collect();
+    assert!(new.is_empty(), "\nis something of a VM kept there? Then removing the VM removes it: add it to PLACES in crates/mship-core/src/vmdata.rs. If not, to NOT_A_VMS here, with the reason:\n  {}", new.join("\n  "));
+    for (p, why) in NOT_A_VMS {
+        assert!(why.len() > 3, "{p}: no reason");
+    }
+}
+
+/// A miss of 2026-12-28 this scan can see: without its check the test above fails and names it.
+#[test]
+fn it_would_have_caught_the_config_folder() {
     let without = |id: &str| -> Vec<Check> { CHECKS.iter().filter(|k| k.id != id).copied().collect() };
     let f = sources();
-    assert!(uncovered(&f, &without("run.adb")).iter().any(|g| g.starts_with("program adb (")), "adb");
     // the first try to write there
     let g = uncovered(&f, &without("assign.config-folder"));
     assert!(g.iter().any(|g| g.starts_with("path /var/lib/mothership/config/hardware.json (mothershipd/src/handover.rs")), "{g:?}");
@@ -557,46 +604,20 @@ fn exceptions_are_reasoned_and_used() {
     }
 }
 
-// ---------------------------------------------------------------- packages
+// ---------------------------------------------------------------- the images
 
-/// The checks' programs come from packages `mship-system setup` installs (or every Ubuntu root has).
+/// What a check looks for by name is in the list the images are built against.
 #[test]
-fn package_lists() {
-    let mut gone = vec![];
-    let named = CHECKS.iter().flat_map(|k| k.covers.iter().copied().chain(if let Need::Program(p) = k.need { Some(p) } else { None })).chain(PROMISED.iter().copied());
-    let needed: BTreeSet<&str> = named.filter_map(mship_core::programs::package).filter(|p| *p != "wget").collect();
-    for p in &needed {
-        if !HOST_PACKAGES.contains(p) && !BASE_PACKAGES.contains(p) && !HARDWARE_PACKAGES.iter().any(|(h, _)| h == p) {
-            gone.push(format!("{p}: not in HOST_PACKAGES (crates/mship-core/src/programs.rs)"));
-        }
-    }
+fn the_images_have_what_is_checked() {
     for k in CHECKS {
         if let Need::Program(p) = k.need {
-            assert!(mship_core::programs::package(p).is_some(), "{}: {p} is not in PROGRAMS (crates/mship-core/src/programs.rs)", k.id);
+            assert!(PROGRAMS.contains(&p) || HARDWARE_PROGRAMS.contains(&(p, k.hardware.unwrap_or_default())), "{}: {p} is not in crates/mship-core/src/programs.rs", k.id);
         }
     }
-    // each device's port (devices/) that makes its root itself: port.json "packages", a file with its list
-    for (port, list) in port_lists() {
-        for p in HOST_PACKAGES.iter().filter(|p| !COMES_WITH.iter().any(|(x, _)| x == *p)) {
-            if !list.contains(*p) {
-                gone.push(format!("{p}: not in {port}'s package list"));
-            }
-        }
+    for p in PROMISED {
+        assert!(PROGRAMS.contains(p), "{p}: promised to VM packages, not in PROGRAMS");
     }
-    assert!(gone.is_empty(), "\npackages mothershipOS needs that a phone doesn't get:\n  {}\n", gone.join("\n  "));
 }
-
-/// Packages apt brings with another one of the list.
-const COMES_WITH: &[(&str, &str)] = &[
-    ("pipewire-bin", "pipewire"),
-    ("ethtool", "netplan.io, with network-manager"),
-    ("python3", "netplan.io, with network-manager"),
-    ("openssh-client", "openssh-server"),
-    ("tzdata", "the Ubuntu base image"),
-    ("systemd-resolved", "listed by the port with systemd"),
-    ("iproute2", "listed by the port with systemd"),
-    ("kmod", "listed by the port with systemd"),
-];
 
 /// The devices' ports (devices/).
 fn ports() -> Vec<PathBuf> {
@@ -608,18 +629,6 @@ fn ports() -> Vec<PathBuf> {
 
 fn json(p: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_default()).unwrap_or_default()
-}
-
-fn port_lists() -> Vec<(String, BTreeSet<String>)> {
-    ports().into_iter().filter_map(|p| {
-        let name = p.file_name()?.to_string_lossy().into_owned();
-        let f = p.join(json(&p.join("port.json"))["packages"].as_str()?);
-        let Ok(t) = std::fs::read_to_string(&f) else {
-            println!("{name}: its package list {} is not on this computer: not compared", f.display());
-            return None;
-        };
-        Some((name, t.split(|c: char| c.is_whitespace() || c == '\\').map(String::from).collect()))
-    }).collect()
 }
 
 /// The ports' own units and scripts run only programs the phone gets, and device.json's `hardware` is spelled right.
@@ -711,12 +720,9 @@ fn vm_packages_name_their_programs() {
     }
 }
 
-/// The miss that started this: PixelOS's install step runs resize.f2fs.
+/// The miss that started this: making an Android VM's disk runs resize.f2fs (mship-disk).
 #[test]
 fn it_would_have_caught_resize_f2fs() {
     let without: Vec<Check> = CHECKS.iter().filter(|k| k.id != "install.resize-f2fs").copied().collect();
-    assert!(!covered(&without).contains("resize.f2fs"), "vm_packages_name_their_programs fails without the check");
-    for r in vm_repos().iter().filter(|r| json(&r.join("mothership-package.json"))["id"] == "pixelos") {
-        assert!(vm_steps(r).contains("resize.f2fs"), "{}: {:?}", r.display(), vm_steps(r));
-    }
+    assert!(!covered(&without).contains("resize.f2fs"), "the sources need it: everything_the_sources_need_is_checked fails without the check");
 }

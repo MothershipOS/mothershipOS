@@ -33,12 +33,11 @@ use std::time::Duration;
 use mship_core::api::Op;
 use mship_core::uevent::{poll, read_uevent, uevents};
 
-use crate::{CROSVM, GPU_LIBS, INPUTD, PRESENTER, Res, Vm, camera_nodes, daemon, env_or, err, log_file, net_args, signal, sway, video_decoder, wait_for};
+use crate::{CROSVM, GPU_LIBS, INPUTD, PRESENTER, Res, SOUND_QUEUE, Vm, camera_nodes, daemon, env_or, err, log_file, net_args, signal, sway, video_decoder, wait_for};
 
-/// The guest's buttons device (crosvm `--input custom`): power, volume, wake (mship-inputd sends these on keys.sock)
-const BUTTONS: &str = r#"{"name": "mothership buttons", "serial_name": "mship-buttons",
- "events": [{"event_type": "EV_KEY", "event_type_code": 1,
-             "supported_events": {"KEY_VOLUMEDOWN": 114, "KEY_VOLUMEUP": 115, "KEY_POWER": 116, "KEY_WAKEUP": 143}}]}"#;
+/// The buttons device's name on this platform: installed Ubuntu VMs have a udev rule for this name that keeps the
+/// phone's power key from logind (user-data.in), which would power the VM off.
+const BUTTONS_NAME: &str = "mothership buttons";
 
 const VHOST_SOUND: &str = "/usr/local/bin/vhost-device-sound";
 /// where releases before 2026.1's VM packages put the guests' kernel (VMs installed then name none)
@@ -85,7 +84,7 @@ fn hold_dp(vm: &Arc<Vm>, audio: &Path) -> Arc<Mutex<Option<u32>>> {
             if let Ok(l) = log {
                 c.stderr(l);
             }
-            if let Ok(mut child) = c.spawn() {
+            if let Ok(mut child) = crate::ends_with_us(&mut c, libc::SIGTERM).spawn() {
                 *cur2.lock().unwrap() = Some(child.id());
                 let _ = child.wait();
                 *cur2.lock().unwrap() = None;
@@ -170,7 +169,7 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     // (there once the shared internet is attached: the server waits for it)
     let mut ds_param = String::new();
     if d.join("seed").is_dir() && !d.join("seed/used").exists() {
-        let (ip, _, _) = mship_core::vmnet::internet_addrs(vm.conf["cid"].as_u64().unwrap_or(4) as u32);
+        let (ip, _, _) = mship_core::vmnet::internet_addrs(crate::cid(vm)?);
         crate::seed::serve(d.join("seed"), &format!("{ip}:8123"), vm.stop.clone())?;
         ds_param = format!(" ds=nocloud;s=http://{ip}:8123/");
     }
@@ -187,9 +186,7 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     vm.helpers.spawn("inputd", Command::new(INPUTD).args([&ds, &touch, &keys, &pwr])
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
     wait_for(&d.join("keys.sock"), 30);
-    // the phone's buttons as a phone's, not a keyboard: a guest takes a full keyboard for a hardware one (Sailfish
-    // OS then hides its on-screen keyboard, and its mce reads the power key only from a buttons device)
-    std::fs::write(d.join("buttons.json"), BUTTONS).map_err(err)?;
+    let [touch_arg, keys_arg] = crate::input_args(&d, &crate::panel(), BUTTONS_NAME)?;
     // the presenter shows the VM on the display its handles name (MSHIP_VM_DIR); copy: it scans out its own GPU
     // copy of each frame (the guest's flips complete at once and it would draw into the buffer still on screen)
     let log = log_file(&d, "display")?;
@@ -218,12 +215,11 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         }
         let holder = hold_dp(vm, &audio);
         std::thread::sleep(Duration::from_secs(1));
-        vm.helpers.spawn("sound", Command::new(VHOST_SOUND).args(["--socket", &format!("{ds}/sound.sock"), "--backend", "alsa"])
+        vm.helpers.spawn("sound", Command::new(VHOST_SOUND).args(["--socket", &format!("{ds}/sound.sock"), "--backend", "alsa", "--queue-size", SOUND_QUEUE])
             .env("HOME", &audio).env("RUST_LOG", env_or("MSHIP_VM_SOUND_LOG", "warn"))
             .stdout(log.try_clone().map_err(err)?).stderr(log))?;
-        // max-queue-size: the backend takes at most 64 entries a queue (crosvm offers 32768 by default)
         if wait_for(&d.join("sound.sock"), 30) {
-            snd = vec!["--vhost-user".to_string(), format!("type=sound,socket={ds}/sound.sock,max-queue-size=64")];
+            snd = vec!["--vhost-user".to_string(), format!("type=sound,socket={ds}/sound.sock,max-queue-size={SOUND_QUEUE}")];
         }
         Some(holder)
     } else {
@@ -242,18 +238,17 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
 
     let mut args: Vec<String> = vec![
         "--log-level=info".into(), "run".into(), "--name".into(), vm.name.clone(), "--disable-sandbox".into(),
-        "--params".into(), format!("{root}rootfstype=ext4 rootwait console=hvc0 {params}{ds_param}"),
+        "--params".into(), crate::guest_params(&format!("{root}rootfstype=ext4 rootwait console=hvc0 {params}{ds_param}")),
         "--block".into(), format!("path={ds}/{}", vm.conf["boot"]["disk"].as_str().unwrap_or("hdd.raw")),
         format!("--serial=type=file,path={ds}/serial.log,hardware=virtio-console,num=1,console=true"),
-        "--vsock".into(), format!("cid={}", vm.conf["cid"].as_u64().unwrap_or(4)),
+        "--vsock".into(), format!("cid={}", crate::cid(vm)?),
         "--wayland-sock".into(), format!("{ds}/display.sock"),
         // virgl2: rutabaga starts virglrenderer's GL renderer only with it (the 2D buffers of the boot splash and the
         // console); the guest's Mesa still takes the DRM native context
         // no display until the VM holds one (follow_display)
         "--gpu".into(), "backend=virglrenderer,context-types=virgl:virgl2:drm:cross-domain,egl=true,gles=true,no-display=true".into(),
         "--socket".into(), format!("{ds}/crosvm.sock"),
-        crate::panel_args(&ds, &crate::panel(), "60").1,
-        format!("--input=custom[path={ds}/keys.sock,config-path={ds}/buttons.json]"),
+        touch_arg, keys_arg,
     ];
     args.extend(net_args(vm)?);
     args.extend(vm.pool_args());
@@ -278,14 +273,14 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         return Err(format!("{}: no kernel (vm.json boot.kernel)", kernel.display()));
     }
     args.push(kernel.to_string_lossy().into());
-    let mut child = crate::spawn_vmm(Command::new(CROSVM).args(&args).env("LD_LIBRARY_PATH", GPU_LIBS))?;
+    let mut child = crate::spawn_vmm(Command::new(CROSVM).args(&args).env("LD_LIBRARY_PATH", GPU_LIBS).envs(crate::alarm_env(&vm.conf)))?;
     println!("{}: crosvm {}", vm.name, child.id());
     // what is assigned to the VM (a VM's page › Hardware), once crosvm is up: its display handles then give it a
     // display (follow_display)
     let (me, pid) = (vm.clone(), child.id());
     std::thread::spawn(move || {
         if wait_for(&me.dir.join("crosvm.sock"), 300) && signal(pid, 0) {
-            daemon(Op::HandoverGive { vm: me.dir_str(), items: vec![] });
+            daemon(Op::HandoverGive { vm: me.dir_str(), items: vec![], when: None });
         }
     });
     follow_display(vm, child.id());

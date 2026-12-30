@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use mship_core::protection::{Controls, State};
 use serde_json::{Value, json};
 
 use super::rig::{Hw, Rig, Take};
@@ -42,6 +43,24 @@ enum Fault {
     /// polaris: the handles, no sound card, no audio.json
     NoCard,
     KeepsLent,
+    /// audio.json as before 1.1: a name, nothing on protection
+    NothingSaid,
+    /// the handle doesn't say it
+    HandleSilent,
+    /// the kernel has no such control, or it says Off
+    NoControl,
+    ProtectionOff,
+    /// it stays Ready while something plays
+    NeverActive,
+    /// the service doesn't look
+    ServiceBlind,
+    /// 24-bit streams run without it
+    RawGetsPast,
+    /// the earpiece's gain goes further than audio.json says
+    LimitGone,
+    /// PipeWire offers the sound card's raw outputs too
+    ProAudio,
+    RawBusy,
 }
 use Fault::*;
 
@@ -80,7 +99,14 @@ fn room(n: i64, ch: u64) -> f32 {
 impl World {
     fn new(fault: Fault) -> Self {
         let handles = ["speaker", "earpiece", "headset", "mic"].iter()
-            .map(|n| json!({"id": format!("audio:{n}"), "contract": "mship.audio", "present": true, "caps": {"devices": ["speaker", "earpiece", "headset", "mic"]}})).collect();
+            .map(|n| {
+                let kind = match *n { "speaker" => "smart_amp", "earpiece" => "fixed_limit", _ => "external" };
+                let mut caps = json!({"devices": ["speaker", "earpiece", "headset", "mic"]});
+                if fault != HandleSilent {
+                    caps["protection"] = json!({"kind": kind});
+                }
+                json!({"id": format!("audio:{n}"), "contract": "mship.audio", "present": true, "caps": caps})
+            }).collect();
         World { fault, now: 0.0, lent: BTreeMap::new(), streams: vec![], recs: vec![], jacks: "hp=0 mic=0\n".into(), real: (false, false), handles }
     }
 
@@ -230,19 +256,32 @@ impl Rig for FakeRig {
         let w = self.0.borrow();
         let lent: serde_json::Map<String, Value> = w.lent.iter()
             .filter(|(_, v)| w.fault == KeepsLent || v.last().is_some_and(|l| l.1.is_none())).map(|(h, _)| (h.clone(), json!("handle-test"))).collect();
-        Ok(json!({"lent": lent, "jack": {"headphones": w.real.0, "mic": w.real.1}}))
+        let s = if w.fault == ServiceBlind { "off" } else { "active" };
+        Ok(json!({"lent": lent, "jack": {"headphones": w.real.0, "mic": w.real.1}, "protection": {"speaker": {"state": s}, "earpiece": {"state": s}}}))
     }
     fn conf(&self, file: &str) -> Value {
         if self.0.borrow().fault == NoCard || file != "audio.json" {
             return Value::Null;
         }
-        json!({"speaker": node_of("speaker"), "earpiece": node_of("earpiece"), "headphones": [node_of("headphones")], "mic": node_of("mic"), "headset_mic": node_of("hsmic")})
+        let cases: Value = serde_json::from_str(include_str!("../../../../mship-core/tests/protection-cases.json")).unwrap();
+        let mut c = cases["good"].clone();
+        for k in ["speaker", "earpiece", "headphones"] {
+            c[k]["node"] = json!([node_of(k)]);
+        }
+        (c["mic"], c["headset_mic"]) = (json!(node_of("mic")), json!(node_of("hsmic")));
+        if self.0.borrow().fault == NothingSaid {
+            c["speaker"] = json!(node_of("speaker"));
+        }
+        c
     }
     fn graph(&mut self) -> Result<Vec<Value>, String> {
         let w = self.0.borrow();
         let mut names: Vec<String> = w.sinks().into_iter().map(node_of).collect();
         if w.fault != NoCard {
             names.push(node_of("mic"));
+        }
+        if w.fault == ProAudio {
+            names.push("alsa_output.platform-sound.pro-output-0".into());
         }
         let mut g = vec![];
         for (n, name) in names.iter().enumerate() {
@@ -275,12 +314,41 @@ impl Rig for FakeRig {
     fn cards(&self) -> Vec<String> {
         if self.0.borrow().fault == NoCard { vec![] } else { vec!["sound".into()] }
     }
+    fn controls(&self) -> Box<dyn Controls> {
+        let w = self.0.borrow();
+        let plays = w.streams.iter().any(|s| s.out && s.start <= w.now && w.now < s.start + s.ms);
+        Box::new(Says(w.fault, plays))
+    }
+    fn raw(&mut self, _: &str, _: &str, format: &str, _: &dyn Fn() -> State) -> Result<Vec<State>, String> {
+        match (self.0.borrow().fault, format) {
+            (RawBusy, _) => Err("hw:0,0 is in use".into()),
+            (_, "S16_LE") => Ok(vec![State::Active; 5]),
+            (RawGetsPast, "S24_LE") => Ok(vec![State::Active, State::Ready]),
+            _ => Ok(vec![]),
+        }
+    }
     fn jacks(&self, _: &Path) -> Option<String> {
         Some(self.0.borrow().jacks.clone())
     }
     fn set_jacks(&mut self, _: &Path, v: &str) -> Result<(), String> {
         self.0.borrow_mut().jacks = v.into();
         Ok(())
+    }
+}
+
+struct Says(Fault, bool);
+
+impl Controls for Says {
+    fn item(&self, name: &str) -> Result<String, String> {
+        match (self.0, self.1) {
+            (NoControl, _) => Err(format!("no sound card has the control {name:?}")),
+            (ProtectionOff, _) => Ok("Off".into()),
+            (NeverActive, _) | (_, false) => Ok("Ready".into()),
+            _ => Ok("Active".into()),
+        }
+    }
+    fn highest(&self, _: &str) -> Result<i64, String> {
+        Ok(if self.0 == LimitGone { 20 } else { 16 })
     }
 }
 
@@ -374,6 +442,43 @@ fn handles_with_nothing_behind() {
     let mut w = World::new(Healthy);
     w.handles[0]["present"] = json!(false);
     assert!(matches!(run_in(w, h), Outcome::Fail { .. }));
+}
+
+/// A phone that forgets each piece of its speakers' protection in turn.
+#[test]
+fn protection_is_said_and_works() {
+    let said: Run = |c, r| protection::said(c, r);
+    red(said, &[(NothingSaid, "what protects it"), (HandleSilent, "caps.protection"), (NoControl, "nothing says"), (ProtectionOff, "is Off"),
+                (LimitGone, "goes up to 20"), (ProAudio, "doesn't name"), (NoCard, "no sound card")]);
+    let playing: Run = |c, r| protection::playing(c, r, &OUTPUTS[0]);
+    red(playing, &[(NothingSaid, "what protects"), (NeverActive, "Ready"), (ProtectionOff, "Off"), (NoControl, "nothing says"), (ServiceBlind, "says off")]);
+    let ear: Run = |c, r| protection::playing(c, r, &OUTPUTS[1]);
+    red(ear, &[(LimitGone, "goes up to 20"), (ServiceBlind, "says off")]);
+    let raw: Run = |c, r| protection::raw(c, r, &OUTPUTS[0]);
+    red(raw, &[(NothingSaid, "what protects"), (RawGetsPast, "S24_LE"), (RawBusy, "in use")]);
+}
+
+#[test]
+fn written_is_not_proven() {
+    let of = |f, k| { let w = Rc::new(RefCell::new(World::new(f))); protection::proven(&Fake(w.clone()), &FakeRig(w), k) };
+    assert!(matches!(of(Healthy, "speaker"), Outcome::Manual { todo } if todo.contains("not run on the phone") && todo.contains("docs/")));
+    assert!(matches!(of(Healthy, "earpiece"), Outcome::Pass { evidence } if evidence.starts_with("Vendor")));
+    assert!(matches!(of(NothingSaid, "speaker"), Outcome::Fail { .. }));
+}
+
+/// Without the cases only when the output isn't offered.
+#[test]
+fn not_here_is_not_offered() {
+    let cases: [Run; 3] = [|c, r| protection::playing(c, r, &OUTPUTS[0]), |c, r| protection::raw(c, r, &OUTPUTS[0]), |c, r| protection::proven(c, r, "speaker")];
+    for case in cases {
+        let mut w = World::new(Healthy);
+        w.handles[0]["present"] = json!(false);
+        assert!(matches!(run_in(w, case), Outcome::NotHere { .. }));
+    }
+    // hidden, but the entry is wrong: still red
+    let mut w = World::new(NothingSaid);
+    w.handles[0]["present"] = json!(false);
+    assert!(matches!(run_in(w, |c, r| protection::said(c, r)), Outcome::Fail { .. }));
 }
 
 #[test]

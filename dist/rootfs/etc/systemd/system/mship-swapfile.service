@@ -1,0 +1,14 @@
+[Unit]
+Description=mothershipOS swap file (made at the first start)
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/mothership
+ConditionPathExists=!/var/lib/mothership/swapfile
+Before=var-lib-mothership-swapfile.swap shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/mship-system swap
+
+[Install]
+WantedBy=swap.target

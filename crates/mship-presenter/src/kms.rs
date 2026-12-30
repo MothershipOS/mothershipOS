@@ -1,7 +1,7 @@
 //! Atomic KMS on the leased display: one connector, its CRTC and primary plane.
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use drm::buffer::{DrmFourcc, DrmModifier, PlanarBuffer};
 use drm::control::dumbbuffer::DumbBuffer;
@@ -81,7 +81,7 @@ struct Props {
 
 pub enum Commit {
     Ok,
-    Failed,
+    Failed(String),
     /// commits keep failing: give the lease back
     Drop,
 }
@@ -223,7 +223,7 @@ impl Kms {
                 self.fails = 0;
                 return Commit::Drop;
             }
-            return Commit::Failed;
+            return Commit::Failed(e.to_string());
         }
         self.fails = 0;
         self.modeset_done = true;
@@ -278,6 +278,11 @@ impl Kms {
             log(format!("kms: panel off failed: {e}"));
         }
         self.modeset_done = false;
+        // the flip that was under way has ended with this: its event isn't one of a frame shown later
+        let mut p = libc::pollfd { fd: self.card.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if self.flip_pending && unsafe { libc::poll(&mut p, 1, 0) } == 1 {
+            self.flips();
+        }
         self.flip_pending = false;
     }
 

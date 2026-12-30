@@ -19,8 +19,8 @@ static LINE: Mutex<Option<Link>> = Mutex::new(None);
 /// The lines of an answer once its final result is there (kept as the last line).
 fn answer(b: &[u8]) -> Option<Vec<String>> {
     let s = String::from_utf8_lossy(b);
-    let whole = &s[..s.rfind('\n')? + 1];
-    let l: Vec<String> = whole.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    let whole = &s[..s.rfind(['\r', '\n'])? + 1];
+    let l: Vec<String> = whole.split(['\r', '\n']).map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
     let end = l.iter().position(|l| matches!(l.as_str(), "OK" | "ERROR" | "NO CARRIER") || l.starts_with("+CME ERROR") || l.starts_with("+CMS ERROR"))?;
     Some(l[..=end].to_vec())
 }
@@ -33,8 +33,9 @@ fn ask(l: &mut Link, cmd: &str) -> Result<Vec<String>, String> {
     l.send(format!("{cmd}\r").as_bytes())?;
     let mut got = vec![];
     within(10_000, || {
+        let closed = l.closed(); // before the look at what came: the answer may arrive between the two
         got.extend(l.take().into_iter().flat_map(|(_, b)| b));
-        answer(&got).map(Ok).or_else(|| l.closed().then(|| Err(format!("{cmd}: the host closed the connection"))))
+        answer(&got).map(Ok).or_else(|| closed.then(|| Err(format!("{cmd}: the host closed the connection"))))
     }).unwrap_or_else(|| Err(format!("{cmd}: no answer in 10 s, only {:?}", String::from_utf8_lossy(&got))))
 }
 
@@ -66,6 +67,8 @@ mod tests {
         assert_eq!(answer(b"\r\n+CSQ: 1,2\r\n\r\nO"), None);
         assert_eq!(answer(b"\r\n+CSQ: 1,2\r\n\r\nOK\r\n+CREG: 1\r\n").unwrap(), ["+CSQ: 1,2", "OK"]);
         assert_eq!(answer(b"\r\n+CME ERROR: 10\r\n").unwrap(), ["+CME ERROR: 10"]);
+        assert_eq!(answer(b"+CSQ: 1,2\rO"), None);
+        assert_eq!(answer(b"+CSQ: 1,2\rOK\r").unwrap(), ["+CSQ: 1,2", "OK"]); // how the host writes it
     }
 
     #[test]

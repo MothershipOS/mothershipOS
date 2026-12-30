@@ -384,15 +384,16 @@ fn echo(a: &Value) -> Res<Value> {
     Ok(json!({"answer": hex(&b), "local": s.local_addr().map(|a| a.to_string()).unwrap_or_default()}))
 }
 
-/// The pattern of `seed` for `ms`, in 64 KiB writes (large segments); then the end of the stream.
+/// The pattern of `seed` for `ms`, or `bytes` of it, in 64 KiB writes (large segments); then the end of the stream.
 fn upload(a: &Value) -> Res<Value> {
     let mut s = connect(a)?;
     let mut p = Pattern::new(num(a, "seed", 1));
     let mut b = vec![0u8; 65536];
     let end = Instant::now() + Duration::from_millis(num(a, "ms", 1500));
+    let bytes = a["bytes"].as_u64();
     let mut sent = 0u64;
     let mut error = None;
-    while Instant::now() < end {
+    while bytes.map_or_else(|| Instant::now() < end, |n| sent < n) {
         p.fill(&mut b);
         if let Err(e) = s.write_all(&b) {
             error = Some(e.to_string());

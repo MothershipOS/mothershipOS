@@ -1,0 +1,379 @@
+mothershipOS: a stream's commands don't wait for another stream's device. SET_PARAMS and PREPARE open the device, which
+takes as long as the sound server is busy (over half a second while a DSP's stream is started again), and the one
+thread for all queues did it: another stream's START waited behind it, and the guest counts that as its sound (700 ms
+recorded in 1400), with nothing completed or fetched meanwhile. Each stream has a thread for its commands, in their
+order, which also answers them. The backend is locked shared: prepare, start and stop held up all streams' data.
+
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -7,7 +7,10 @@
+     convert::TryFrom,
+     io::Result as IoResult,
+     mem::size_of,
+-    sync::{Arc, RwLock},
++    sync::{
++        mpsc::{channel, Sender},
++        Arc, RwLock,
++    },
+ };
+ 
+ use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
+@@ -126,7 +129,73 @@
+     jacks: Arc<RwLock<Vec<VirtioSoundJackInfo>>>,
+     queue_indexes: Vec<QueueIdx>,
+     streams: Arc<RwLock<Vec<Stream>>>,
+-    streams_no: usize,
++    commands: Vec<Sender<Job>>,
++}
++
++type SharedBackend = Arc<RwLock<Box<dyn AudioBackend + Send + Sync>>>;
++type Job = Box<dyn FnOnce() + Send>;
++
++/// mothershipOS: a stream's command from the control queue
++enum PcmCommand {
++    SetParams(VirtioSndPcmSetParams),
++    Prepare,
++    Release,
++    Start,
++    Stop,
++}
++
++/// mothershipOS: a thread per stream for its commands, one after the other as they come. They wait for the device (an
++/// open for the sound server, or for a card that is still starting), and the other streams' commands and sound don't
++/// wait along: a guest counts the time of its START as the stream's, and gives a command up after a second
++fn command_threads(streams: usize) -> Vec<Sender<Job>> {
++    (0..streams)
++        .map(|_| {
++            let (sender, receiver) = channel::<Job>();
++            std::thread::spawn(move || receiver.into_iter().for_each(|job| job()));
++            sender
++        })
++        .collect()
++}
++
++/// The code of the answer to a stream's command
++fn run_command(backend: &SharedBackend, id: u32, command: PcmCommand) -> u32 {
++    // shared: the methods lock what they need, their stream's device and shortly the list of streams
++    let b = backend.read().unwrap();
++    let (res, told) = match command {
++        PcmCommand::SetParams(request) => (b.set_parameters(id, request), true),
++        PcmCommand::Release => (b.release(id), true),
++        PcmCommand::Prepare => (b.prepare(id), false),
++        PcmCommand::Start => (b.start(id), false),
++        PcmCommand::Stop => (b.stop(id), false),
++    };
++    match res {
++        Ok(()) => VIRTIO_SND_S_OK,
++        Err(err) if !told => {
++            log::warn!("stream {id}: {err}");
++            VIRTIO_SND_S_BAD_MSG
++        }
++        Err(Error::Stream(_) | Error::StreamWithIdNotFound(_)) => VIRTIO_SND_S_BAD_MSG,
++        Err(Error::UnexpectedAudioBackendConfiguration) => VIRTIO_SND_S_NOT_SUPP,
++        Err(err) => {
++            log::error!("{err}");
++            VIRTIO_SND_S_IO_ERR
++        }
++    }
++}
++
++/// Answer a stream's command
++fn answer(vring: &VringRwLock, desc_chain: &SoundDescriptorChain, code: u32) {
++    let resp = VirtioSoundHeader { code: code.into() };
++    let written = desc_chain.clone().writer(desc_chain.memory()).ok().and_then(|mut w| w.write_obj(resp).ok());
++    if written.is_none() {
++        log::error!("{}", Error::DescriptorWriteFailed);
++    }
++    if vring.add_used(desc_chain.head_index(), size_of::<VirtioSoundHeader>() as u32).is_err() {
++        log::error!("Couldn't return used descriptors to the ring");
++    }
++    if vring.signal_used_queue().is_err() {
++        log::error!("Couldn't signal used queue");
++    }
+ }
+ 
+ type SoundDescriptorChain = DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap<()>>>;
+@@ -148,7 +217,7 @@
+             jacks,
+             queue_indexes,
+             streams,
+-            streams_no,
++            commands: command_threads(streams_no),
+         })
+     }
+ 
+@@ -175,7 +244,7 @@
+         &self,
+         device_event: u16,
+         vrings: &[VringRwLock],
+-        audio_backend: &RwLock<Box<dyn AudioBackend + Send + Sync>>,
++        audio_backend: &SharedBackend,
+     ) -> IoResult<()> {
+         let vring = &vrings
+             .get(device_event as usize)
+@@ -230,7 +299,7 @@
+     fn process_control(
+         &self,
+         vring: &VringRwLock,
+-        audio_backend: &RwLock<Box<dyn AudioBackend + Send + Sync>>,
++        audio_backend: &SharedBackend,
+     ) -> IoResult<()> {
+         let Some(ref atomic_mem) = self.mem else {
+             return Err(Error::NoMemoryConfigured.into());
+@@ -365,101 +434,41 @@
+                         used_len += writer_content.bytes_written();
+                     }
+                 }
+-                ControlMessageKind::PcmSetParams => {
+-                    let request = reader
+-                        .read_obj::<VirtioSndPcmSetParams>()
+-                        .map_err(|_| Error::DescriptorReadFailed)?;
+-                    let stream_id: u32 = request.hdr.stream_id.into();
+-
+-                    if stream_id as usize >= self.streams_no {
+-                        log::error!("{}", Error::from(StreamError::InvalidStreamId(stream_id)));
+-                        resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                    } else if let Err(err) = audio_backend
+-                        .read()
+-                        .unwrap()
+-                        .set_parameters(stream_id, request)
+-                    {
+-                        match err {
+-                            Error::Stream(_) | Error::StreamWithIdNotFound(_) => {
+-                                resp.code = VIRTIO_SND_S_BAD_MSG.into()
+-                            }
+-                            Error::UnexpectedAudioBackendConfiguration => {
+-                                resp.code = VIRTIO_SND_S_NOT_SUPP.into()
+-                            }
+-                            _ => {
+-                                log::error!("{err}");
+-                                resp.code = VIRTIO_SND_S_IO_ERR.into()
+-                            }
+-                        }
+-                    }
+-                }
+-                ControlMessageKind::PcmPrepare => {
+-                    let request = reader
+-                        .read_obj::<VirtioSoundPcmHeader>()
+-                        .map_err(|_| Error::DescriptorReadFailed)?;
+-                    let stream_id = request.stream_id.into();
+-
+-                    if stream_id as usize >= self.streams_no {
+-                        log::error!("{}", Error::from(StreamError::InvalidStreamId(stream_id)));
+-                        resp.code = VIRTIO_SND_S_BAD_MSG.into();
++                ControlMessageKind::PcmSetParams
++                | ControlMessageKind::PcmPrepare
++                | ControlMessageKind::PcmRelease
++                | ControlMessageKind::PcmStart
++                | ControlMessageKind::PcmStop => {
++                    let (stream_id, command): (u32, _) = if matches!(code, ControlMessageKind::PcmSetParams) {
++                        let request = reader
++                            .read_obj::<VirtioSndPcmSetParams>()
++                            .map_err(|_| Error::DescriptorReadFailed)?;
++                        (request.hdr.stream_id.into(), PcmCommand::SetParams(request))
+                     } else {
+-                        if let Err(err) = audio_backend.write().unwrap().prepare(stream_id) {
+-                            log::warn!("stream {stream_id}: {err}");
+-                            resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                        }
+-                    }
+-                }
+-                ControlMessageKind::PcmRelease => {
+-                    let request = reader
+-                        .read_obj::<VirtioSoundPcmHeader>()
+-                        .map_err(|_| Error::DescriptorReadFailed)?;
+-                    let stream_id = request.stream_id.into();
+-
+-                    if stream_id as usize >= self.streams_no {
+-                        log::error!("{}", Error::from(StreamError::InvalidStreamId(stream_id)));
+-                        resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                    } else if let Err(err) = audio_backend.write().unwrap().release(stream_id) {
+-                        match err {
+-                            Error::Stream(_) | Error::StreamWithIdNotFound(_) => {
+-                                resp.code = VIRTIO_SND_S_BAD_MSG.into()
+-                            }
+-                            _ => {
+-                                log::error!("{err}");
+-                                resp.code = VIRTIO_SND_S_IO_ERR.into()
+-                            }
++                        let request = reader
++                            .read_obj::<VirtioSoundPcmHeader>()
++                            .map_err(|_| Error::DescriptorReadFailed)?;
++                        let command = match code {
++                            ControlMessageKind::PcmPrepare => PcmCommand::Prepare,
++                            ControlMessageKind::PcmRelease => PcmCommand::Release,
++                            ControlMessageKind::PcmStart => PcmCommand::Start,
++                            _ => PcmCommand::Stop,
++                        };
++                        (request.stream_id.into(), command)
++                    };
++
++                    if let Some(thread) = self.commands.get(stream_id as usize) {
++                        // answered by the stream's thread, once it is done
++                        let (vring, backend, chain) = (vring.clone(), audio_backend.clone(), desc_chain.clone());
++                        let job = move || answer(&vring, &chain, run_command(&backend, stream_id, command));
++                        if thread.send(Box::new(job)).is_ok() {
++                            continue;
+                         }
+-                    }
+-                }
+-                ControlMessageKind::PcmStart => {
+-                    let request = reader
+-                        .read_obj::<VirtioSoundPcmHeader>()
+-                        .map_err(|_| Error::DescriptorReadFailed)?;
+-                    let stream_id = request.stream_id.into();
+-
+-                    if stream_id as usize >= self.streams_no {
+-                        log::error!("{}", Error::from(StreamError::InvalidStreamId(stream_id)));
+-                        resp.code = VIRTIO_SND_S_BAD_MSG.into();
++                        log::error!("stream {stream_id}: its thread is gone");
++                        resp.code = VIRTIO_SND_S_IO_ERR.into();
+                     } else {
+-                        if let Err(err) = audio_backend.write().unwrap().start(stream_id) {
+-                            log::warn!("stream {stream_id}: {err}");
+-                            resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                        }
+-                    }
+-                }
+-                ControlMessageKind::PcmStop => {
+-                    let request = reader
+-                        .read_obj::<VirtioSoundPcmHeader>()
+-                        .map_err(|_| Error::DescriptorReadFailed)?;
+-                    let stream_id = request.stream_id.into();
+-
+-                    if stream_id as usize >= self.streams_no {
+                         log::error!("{}", Error::from(StreamError::InvalidStreamId(stream_id)));
+                         resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                    } else {
+-                        if let Err(err) = audio_backend.write().unwrap().stop(stream_id) {
+-                            log::warn!("stream {stream_id}: {err}");
+-                            resp.code = VIRTIO_SND_S_BAD_MSG.into();
+-                        }
+                     }
+                 }
+             }
+@@ -521,7 +530,7 @@
+     fn process_io(
+         &self,
+         vring: &VringRwLock,
+-        audio_backend: &RwLock<Box<dyn AudioBackend + Send + Sync>>,
++        audio_backend: &SharedBackend,
+         direction: Direction,
+     ) -> IoResult<()> {
+         let Some(ref atomic_mem) = self.mem else {
+@@ -610,7 +619,7 @@
+     virtio_cfg: VirtioSoundConfig,
+     pub exit_event: EventFd,
+     queue_size: u16,
+-    audio_backend: RwLock<Box<dyn AudioBackend + Send + Sync>>,
++    audio_backend: SharedBackend,
+ }
+ 
+ impl VhostUserSoundBackend {
+@@ -706,7 +715,7 @@
+             },
+             exit_event: EventFd::new(EFD_NONBLOCK).map_err(Error::EventFdCreate)?,
+             queue_size: config.queue_size,
+-            audio_backend: RwLock::new(audio_backend),
++            audio_backend: Arc::new(RwLock::new(audio_backend)),
+         })
+     }
+ 
+@@ -890,7 +899,7 @@
+         ];
+ 
+         let audio_backend =
+-            RwLock::new(alloc_audio_backend(config.audio_backend, streams).unwrap());
++            Arc::new(RwLock::new(alloc_audio_backend(config.audio_backend, streams).unwrap()));
+         t.handle_event(CONTROL_QUEUE_IDX, &vrings, &audio_backend)
+             .unwrap();
+ 
+@@ -971,6 +980,79 @@
+             .unwrap();
+     }
+ 
++    /// Its stream 0 takes until told to prepare
++    struct Slow(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
++
++    impl AudioBackend for Slow {
++        fn write(&self, _: u32) -> Result<()> {
++            Ok(())
++        }
++        fn read(&self, _: u32) -> Result<()> {
++            Ok(())
++        }
++        fn prepare(&self, id: u32) -> Result<()> {
++            if id == 0 {
++                self.0.lock().unwrap().recv().unwrap();
++            }
++            Ok(())
++        }
++        fn as_any(&self) -> &dyn std::any::Any {
++            self
++        }
++    }
++
++    #[test]
++    fn test_a_slow_stream_holds_up_no_other() {
++        let streams = Arc::new(RwLock::new(vec![Stream::default(), Stream::default()]));
++        let mut t = VhostUserSoundThread::new(
++            Arc::new(RwLock::new(vec![])),
++            Arc::new(RwLock::new(vec![])),
++            vec![QueueIdx::Control],
++            streams,
++            2,
++        )
++        .unwrap();
++        let (go, wait) = channel();
++        let backend: SharedBackend = Arc::new(RwLock::new(Box::new(Slow(std::sync::Mutex::new(wait)))));
++        let mut ask = |code: ControlMessageKind, id: u32| {
++            let (vring, mem) = setup_descs(&[
++                RawDescriptor::from(SplitDescriptor::new(0x10_0000, 0x100, 0, 0)),
++                RawDescriptor::from(SplitDescriptor::new(0x20_0000, 0x100, VRING_DESC_F_WRITE as u16, 0)),
++            ]);
++            let request = [Le32::from(code as u32), Le32::from(id)];
++            for (n, word) in request.into_iter().enumerate() {
++                mem.memory().write_obj(word, GuestAddress(0x10_0000 + 4 * n as u64)).unwrap();
++            }
++            t.mem = Some(mem.clone());
++            t.process_control(&vring, &backend).unwrap();
++            mem
++        };
++        let answered = |mem: &GuestMemoryAtomic<GuestMemoryMmap>| {
++            for _ in 0..200 {
++                let code: Le32 = mem.memory().read_obj(GuestAddress(0x20_0000)).unwrap();
++                if u32::from(code) != 0 {
++                    return Some(u32::from(code));
++                }
++                std::thread::sleep(std::time::Duration::from_millis(5));
++            }
++            None
++        };
++        let prepare = ask(ControlMessageKind::PcmPrepare, 0);
++        let start = ask(ControlMessageKind::PcmStart, 1);
++        assert_eq!(answered(&start), Some(VIRTIO_SND_S_OK));
++        // the same stream's next command waits for the one before
++        let after = ask(ControlMessageKind::PcmStart, 0);
++        std::thread::sleep(std::time::Duration::from_millis(50));
++        for waiting in [&prepare, &after] {
++            assert_eq!(u32::from(waiting.memory().read_obj::<Le32>(GuestAddress(0x20_0000)).unwrap()), 0);
++        }
++        go.send(()).unwrap();
++        assert_eq!(answered(&prepare), Some(VIRTIO_SND_S_OK));
++        assert_eq!(answered(&after), Some(VIRTIO_SND_S_OK));
++        let none = ask(ControlMessageKind::PcmStart, 2);
++        assert_eq!(answered(&none), Some(VIRTIO_SND_S_BAD_MSG));
++    }
++
+     #[test]
+     fn test_sound_thread_failure() {
+         crate::init_logger();
+@@ -990,7 +1072,7 @@
+         );
+ 
+         let audio_backend =
+-            RwLock::new(alloc_audio_backend(config.audio_backend, streams).unwrap());
++            Arc::new(RwLock::new(alloc_audio_backend(config.audio_backend, streams).unwrap()));
+ 
+         let vring = VringRwLock::new(mem, 0x1000).unwrap();
+         vring.set_queue_info(0x100, 0x200, 0x300).unwrap();

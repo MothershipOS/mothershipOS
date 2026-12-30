@@ -10,8 +10,10 @@
 //!
 //! Control: datagrams on /run/mothership/fingerprint.sock, one reply each: `attach <vm>`, `detach <vm> [reason]`,
 //! `status`. Port configuration: /etc/mothership/fingerprint.json `{"device": "/dev/fpc_tee", "sensor_type":
-//! "side"}` (the service runs only where it exists).
+//! "side"}` (the service runs only where it exists). `mship-fingerprint firmware` fetches what the driver needs from the
+//! phone's own partitions, before the driver is loaded (`firmware`).
 
+mod firmware;
 mod gk;
 mod tee;
 
@@ -22,7 +24,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles};
 use serde_json::{Value, json};
 
@@ -34,7 +36,9 @@ const CTL: &str = "/run/mothership/fingerprint.sock";
 /// the TA instance this boot's service initialised (sensor + bio init happen once per instance)
 const TA_MARK: &str = "/run/mothership/fingerprint.ta";
 const STATE: &str = "/var/lib/mothership/fingerprint";
-const VMS: &str = "/var/lib/mothership/vms";
+/// Set by the port's unit before it loads the driver, removed here once the secure world has answered: still there at the
+/// next boot, the phone restarted while loading, and the unit leaves the driver out.
+const LOADING: &str = "/var/lib/mothership/fingerprint-loading";
 const CONTRACT: &str = "mship.fingerprint";
 const VERSIONS: &[&str] = &["1.0"];
 const PORT: u32 = 9700;
@@ -45,11 +49,6 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(600);
 /// one message from a guest at most
 const MSG_MAX: usize = 64 * 1024;
 const REASONS: &[&str] = &["user", "screen", "stop", "revoked", "gone"];
-
-fn vm_cid(vm: &str) -> Option<u32> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(Path::new(VMS).join(vm).join("vm.json")).ok()?).ok()?;
-    Some(v["cid"].as_u64().unwrap_or(3) as u32)
-}
 
 /// A name for files: the VM's directory name, nothing else.
 fn safe_name(vm: &str) -> bool {
@@ -163,6 +162,8 @@ struct Fp {
     guests: BTreeMap<u32, Guest>,
     /// the VM holding the handle and its CID
     lent: Option<(String, u32)>,
+    /// the holder chose its group of fingers since the attach (its HAL works with the reader)
+    used: bool,
     /// the holder's active group in the TA
     group: Option<u32>,
     challenge: Option<(u64, Instant)>,
@@ -217,7 +218,7 @@ impl Fp {
     }
 
     fn handle(&self) -> Handle {
-        Handle::new("fingerprint:0", CONTRACT, "Fingerprint reader", "auth-fingerprint-symbolic", Direction::In, "fingerprint")
+        let h = Handle::new("fingerprint:0", CONTRACT, "Fingerprint reader", "auth-fingerprint-symbolic", Direction::In, "fingerprint")
             .control(CTL, None)
             .caps(json!({
                 "sensor_type": self.conf["sensor_type"].as_str().unwrap_or("other"),
@@ -226,8 +227,8 @@ impl Fp {
                 "vendor": "fpc",
                 "max_templates": MAX_TEMPLATES,
                 "hw_auth_token": false,
-            }))
-            .present(self.hw.is_some())
+            }));
+        if self.hw.is_some() { h } else { h.absent(format!("the reader doesn't work: {}", self.hw_err)) }
     }
 
     // ------------------------------------------------------------------ guests
@@ -391,6 +392,7 @@ impl Fp {
         }
         log(format!("{vm}: group {gid} active ({} templates)", tee.finger_ids(MAX_TEMPLATES).map(|f| f.len()).unwrap_or(0)));
         self.group = Some(gid);
+        self.used = true;
         Ok(())
     }
 
@@ -701,12 +703,13 @@ impl Fp {
         if !safe_name(vm) {
             return Err(format!("bad VM name {vm:?}"));
         }
-        let cid = vm_cid(vm).ok_or(format!("{vm}: no such VM"))?;
+        let cid = mship_core::vmnet::cid(vm).ok_or(format!("{vm}: no such VM"))?;
         if self.lent.as_ref().is_some_and(|(v, _)| v != vm) {
             let old = self.lent.clone().unwrap().0;
             self.release(&old, "revoked");
         }
         self.lent = Some((vm.into(), cid));
+        self.used = false;
         self.group = None;
         self.challenge = None;
         if let Some(hw) = &self.hw {
@@ -734,6 +737,16 @@ impl Fp {
         self.send(cid, &st);
     }
 
+    /// How far the reader got in the VM it is lent to.
+    fn state(&self, vm: &str) -> Report {
+        match self.lent.as_ref().filter(|(v, _)| v == vm) {
+            None => Report::new(Progress::Refused, "not lent"),
+            Some((_, cid)) if !self.guests.contains_key(cid) => Report::new(Progress::Lent, ""),
+            Some(_) if !self.used => Report::new(Progress::Ready, "the VM hasn't used the reader yet"),
+            Some(_) => Report::new(Progress::Working, ""),
+        }
+    }
+
     fn control(&mut self, msg: &str) -> String {
         let words: Vec<&str> = msg.split_whitespace().collect();
         match words.as_slice() {
@@ -746,6 +759,7 @@ impl Fp {
                 self.release(vm, reason);
                 "ok".into()
             }
+            ["state", vm] => self.state(vm).reply(),
             ["status"] => json!({
                 "hw": self.hw.is_some(),
                 "error": self.hw_err,
@@ -754,7 +768,7 @@ impl Fp {
                 "active": self.active.as_ref().map(|a| format!("{:?}", a.kind)),
                 "guests": self.guests.keys().collect::<Vec<_>>(),
             }).to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
     }
 }
@@ -779,12 +793,17 @@ fn serve() -> Result<(), String> {
             (None, e)
         }
     };
+    if Path::new(conf["device"].as_str().unwrap_or("/dev/fpc_tee")).exists() {
+        let _ = std::fs::remove_file(LOADING);
+    } else if Path::new(LOADING).exists() {
+        log(format!("the phone restarted while the reader's driver was loading, so it is left out: remove {LOADING} to try again"));
+    }
     let listener = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, PORT).map_err(|e| format!("vsock {PORT}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL).map_err(|e| format!("{CTL}: {e}"))?;
     for_session(Path::new(CTL), 0o660);
-    let mut fp = Fp { conf, hw, hw_err, listener, guests: BTreeMap::new(), lent: None, group: None, challenge: None, active: None };
+    let mut fp = Fp { conf, hw, hw_err, listener, guests: BTreeMap::new(), lent: None, used: false, group: None, challenge: None, active: None };
     publish_handles("fingerprint", &[fp.handle()]);
     log(format!("vsock port {PORT}, control {CTL}"));
 
@@ -817,11 +836,18 @@ fn serve() -> Result<(), String> {
 }
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().len() > 1 {
-        eprintln!("usage: mship-fingerprint (control: {CTL}, guests: vsock port {PORT})");
-        return std::process::ExitCode::from(2);
-    }
-    match serve() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => serve(),
+        ["firmware"] => std::fs::read_to_string(CONF).map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+            .map_err(|e| format!("{CONF}: {e}")).and_then(|c| firmware::prepare(&c)),
+        _ => {
+            eprintln!("usage: mship-fingerprint [firmware] (control: {CTL}, guests: vsock port {PORT})");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    match r {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             log(e);

@@ -1,7 +1,7 @@
 # Development workflow
 
 Cargo and `cargo xtask` run in `mothershipOS/`; the port is its submodule in `devices/` (`devices/nio`;
-`git submodule update --init` fetches it), and the VMs (`../pixelOS_16_VM`, `../ubuntu_26.04_desktop_VM`) are found
+`git submodule update --init` fetches it), and the VMs (`../pixelOS_17_VM`, `../ubuntu_26.04_desktop_VM`) are found
 next to it. arm64 builds are cross-compiled on the PC or a build machine,
 never emulated.
 
@@ -9,55 +9,80 @@ never emulated.
 | Tool | Where | What |
 |---|---|---|
 | `./build` | PC or build machine | a phone's complete images: `./build` lists the targets, `./build <target>` builds one, `./build --on <host> <target>` on a build machine ([ports](ports.md#building)) |
-| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `host-kernel`, `initramfs`, `boot-image`, `gpu`, `sway`, `vhost-sound`, `dist`, `abl-dtb`; `cargo xtask help` |
-| `mship-dev` | `crates/mship-dev` (PC) | `sh`, `proxy`, `console`, `deploy`, `edl`, `uart`, `backup`; `cargo run --release -p mship-dev -- --help` |
-| `mship-system` | `crates/mship-system` (phone, root) | `install <tar>`, `setup`, `boot-image <fit>`, `vm-install <repository \| package>`, and the system jobs its units run |
+| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `handle-test` (the hardware tests' package), `abl-dtb`; it needs the libraries of `xtask/docker/Dockerfile` |
+| `mship-dev` | `crates/mship-dev` (PC) | `sh`, `push`, `pull`, `install`, `deploy`, `try`, `handles`, `proxy`, `console`, `edl`, `uart`, `backup`; `cargo run --release -p mship-dev -- --help`. It acts on the phone `MSHIP_PORT` names (default nio) and refuses another one |
+| `mship-system` | `crates/mship-system` (phone, root) | `vm-install <repository \| package>`, and the system jobs its units run |
 | `mship` | `crates/mship` (phone) | mothershipd's command line: VMs, hardware handover, screen, power; `mship check`: the self check (JSON, exit code 1 when something blocks) |
 
 ## Link to the phone
-- USB-NCM: phone `10.42.0.2`, PC `10.42.0.1` (NetworkManager profile `mothership-usb`). `ssh root@10.42.0.2`
-  works (key auth). `telnetd` on :2323 serves `mship-dev sh`.
+- USB-NCM: phone `10.42.0.2`, PC `10.42.0.1` (NetworkManager profile `mothership-usb`). SSH is off until it is
+  switched on in Settings. `telnetd` on :2323 serves `mship-dev sh`.
 - `mship-dev sh 'cmd' [timeout]` runs a shell command on the phone and mirrors it into the UART monitor log
   (`devices/nio/tools/uart/live.log`, override with `NSH_LIVE_LOG`). It mangles long multi-line commands and
-  heredocs: for anything longer, serve a script over HTTP from 10.42.0.1 and run it with `wget` on the phone.
-- The phone has no internet until Wi-Fi is up. `mship-dev proxy` is an HTTP/HTTPS proxy on 10.42.0.1:3128 for apt.
-  Set the clock after boot (`date -u -s …`) before apt, unless `mship-timesync` has run.
+  heredocs: `mship-dev push script.sh /tmp/script.sh`, then run that.
+- `mship-dev push <file> <path>` and `pull <path> [file]` copy one file and compare its hash.
+- The phone has no internet until Wi-Fi is up. `mship-dev proxy` is an HTTP/HTTPS proxy on 10.42.0.1:3128; `mship-timesync`
+  uses it too.
 - `mship-dev uart` is the debug UART monitor, `mship-dev console` the diagnostic initramfs shell over USB ACM.
 
-## Kernel, DT, initramfs (nio)
-- `cargo xtask host-kernel` builds the kernel and modules (the pinned LTS from `kernel/sources.lock.json`, the patches of
-  `devices/nio/kernel/patches`, the options `kernel/configs/common.config` and
-  `devices/nio/kernel/configs/nio-host.config`; [kernel/](../kernel/README.md)), `cargo xtask initramfs` the initramfs
-  (mship-init, busybox, early firmware), `cargo xtask boot-image` the FIT (kernel, DTB, initramfs) in
-  `target/boot/nio-el2.itb`.
-- `mship-dev deploy [image]` writes it to the boot partition (device.json boot.partition: the nio's boot_b) from the running phone, verifies it and reboots
-  (`--no-reboot` to skip that). On the phone itself: `mship-system boot-image <fit> [--reboot]`.
-- u-boot (hyp_b) is written over EDL: `mship-dev edl --program …` (the port's
-  [boot notes](https://github.com/MothershipOS/motorola_nio/blob/main/docs/boot.md)).
-- Modules ship with the release (`cargo xtask dist`); modules from the same tree and config load without
-  reflashing.
+## The images onto the phone
 
-## Boot image (polaris)
-`./build polaris-el2` makes `boot.img` with both stages ([ports](ports.md#building),
-[boot](https://github.com/MothershipOS/xiaomi_polaris/blob/main/docs/boot.md)). Start a new one from RAM first
-(`fastboot boot boot.img`); flash it (`fastboot flash boot boot.img`) once it has run.
+`./build <target>` makes them in `out/<target>/` (with `--on <host>`: on a build machine, copied back). Every phone has the
+same layout: a boot image, and everything else on the data partition ([host-layout.json](../host-layout.json),
+[architecture](architecture.md#storage)).
 
-## Host userspace
-`cargo xtask dist` builds the release tarball (programs, `dist/rootfs` and the port's `rootfs/`, crosvm, sway,
-vhost-device-sound). It and the boot image need every handle of `handles.json` that isn't a known gap of the port
-([ports](ports.md#every-handle-or-no-build)). `mship-system install <tar>` on the phone installs it and runs `mship-system setup` (packages,
-the mship user, audio, swap). Restarting `mship-sway` restarts the whole session.
+```
+mship-dev install                 # out/<target> of this phone, then restart
+mship-dev install --back          # the images and the boot image from before the last install; again: forth
+```
+
+- The hashes are compared on the phone before anything is changed, the images are swapped by renaming, and the boot image is
+  read back. The set before is kept in `mship-images/previous`; after 3 unfinished starts mship-init takes it.
+- It works in the running system and in the RAM host. Settings, VMs and the port's own data stay.
+- **A phone that boots `el2` (polaris) has no EDL way back,** so its boot image must have run first: the tool compares the build
+  in `/proc/version` with the image and refuses otherwise. For a new one: bootloader, `fastboot boot out/polaris-el2/boot.img`,
+  then `mship-dev install`. A started boot image runs with the images that are on the phone.
+- **Fresh install:** stop the VMs, then remove `mship-images/state` and `mothership` on the data partition from the RAM host,
+  but nothing that `device.json` `data` names: that exists only on this phone.
+
+## Kernel, device tree, initramfs
+
+One build makes them too, so what is tried is what ships. The loop:
+
+```
+./build --on <host> nio-uboot mship-boot-image       # only the boot image, to out/nio-uboot-boot/
+mship-dev deploy out/nio-uboot-boot/boot.itb         # writes the boot partition, reads it back, restarts
+```
+
+polaris: `fastboot boot out/polaris-el2-boot/boot.img` starts it from RAM; `mship-dev deploy` when it is good. The modules
+travel in the boot image. What a kernel consists of: [kernel/](../kernel/README.md). u-boot (the nio's hyp_b) is written over
+EDL: `mship-dev edl --program …` (the port's
+[boot notes](https://github.com/MothershipOS/motorola_nio/blob/main/docs/boot.md)).
+
+## One program
+
+```
+cargo build --release --target aarch64-unknown-linux-gnu -p mothershipd     # cross-compiled
+mship-dev try target/aarch64-unknown-linux-gnu/release/mothershipd          # instead of the images' one
+mship-dev try mothershipd --off                                             # the images' own again
+```
+
+`try` lays the file over the installed one and restarts the service that runs it. A restart of the phone ends it. The images
+are read-only, so nothing can be left behind; `mship check` and `mship-dev handles` say when something is tried out, and
+no test result counts then. A program linked with the PC's newer libraries doesn't start: build it in
+`xtask/docker/Dockerfile`, or as the images do (`./build <target> mothershipos`). Restarting `mship-sway` restarts the
+whole session.
 
 ## VMs
 mothershipOS builds no VM. Each VM repository has its own build; the phone installs it with
 `mship-system vm-install` ([vm-packages.md](vm-packages.md)). PixelOS is built on a build machine with the PixelOS
-tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/docs/android-vm.md)).
+tree ([android-vm.md](https://github.com/MothershipOS/pixelOS_17_VM/blob/main/docs/android-vm.md)).
 
 ## Rules
 - Slot A is untouched stock Android (fallback). Slot B is the development slot: writing **boot_b** (FIT) and
   **hyp_b** (u-boot) is a routine development step and needs no approval each time. Secure boot is not enforced
   on this unit. A FIT or u-boot that doesn't boot means EDL recovery: `mship-dev edl` with the recovery set in
-  `devices/nio/unbrick/` (loader + stock hyp; known-good FIT `devices/nio/boot/nio-el2-known-good.itb`).
+  `devices/nio/unbrick/` (loader + stock hyp; a known-good FIT `devices/nio/boot/nio-el2-known-good.itb`).
 - Writing or wiping any other partition (slot A, modem/EFS, persist, userdata, GPT) needs explicit approval from
   the user. RAM boots and reboots are fine.
 - Back up before risky work: `mship-dev backup partition|chunked|firmware` (to a NAS: `--nas` or `MSHIP_NAS`);

@@ -1,1 +1,1 @@
-BBIMPORTS = ["kernel", "bootimage", "tree", "handles"]
+BBIMPORTS = ["kernel", "bootimage", "tree", "handles", "protection", "screen"]

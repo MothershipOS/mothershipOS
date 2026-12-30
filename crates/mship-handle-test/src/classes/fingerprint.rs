@@ -366,7 +366,7 @@ mod tests {
                 }
             })
         });
-        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false };
+        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false, ported: true, keeps: false };
         let mut p = FakePhone::new(&w);
         p.control = Box::new(move |_, _, w| {
             let up = w.attached || bad == Bad::KeepsReader;

@@ -37,6 +37,12 @@ fn vm_name(v: &str) -> Result<String, String> {
     vm::vm_dir(v).map(|d| d.file_name().unwrap().to_string_lossy().into_owned()).map_err(|e| e.0)
 }
 
+/// The VM a removal is about: its folder may be gone or broken, so only the name counts.
+fn removed_name(v: &str) -> Result<&str, String> {
+    let n = v.strip_prefix(vm::VMS).map_or(v, |r| r.trim_matches('/'));
+    if mship_core::vmdata::valid(n) { Ok(n) } else { Err(format!("{v:?} is not a VM")) }
+}
+
 impl Daemon {
     pub fn dispatch(self: &Arc<Self>, c: Option<&Arc<Client>>, op: Op) -> Result<Value, String> {
         if op.root_only() && c.is_some_and(|c| c.uid != 0) {
@@ -58,12 +64,15 @@ impl Daemon {
             }
             Op::Subscribe { topics } => {
                 let c = c.unwrap();
+                if topics.contains(&api::Topic::Host) && !self.hub.wanted(api::Topic::Host) {
+                    self.read_host(); // not kept current while nobody looks
+                }
                 c.topics.lock().unwrap().extend(topics.iter().copied());
                 for t in &topics {
                     // the current state right away
                     let _ = c.send(&api::Event { event: *t, data: self.hub.get(*t) });
                 }
-                self.kick_host();
+                self.kick_host(false);
                 ok(c.topics.lock().unwrap().clone())
             }
             Op::Unsubscribe { topics } => {
@@ -72,7 +81,7 @@ impl Daemon {
                 ok(c.topics.lock().unwrap().clone())
             }
 
-            Op::PowerGet => ok(self.power.state()),
+            Op::PowerGet => ok(mship_core::api::PowerState { guard: guard.clone(), ..self.power.state() }),
             Op::SetVote { participant, vote } => {
                 self.power.set_vote(&participant, vote);
                 ok(serde_json::json!({}))
@@ -83,21 +92,33 @@ impl Daemon {
 
             Op::VmList => ok(self.vms.list()),
             Op::VmStart { vm } => vm_name(&vm).and_then(|n| host(self.vms.start(&n))),
+            Op::VmRepair { vm } => vm_name(&vm).and_then(|n| host(self.vms.repair(&n))),
+            Op::VmRemove { vm } => removed_name(&vm).and_then(|n| host(self.vms.remove(n))),
+            Op::VmSize { vm } => removed_name(&vm).and_then(|n| ok(api::VmSize { bytes: mship_core::vmdata::size(std::path::Path::new("/"), n) })),
+            Op::VmMemory { vm, mb } => vm_name(&vm).and_then(|n| {
+                mship_core::pool::set_memory_limit(&n, mb).map_err(|e| e.to_string())?;
+                self.vms.tick();
+                ok(serde_json::json!({}))
+            }),
             Op::VmStop { vm } => vm_name(&vm).and_then(|n| host(self.vms.stop(&n))),
             Op::VmShow { vm } => vm_name(&vm).and_then(|n| host(self.vms.show(&n))),
-            Op::VmSleep { vm } => vm_name(&vm).and_then(|n| host(self.power.freeze(&n, None))),
+            Op::VmSleep { vm, by_guest, alarm_ms } => vm_name(&vm).and_then(|n| host(self.power.freeze(&n, None, by_guest, alarm_ms))),
             Op::VmDisplay { vm, on } => vm_name(&vm).and_then(|n| {
                 self.power.set_display(&n, on);
                 ok(serde_json::json!({}))
             }),
-            Op::VmWake { vm } => vm_name(&vm).and_then(|n| {
-                if self.power.thaw(&n, "Wake") { ok(serde_json::json!({})) } else { Err(format!("{n} is not asleep")) }
+            Op::VmWake { vm, reason } => vm_name(&vm).and_then(|n| {
+                if self.power.wake(&n, reason) { ok(serde_json::json!({})) } else { Err(format!("{n} is not asleep")) }
             }),
 
             Op::HandoverStatus => ok(self.handover.holders()),
+            Op::HandoverStates => {
+                self.handover.look();
+                ok(self.handover.state().states)
+            }
             Op::HandoverAssoc => ok(self.handover.assoc()),
-            Op::HandoverGive { vm, items } => vm::vm_dir(&vm).map_err(|e| e.0).and_then(|d| {
-                ok(self.handover.give(&d, (!items.is_empty()).then_some(items)))
+            Op::HandoverGive { vm, items, when } => vm::vm_dir(&vm).map_err(|e| e.0).and_then(|d| {
+                if items.is_empty() { ok(self.handover.give_when(&d, when)) } else { host(self.handover.give_named(&d, items)) }
             }),
             Op::HandlesList => ok(self.handles.list()),
             Op::HandoverTake { items } => ok(self.handover.take_named(&items)),
@@ -139,7 +160,7 @@ impl Daemon {
             }
             Op::BatteryStatus => ok(hpower::battery_status()),
             Op::BatterySet { key, value } => host(hpower::set_battery(&key, &value)),
-            Op::BrightnessSet { percent } => host(hpower::set_brightness(percent, true)),
+            Op::BrightnessSet { percent } => host(self.brightness.set_host(percent)),
             Op::BtStatus => ok(bt::status()),
             Op::BtPower { on } => ok(bt::power(on)),
             Op::BtDiscoverable { on } => ok(bt::discoverable(on)),
@@ -151,7 +172,7 @@ impl Daemon {
             Op::StoreList => ok(store::list()),
             Op::StoreStatus => ok(store::status()),
             Op::StoreSet { url } => host(store::set_url(&url)),
-            Op::StoreInstall { vm } => host(store::install(&vm)),
+            Op::StoreInstall { vm } => host(self.vms.idle(&vm).and_then(|()| store::install(&vm))),
             Op::PowerOff | Op::Reboot => {
                 let reboot = matches!(op, Op::Reboot);
                 let me = self.clone();
@@ -163,7 +184,7 @@ impl Daemon {
             }
         };
         if refresh {
-            self.kick_host();
+            self.kick_host(true);
         }
         r
     }

@@ -231,14 +231,16 @@ fn ccus(gpu_id: u32, chip_id: u64) -> Option<u32> {
     }
 }
 
-/// Fill rectangles of a linear XRGB8888 image (memory: B G R X) at `dst`, then write `value` to `done`.
+/// Fill rectangles of a linear XRGB8888 image (memory: B G R X) at `dst`, then write `value` to `done`. (The word after
+/// it is the colour cache's flush's.)
 pub fn fill(caps: &GpuCaps, dst: u64, stride: u32, rects: &[Rect], done: u64, value: u32) -> Result<Vec<u32>, String> {
     let n = ccus(caps.gpu_id, caps.chip_id).ok_or_else(|| format!("no 2D command stream for this GPU (id {}, chip {:#x})", caps.gpu_id, caps.chip_id))?;
     if !stride.is_multiple_of(64) || !dst.is_multiple_of(64) {
         return Err(format!("the 2D engine needs 64 byte alignment (stride {stride})"));
     }
     let mut cs = vec![];
-    let ts = |cs: &mut Vec<u32>, event: u32, v: u32| pkt7(cs, EVENT_WRITE, &[event | 1 << 30, done as u32, (done >> 32) as u32, v]);
+    // without bit 30 (TIMESTAMP): with it the GPU writes its clock there, not `v`
+    let ts = |cs: &mut Vec<u32>, event: u32, at: u64, v: u32| pkt7(cs, EVENT_WRITE, &[event, at as u32, (at >> 32) as u32, v]);
     pkt7(&mut cs, EVENT_WRITE, &[0x19]); // PC_CCU_INVALIDATE_COLOR
     pkt7(&mut cs, WAIT_FOR_IDLE, &[]);
     pkt4(&mut cs, 0x8e07, &[((n * 0x10000) >> 12) << 23]); // RB_CCU_CNTL: sysmem, the colour cache after the depth cache
@@ -268,8 +270,8 @@ pub fn fill(caps: &GpuCaps, dst: u64, stride: u32, rects: &[Rect], done: u64, va
         pkt7(&mut cs, WAIT_FOR_IDLE, &[]);
         pkt4(&mut cs, 0x8e04, &[0x0410_0000]);
     }
-    ts(&mut cs, 0x1d, 0); // PC_CCU_FLUSH_COLOR_TS
-    ts(&mut cs, 0x04, value); // CACHE_FLUSH_TS
+    ts(&mut cs, 0x1d, done + 4, 0); // PC_CCU_FLUSH_COLOR_TS
+    ts(&mut cs, 0x04, done, value); // CACHE_FLUSH_TS
     pkt7(&mut cs, WAIT_FOR_IDLE, &[]);
     Ok(cs)
 }

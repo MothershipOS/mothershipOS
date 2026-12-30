@@ -24,6 +24,7 @@ pub fn cases() -> Vec<Case> {
         c("bridge-pair", "going home with the volume keys also changes something in the VM", Host, |x| on_bridge(x, |r| pair_and_across(r))),
         // both groups' quick proof (the generic lifecycle cases run it again)
         c("buttons and display: keys", "the volume and power keys do nothing in the VM", Data, |x| on_phone(x, |r| keys(r))),
+        c("state", "the VM's page doesn't say whether its buttons work", Data, |x| on_phone(x, state)),
         c("device", "the VM doesn't know the phone's buttons", Data, guest_device),
         c("wake", "the VM stays dark when it is shown", Lifecycle, |x| on_phone(x, |r| wake(r))),
         c("held", "a key held while the VM opens acts in it", Lifecycle, |x| on_phone(x, |r| held(r))),
@@ -96,6 +97,30 @@ fn keys(r: &mut dyn Rig) -> Result<Outcome, String> {
     Ok(Outcome::Pass { evidence: format!("volume up, volume down, power: each one press and one release{spare}") })
 }
 
+/// mothershipd says that the buttons work once the VM got one, and not before.
+fn state(r: &mut Phone) -> Result<Outcome, String> {
+    use mship_core::handle::Progress::{Ready, Working};
+    begin(r)?;
+    for (when, want) in [("lent, and none pressed,", Ready), ("after a press", Working)] {
+        if want == Working {
+            press(r, UP)?;
+            want!("volume up pressed", &[(UP, 1), (UP, 0)], &r.keyed()?);
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = r.state("buttons")?;
+            if s.state == want {
+                break;
+            }
+            if Instant::now() > end {
+                return Ok(fail(format!("{when} the buttons' state is {:?} {:?}, not {want:?}", s.state, s.why), "<vm dir>/input.state, mothershipd/src/handover.rs seen()"));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    Ok(Outcome::Pass { evidence: "connected when lent, working after a press".into() })
+}
+
 fn judge_wake(got: &[(u16, i32)]) -> Result<bool, Outcome> {
     let power = got.strip_prefix(&[(WAKE, 1), (WAKE, 0)][..]).unwrap_or(&[(0, 9)]);
     match power {
@@ -144,6 +169,8 @@ fn not_lent(r: &mut dyn Rig) -> Result<Outcome, String> {
 
 /// Keys down before the attach stay out until they are up; the next press arrives.
 fn held(r: &mut dyn Rig) -> Result<Outcome, String> {
+    // on the phone the buttons go to the VM that is shown: shown first, or its wake-up press comes with them
+    r.lend("display", true)?;
     r.keyed()?;
     r.key(UP, 1)?;
     r.lend("buttons", true)?;

@@ -40,21 +40,13 @@ fn of(c: &Ctx, v: &Vm) -> Vec<Item> {
             Found::missing(ck.warnings.join("; ")), false, "update mothershipOS".into()));
     }
 
-    // its files: what vm.json boot names. Android: the initrd for our crosvm, else Cuttlefish's crosvm (/opt/crosvm)
-    let android = v.platform() == "cuttlefish-arm64";
+    out.push(crate::installed::item(c, v, &name));
+
+    // its files: what vm.json boot names
     let boot = m.data.get("boot").and_then(|b| b.as_object());
-    let mut files: Vec<String> = boot.into_iter().flatten().filter(|(k, _)| matches!(k.as_str(), "kernel" | "disk" | "cmdline")).filter_map(|(_, f)| f.as_str().map(String::from)).collect();
+    let files: Vec<String> = boot.into_iter().flatten().filter(|(k, _)| matches!(k.as_str(), "kernel" | "initrd" | "disk" | "cmdline")).filter_map(|(_, f)| f.as_str().map(String::from)).collect();
     let mut gone: Vec<String> = vec![];
-    if android {
-        if v.path.join("pkg/initrd-crosvm-native.img").exists() {
-            files.push("pkg/initrd-crosvm-native.img".into());
-        } else {
-            files.push("pkg/initrd-crosvm.img".into());
-            if !c.at("/opt/crosvm/bin/crosvm").exists() {
-                gone.push("pkg/initrd-crosvm-native.img (or Cuttlefish's own crosvm, /opt/crosvm/bin/crosvm)".into());
-            }
-        }
-    } else if boot.is_none_or(|b| !b.contains_key("kernel")) && !c.at("/usr/share/mothership/guest/Image").exists() {
+    if boot.is_none_or(|b| !b.contains_key("kernel")) && !c.at("/usr/share/mothership/guest/Image").exists() {
         gone.push("a kernel (vm.json boot.kernel)".into());
     }
     gone.extend(files.iter().filter(|f| !std::fs::metadata(v.path.join(f)).is_ok_and(|m| m.len() > 0)).cloned());
@@ -69,14 +61,6 @@ fn of(c: &Ctx, v: &Vm) -> Vec<Item> {
         let d = c.shown(&d);
         let f = if c.usable(&md) { Found::ok(format!("{USER} can write it")) } else { Found::missing(format!("{d} can't be written by the user {USER}")) };
         out.push(it("disk", "writing to its disk", cant, format!("{d} writable by the user {USER}"), f, true, format!("chown -R {USER}: {dir}")));
-    }
-
-    // two VMs with one number can't run together (crosvm: the vsock address is in use)
-    let cid = |v: &Vm| v.manifest.as_ref().ok().and_then(|m| m.data.get("cid")?.as_u64());
-    let twins: Vec<&str> = c.vms.iter().filter(|o| o.id != v.id && cid(v).is_some() && cid(o) == cid(v)).map(|o| o.id.as_str()).collect();
-    if !twins.is_empty() {
-        out.push(it("number", "a number of its own", format!("{name} can't run at the same time as {}.", twins.join(", ")), "a \"cid\" in vm.json no other VM has".into(),
-            Found::missing(format!("the same cid as {}", twins.join(", "))), false, "change \"cid\" in one VM's vm.json while it is stopped".into()));
     }
     out
 }

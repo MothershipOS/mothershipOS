@@ -2,17 +2,15 @@
 //!
 //! 1. the usual mounts, then the dev link: a USB gadget "m" (NCM network 10.42.0.2/24, gateway 10.42.0.1, and an
 //!    ACM serial shell) with telnet on :2323 (busybox: the shells of the RAM host)
-//! 2. the persistent root: the partition named mship-root, mounted read-only, with a boot counter
-//!    (/var/lib/mship-boot/attempts, reset by mship-boot-ok.service): after 3 unfinished boots, or with `mship.ram`
-//!    on the command line, the phone stays in this RAM host. Otherwise switch_root to systemd, with the kernel's
-//!    modules (shipped in this initramfs, built with the kernel) on a tmpfs at the root's /usr/lib/modules/<release>:
-//!    whatever the root disk has there is never used, so kernel and modules always match.
-//!    A phone without that partition: on its data partition (userdata) the images in `mship-images` (images.rs), else the
-//!    folder `mship-root`.
+//! 2. the root (images.rs): the read-only images on the data partition, the same way on every phone. After 3 unfinished
+//!    starts (mship-boot-ok.service resets the counter) the images from before; without those, or with `mship.ram` on the
+//!    command line, the phone stays in this RAM host. Otherwise switch_root to systemd, with the kernel's modules (shipped in
+//!    this initramfs, built with the kernel) on a tmpfs at /usr/lib/modules: kernel and modules always match.
 //! 3. the RAM host: a root shell on the serial console (uart12), after a KVM report
 //!
 //! Not as PID 1 (the RAM host's diagnostics): `mship-init kvm` (KVM API and VM creation),
-//! `mship-init reboot [MODE]` (sync and restart; MODE, e.g. bootloader, goes to reboot-mode).
+//! `mship-init reboot [MODE]` (sync and restart; MODE, e.g. bootloader, goes to reboot-mode), `mship-init data` (mount the
+//! data partition and say where: `mship-dev install` on a phone that has no images yet).
 
 mod images;
 
@@ -28,7 +26,7 @@ use std::time::Duration;
 const REVISION: &str = "6-rust";
 const GADGET: &str = "/sys/kernel/config/usb_gadget/m";
 const NEWROOT: &str = "/newroot";
-/// where the data partition is mounted when the root is a directory on it
+/// where the data partition is mounted
 const DATA: &str = "/newdata";
 
 fn log(msg: &str) {
@@ -179,13 +177,6 @@ fn shell_on(tty: &str) -> std::io::Result<std::process::Child> {
 
 // ---------------------------------------------------------------- the persistent root
 
-fn find_partition(name: &str) -> Option<String> {
-    fs::read_dir("/sys/class/block").ok()?.flatten().find_map(|e| {
-        let u = fs::read_to_string(e.path().join("uevent")).ok()?;
-        u.lines().any(|l| l == format!("PARTNAME={name}")).then(|| e.file_name().to_string_lossy().into_owned())
-    })
-}
-
 /// Remove the initramfs's files (they would hold RAM): everything on the root device, not mounts below it.
 fn free_initramfs(dir: &Path, dev: u64) {
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -224,19 +215,17 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The kernel's modules from this initramfs onto a tmpfs at the new root's /usr/lib/modules/<release> (its
-/// directory created while the root is still writable), or at /usr/lib/modules of a root that never is.
-fn modules(release: &str, read_only: bool) -> Result<(), String> {
+/// The kernel's modules from this initramfs onto a tmpfs at the new root's /usr/lib/modules
+fn modules(release: &str) -> Result<(), String> {
     let from = Path::new("/lib/modules").join(release);
     if !from.is_dir() {
         return Err(format!("no {}", from.display()));
     }
-    let all = Path::new(NEWROOT).join("usr/lib/modules");
-    let to = all.join(release);
-    let to_s = if read_only { &all } else { &to }.to_string_lossy().into_owned();
-    mount("mship-modules", &to_s, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")).map_err(|e| format!("tmpfs on {to_s}: {e}"))?;
-    fs::create_dir_all(&to).and_then(|()| copy_tree(&from, &to)).map_err(|e| format!("copy to {to_s}: {e}"))?;
-    mount("none", &to_s, "", libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV, None).map_err(|e| format!("read-only {to_s}: {e}"))
+    let to = format!("{NEWROOT}/usr/lib/modules");
+    mount("mship-modules", &to, "tmpfs", libc::MS_NOSUID | libc::MS_NODEV, Some("mode=0755")).map_err(|e| format!("tmpfs on {to}: {e}"))?;
+    let dir = Path::new(&to).join(release);
+    fs::create_dir_all(&dir).and_then(|()| copy_tree(&from, &dir)).map_err(|e| format!("copy to {to}: {e}"))?;
+    mount("none", &to, "", libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV, None).map_err(|e| format!("read-only {to}: {e}"))
 }
 
 /// The boot logo fades in: the backlight starts at 0 (the DT's default-brightness) and a child process ramps it to the
@@ -288,73 +277,39 @@ fn splash_fade_in() {
     unsafe { libc::_exit(0) };
 }
 
-/// Switch to the images or mship-root unless disabled or failing; returns only if the phone stays in the RAM host.
+/// Switch to the images unless disabled or failing; returns only if the phone stays in the RAM host.
 fn try_root(helpers: &[i32]) {
     if fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|w| w == "mship.ram")) {
         return log("ROOT_SKIP cmdline");
     }
     let _ = fs::create_dir_all(NEWROOT);
-    // the partition named mship-root; a phone without one: the images or the directory mship-root on the data partition
-    let part = find_partition("mship-root");
-    let in_data = part.is_none();
-    let Some(d) = part.or_else(|| find_partition("userdata")) else { return log("ROOT_NOT_FOUND") };
-    let undo = || unsafe {
-        libc::umount(cstr(NEWROOT).as_ptr()); // the images' mounts are undone already
-        if in_data {
-            libc::umount(cstr(DATA).as_ptr());
+    let _ = fs::create_dir_all(DATA);
+    let dev = match images::data_partition() {
+        Ok(d) => d,
+        Err(e) => return log(&format!("ROOT_NOT_FOUND {e}")),
+    };
+    if let Err(e) = mount(&dev, DATA, "ext4", libc::MS_NOATIME, None) {
+        return log(&format!("ROOT_MOUNT_FAIL {dev} ({e})"));
+    }
+    let attempt = match images::mount_root(DATA, NEWROOT) {
+        Ok((mounts, n)) => {
+            mounts.keep();
+            // from here on it is at its place in the root
+            unsafe { libc::umount2(cstr(DATA).as_ptr(), libc::MNT_DETACH) };
+            n
+        }
+        Err(e) => {
+            unsafe { libc::umount(cstr(DATA).as_ptr()) };
+            return log(&format!("ROOT_FAIL {dev} ({e}) -> staying in the RAM host"));
         }
     };
-    // the images' mounts: dropped (undone) with every return below, kept with the switch
-    let mut image_mounts = None;
-    let mounted = if in_data {
-        let _ = fs::create_dir_all(DATA);
-        mount(&format!("/dev/{d}"), DATA, "ext4", libc::MS_NOATIME, None).map_err(|e| e.to_string()).and_then(|()| match images::find(DATA) {
-            // images that can't be used: the RAM host, never an older root instead
-            Some(dir) => images::mount_root(&dir, NEWROOT).map(|m| image_mounts = Some(m)),
-            None => mount(&format!("{DATA}/mship-root"), NEWROOT, "", libc::MS_BIND, None).map_err(|e| format!("no mship-images, mship-root: {e}")),
-        })
-    } else {
-        mount(&format!("/dev/{d}"), NEWROOT, "ext4", 0, None).map_err(|e| e.to_string())
-    };
-    if let Err(e) = mounted {
-        undo();
-        return log(&format!("ROOT_MOUNT_FAIL /dev/{d} ({e})"));
-    }
-    if !Path::new(NEWROOT).join("usr/lib/systemd/systemd").exists() {
-        drop(image_mounts);
-        undo();
-        return log("ROOT_NO_INIT");
-    }
-    let attempts = Path::new(NEWROOT).join("var/lib/mship-boot/attempts");
-    let n: u32 = fs::read_to_string(&attempts).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    if n >= 3 {
-        let _ = write(&attempts, "0\n");
-        unsafe { libc::sync() };
-        drop(image_mounts);
-        undo();
-        return log(&format!("ROOT_FALLBACK attempts={n} -> staying in RAM host"));
-    }
-    let _ = fs::create_dir_all(attempts.parent().unwrap());
-    let _ = write(&attempts, &format!("{}\n", n + 1));
     let release = kernel_release();
-    let from_images = image_mounts.is_some();
-    if let Some(m) = image_mounts {
-        m.keep();
-    }
-    if !from_images {
-        let _ = fs::create_dir_all(Path::new(NEWROOT).join("usr/lib/modules").join(&release));
-    }
-    unsafe { libc::sync() };
-    // read-only until systemd-remount-fs; the data partition stays writable (its other mounts share the superblock)
-    if !in_data {
-        let _ = mount("none", NEWROOT, "", libc::MS_REMOUNT | libc::MS_RDONLY, None);
-    }
-    match modules(&release, from_images) {
+    match modules(&release) {
         Ok(()) => log(&format!("MODULES {release} (from the boot image)")),
         Err(e) => log(&format!("MODULES_FAIL {release}: {e}")),
     }
     splash_fade_in();
-    log(&format!("ROOT_SWITCH /dev/{d}{} attempt={}", if from_images { " (images)" } else { "" }, n + 1));
+    log(&format!("ROOT_SWITCH {dev} attempt={attempt}"));
     // the USB serial and the telnet port go to the new root's services
     for p in helpers {
         unsafe { libc::kill(*p, libc::SIGKILL) };
@@ -628,6 +583,18 @@ fn restart(mode: Option<&str>) -> u8 {
     1
 }
 
+fn data() -> u8 {
+    let _ = fs::create_dir_all(DATA);
+    match images::data_partition().and_then(|dev| mount(&dev, DATA, "ext4", libc::MS_NOATIME, None).map_err(|e| format!("{dev}: {e}"))) {
+        Ok(()) => println!("{DATA}"),
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    0
+}
+
 fn main() -> ExitCode {
     if std::process::id() == 1 {
         init();
@@ -635,10 +602,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     ExitCode::from(match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["kvm"] => kvm_probe(),
+        ["data"] => data(),
         ["reboot"] => restart(None),
         ["reboot", mode] => restart(Some(mode)),
         _ => {
-            eprintln!("usage: mship-init kvm | reboot [MODE]   (as PID 1: the initramfs init)");
+            eprintln!("usage: mship-init kvm | data | reboot [MODE]   (as PID 1: the initramfs init)");
             2
         }
     })

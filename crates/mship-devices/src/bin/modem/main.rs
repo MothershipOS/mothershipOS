@@ -34,13 +34,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mship_devices::qrtr::{PORT_CTRL, QmiClient, QmiMsg, Qrtr, ctrl, ctrl_packet, tlv, tlv_u8, tlv_u32};
-use mship_core::handle::{Direction, Handle};
+use mship_core::handle::{Direction, Handle, Progress, Report};
 use mship_devices::{for_session, fresh, log, poll, publish_handles, read_uevent, uevents};
 use serde_json::{Value, json};
 
 const CONF: &str = "/etc/mothership/modem.json";
 const CTL: &str = "/run/mothership/modem.sock";
-const VMS: &str = "/var/lib/mothership/vms";
 const STATE: &str = "/var/lib/mothership/modem";
 /// The modem's files it reads over TFTP: device.json modem.firmware (the port's), else /lib/firmware/mothership/modem
 fn firmware() -> std::path::PathBuf {
@@ -71,6 +70,8 @@ const HOST_MUX: u8 = 1;
 const HOST_METRIC: &str = "700";
 /// how long the network takes to release the host's session (a VM's session on the same APN is refused meanwhile)
 const HOST_RELEASE: Duration = Duration::from_secs(5);
+/// Android 17's radio HAL gives up on an answer after 3 s and connects anew.
+const AT_ONCE: Duration = Duration::from_secs(2);
 /// a VM's context <cid>: mux VM_MUX + cid, link cellvm<cid>, routing table VM_TABLE + cid
 const VM_MUX: u8 = 10;
 const VM_TABLE: u32 = 1700;
@@ -95,10 +96,9 @@ fn exists(dev: &str) -> bool {
     Path::new("/sys/class/net").join(dev).exists()
 }
 
-/// The VM directory name with this vsock CID / the CID of a VM directory.
+/// The vsock CID a VM runs with (mship_core::vmnet). None: it doesn't run.
 fn vm_cid(name: &str) -> Option<u32> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(Path::new(VMS).join(name).join("vm.json")).ok()?).ok()?;
-    v["cid"].as_u64().map(|c| c as u32)
+    mship_core::vmnet::cid(name)
 }
 
 /// The modem's AT port: the WWAN subsystem names it wwan<N>at<M>.
@@ -347,6 +347,8 @@ struct Modem {
     host_err: String,
     /// the holder's contexts
     vm: BTreeMap<u8, Session>,
+    /// a VM's call (context, APN) that takes longer than AT_ONCE to come up
+    starting: Option<(u8, String, std::sync::mpsc::Receiver<Result<Session, String>>)>,
     at: at::At,
     /// the VM holding the handle (directory name)
     lent: Option<String>,
@@ -438,6 +440,7 @@ impl Modem {
         if let Some(h) = self.host.take() {
             host_down(&h.iface);
         }
+        self.starting = None;
         for (cid, s) in std::mem::take(&mut self.vm) {
             vm_route(cid, &s, false);
         }
@@ -569,7 +572,7 @@ impl Modem {
     }
 
     /// Call notification events: the modem's AT port reports no RING for an incoming call (it alerts the network
-    /// and waits), so the holder gets RING / NO CARRIER from these and finds the call with AT+CLCC, answers with ATA.
+    /// and waits), so the holder gets RING from these (a call came or ended) and finds the call with AT+CLCC, answers with ATA.
     fn voice_up(&mut self) {
         let Some((n, p)) = self.server(VOICE) else { return };
         let r = QmiClient::new(VOICE, n, p).map_err(|e| e.to_string())
@@ -765,7 +768,12 @@ impl Modem {
             let reply: Vec<String> = match self.radio.command(&unit, &self.net, &self.ids, &active) {
                 radio::Route::Reply(lines) => lines,
                 radio::Route::Modem(b) => {
-                    if self.at.send_modem(&b) { vec![] } else { vec!["ERROR".into()] }
+                    if self.at.send_modem(&b) {
+                        self.at.asked = true;
+                        vec![]
+                    } else {
+                        vec!["ERROR".into()]
+                    }
                 }
                 radio::Route::SmsAck(ok) => {
                     if let Some(txn) = self.sms_acks.pop_front() {
@@ -774,17 +782,26 @@ impl Modem {
                     vec!["OK".into()]
                 }
                 radio::Route::Activate(ctxs) => {
-                    let ok = ctxs.iter().all(|c| self.activate(*c));
+                    let ok = ctxs.iter().all(|c| self.activate(*c, true));
                     vec![if ok { "OK" } else { "ERROR" }.into()]
+                }
+                radio::Route::Details(c) => {
+                    if self.radio.redefined(c) {
+                        self.end_call(c, "its context was defined anew");
+                    }
+                    if let Some(why) = self.radio.refused(c, &active) {
+                        log(format!("data: context {c} refused: {why}"));
+                        vec!["ERROR".into()]
+                    } else if self.activate(c, false) {
+                        self.radio.details(c, &self.vm[&c].active())
+                    } else {
+                        vec!["ERROR".into()]
+                    }
                 }
                 radio::Route::Deactivate(ctxs) => {
                     let all: Vec<u8> = if ctxs.is_empty() { self.vm.keys().copied().collect() } else { ctxs };
                     for c in all {
-                        if let Some(mut s) = self.vm.remove(&c) {
-                            s.stop();
-                            vm_route(c, &s, false);
-                            log(format!("data: context {c} ended by the VM"));
-                        }
+                        self.end_call(c, "by the VM");
                     }
                     vec!["OK".into()]
                 }
@@ -820,8 +837,43 @@ impl Modem {
         }
     }
 
-    /// The holder's data call on context `cid` (an existing one is reused: the guest's RIL never ends calls).
-    fn activate(&mut self, cid: u8) -> bool {
+    /// start_session, waited for only AT_ONCE; one that takes longer goes on, for the next try on this context.
+    fn start_aside(&mut self, cid: u8, apn: &str, iface: &str) -> Result<Session, String> {
+        let rx = match self.starting.take() {
+            Some((c, a, rx)) if c == cid && a == apn => rx,
+            _ => {
+                let wds = self.data_path()?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (apn, iface) = (apn.to_string(), iface.to_string());
+                std::thread::spawn(move || {
+                    // nobody waits for it any more: dropped, which closes its client and so ends it at the modem
+                    let _ = tx.send(start_session(wds, Target::Apn(&apn), VM_MUX + cid, &iface));
+                });
+                rx
+            }
+        };
+        match rx.recv_timeout(AT_ONCE) {
+            Ok(r) => r,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.starting = Some((cid, apn.into(), rx));
+                Err("not up yet, the next try gets it".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn end_call(&mut self, cid: u8, why: &str) {
+        self.starting = None;
+        if let Some(mut s) = self.vm.remove(&cid) {
+            s.stop();
+            vm_route(cid, &s, false);
+            log(format!("data: context {cid} ended: {why}"));
+        }
+    }
+
+    /// The holder's data call on context `cid` (an existing one is reused: the guest's RIL never ends calls). Not `patient`:
+    /// an answer within AT_ONCE. Android 17 waits 3 s, and asks again after 10: it then gets the call that came up meanwhile.
+    fn activate(&mut self, cid: u8, patient: bool) -> bool {
         if self.vm.contains_key(&cid) {
             return true;
         }
@@ -843,10 +895,18 @@ impl Modem {
         }
         // the host's session on the same APN must be gone at the network first
         if let Some(wait) = self.host_ended.map(|t| (t + HOST_RELEASE).saturating_duration_since(Instant::now())) {
+            if !patient && wait > Duration::from_millis(500) {
+                log(format!("data: context {cid}: the host's own call has just ended, not yet"));
+                return false;
+            }
             std::thread::sleep(wait);
         }
-        let mut r = self.data_path().and_then(|wds| start_session(wds, Target::Apn(&apn), VM_MUX + cid, &iface));
-        if r.is_err() {
+        let mut r = if patient {
+            self.data_path().and_then(|wds| start_session(wds, Target::Apn(&apn), VM_MUX + cid, &iface))
+        } else {
+            self.start_aside(cid, &apn, &iface)
+        };
+        if r.is_err() && patient {
             std::thread::sleep(Duration::from_secs(2)); // once more: a session released just before can linger
             r = self.data_path().and_then(|wds| start_session(wds, Target::Apn(&apn), VM_MUX + cid, &iface));
         }
@@ -869,7 +929,7 @@ impl Modem {
     }
 
     fn attach(&mut self, vm: &str) -> Result<(), String> {
-        let cid = vm_cid(vm).ok_or_else(|| format!("{vm}: no vsock CID in its vm.json"))?;
+        let cid = vm_cid(vm).ok_or_else(|| format!("{vm} isn't running"))?;
         if self.lent.as_deref() != Some(vm) {
             if let Some(old) = self.lent.clone() {
                 self.release(&old, "revoked");
@@ -877,6 +937,7 @@ impl Modem {
             self.host_stop(); // exclusive: the host has no mobile data while a VM holds the modem
             self.lent = Some(vm.into());
             self.at.owner = Some(cid);
+            (self.at.asked, self.at.answered) = (false, false);
             if self.node.is_some() {
                 self.at.open_port();
             }
@@ -898,6 +959,7 @@ impl Modem {
         // gets the modem back with its radio on
         self.at.send_modem(b"AT+CFUN=1\r");
         self.at.close_port();
+        self.starting = None;
         for (c, mut s) in std::mem::take(&mut self.vm) {
             s.stop();
             vm_route(c, &s, false);
@@ -914,6 +976,12 @@ impl Modem {
         log(format!("{vm}: released ({reason}); the modem is the host's again"));
     }
 
+    /// How far the modem got in the VM it is lent to.
+    fn state(&self, vm: &str) -> Report {
+        progress(self.lent.as_deref() == Some(vm), self.node.is_some() && self.at.port_fd().is_some(),
+                 self.at.owner.is_some_and(|c| self.at.guests.contains_key(&c)), self.at.answered, self.vm.len())
+    }
+
     fn control(&mut self, msg: &str) -> String {
         let w: Vec<&str> = msg.split_whitespace().collect();
         match w.as_slice() {
@@ -926,6 +994,7 @@ impl Modem {
                 self.release(vm, reason);
                 "ok".into()
             }
+            ["state", vm] => self.state(vm).reply(),
             ["status", ..] => json!({
                 "modem": self.node.map(|n| format!("qrtr node {n}")),
                 "lent": self.lent,
@@ -935,11 +1004,25 @@ impl Modem {
                     .collect::<serde_json::Map<_, _>>(),
                 "radios": self.at.guests.keys().collect::<Vec<_>>(),
                 "network": self.node.map(|_| self.net_summary()),
-                "at_port": self.at.port_fd().is_some(),
+                // there (opened when a guest uses it)
+                "at_port": self.at.port_fd().is_some() || Path::new(&at_port()).exists(),
             })
             .to_string(),
-            _ => "error: attach <vm> | detach <vm> [reason] | status".into(),
+            _ => "error: attach <vm> | detach <vm> [reason] | state <vm> | status".into(),
         }
+    }
+}
+
+/// `up`: the modem runs and its AT port is open; `radio`: the VM's radio stack is connected; `answered`: the modem answered
+/// it since the attach; `calls`: its data calls.
+fn progress(lent: bool, up: bool, radio: bool, answered: bool, calls: usize) -> Report {
+    match (lent, up, radio) {
+        (false, ..) => Report::new(Progress::Refused, "not lent"),
+        (_, false, _) => Report::new(Progress::Lent, "the phone's modem isn't up"),
+        (.., false) => Report::new(Progress::Lent, ""),
+        _ if calls > 0 => Report::new(Progress::Working, "mobile data is on"),
+        _ if answered => Report::new(Progress::Working, "no mobile data now"),
+        _ => Report::new(Progress::Ready, "the modem hasn't answered the VM's radio yet"),
     }
 }
 
@@ -957,16 +1040,27 @@ fn serve() -> std::io::Result<()> {
         ns, servers: BTreeMap::new(), node: None, uim: None, wms: None, voice: None, nas: None, net: Default::default(), ids: Default::default(),
         radio: Default::default(), host_ended: None, sms_acks: Default::default(), dpm: None,
         host_data: conf["host_data"].as_bool().unwrap_or(true), profile: conf["profile"].as_u64().unwrap_or(1) as u8,
-        host: None, host_retry: Instant::now(), host_err: String::new(), vm: BTreeMap::new(),
+        host: None, host_retry: Instant::now(), host_err: String::new(), vm: BTreeMap::new(), starting: None,
         at: at::At::new(&at_port())?, lent: None,
     };
     fresh(Path::new(CTL));
     let ctl = UnixDatagram::bind(CTL)?;
     for_session(Path::new(CTL), 0o660);
-    publish_handles("modem", &[Handle::new("modem:0", "mship.modem", "Mobile network (SIM, calls, data)", "network-cellular-symbolic", Direction::Both, "cellular")
-        .caps(json!({"at": "3gpp-27.007", "data": ["ipv4"], "voice": "signalling"}))
-        .control(CTL, None)]);
+    // guests get the modem over its AT port: without one (a modem inside the SoC speaks QMI only) it isn't offered
+    let slots = conf["slots"].as_u64().unwrap_or(1);
+    let publish = |present: bool| {
+        let h = Handle::new("modem:0", "mship.modem", "Mobile network (SIM, calls, data)", "network-cellular-symbolic", Direction::Both, "cellular")
+            .caps(json!({"at": "cuttlefish-modem-simulator", "data": ["ipv4"], "slots": slots, "voice": "signalling", "sms": "3gpp", "nr": "nsa"}))
+            .control(CTL, None);
+        publish_handles("modem", &[if present { h } else { h.absent("no modem that answers AT commands is there (/dev/wwan*at*)") }]);
+    };
+    let mut present = Path::new(&at_port()).exists();
+    publish(present);
     loop {
+        if Path::new(&at_port()).exists() != present {
+            present = !present;
+            publish(present);
+        }
         let mut fds = vec![ctl.as_raw_fd(), m.ns.fd(), uev.as_raw_fd(), m.at.listener_fd()];
         fds.extend(tftp.fds());
         fds.extend(m.uim.as_ref().map(|u| u.fd()));
@@ -1065,6 +1159,17 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_modem_works_once_it_answered_the_vm() {
+        let s = |lent, up, radio, answered, calls| progress(lent, up, radio, answered, calls).state;
+        assert_eq!(s(false, true, true, true, 1), Progress::Refused);
+        assert_eq!(s(true, false, true, true, 0), Progress::Lent); // the modem is down
+        assert_eq!(s(true, true, false, false, 0), Progress::Lent); // no radio stack
+        assert_eq!(s(true, true, true, false, 0), Progress::Ready);
+        assert_eq!(s(true, true, true, true, 0), Progress::Working);
+        assert_eq!(s(true, true, true, false, 1), Progress::Working);
+    }
 
     #[test]
     fn card_status_parse() {

@@ -36,11 +36,17 @@ pub struct FakeCtx {
     pub handles: Vec<Value>,
     pub guest: Guest,
     pub attach_fails: bool,
+    pub ported: bool,
+    /// detaching does nothing: the runner holds the attachment (lifecycle.rs)
+    pub keeps: bool,
 }
 
 impl Ctx for FakeCtx {
     fn handles(&self, _: &str) -> Vec<Value> {
         self.handles.clone()
+    }
+    fn ported(&self, _: &str) -> bool {
+        self.ported
     }
     fn guest(&mut self, command: &str, args: Value) -> Result<Value, String> {
         (self.guest)(command, &args, &mut self.w.0.borrow_mut())
@@ -53,7 +59,8 @@ impl Ctx for FakeCtx {
         Ok(())
     }
     fn detach(&mut self, _: &str) -> Result<(), String> {
-        self.w.0.borrow_mut().attached = false;
+        let keeps = self.keeps;
+        self.w.0.borrow_mut().attached &= keeps;
         Ok(())
     }
     fn restart_service(&mut self, _: &str) -> Result<(), String> {
@@ -81,12 +88,13 @@ pub struct FakePhone {
     pub files: BTreeMap<String, Vec<String>>,
     pub asked: BTreeMap<String, String>,
     pub received: Vec<u8>,
+    pub nci: Vec<Vec<u8>>,
 }
 
 impl FakePhone {
     pub fn new(w: &Shared) -> Self {
         Self { w: w.clone(), control: Box::new(|_, _, _| Ok("{}".into())), qmi: Default::default(), qmi_read: Default::default(), dsp: vec![],
-               recording: Default::default(), files: Default::default(), asked: Default::default(), received: vec![] }
+               recording: Default::default(), files: Default::default(), asked: Default::default(), received: vec![], nci: vec![] }
     }
 }
 
@@ -113,6 +121,9 @@ impl Phone for FakePhone {
     }
     fn qmi_read(&mut self, service: u32, msg: u16) -> Result<BTreeMap<u8, Vec<u8>>, String> {
         self.qmi_read.get(&(service, msg)).cloned().ok_or("no answer".into())
+    }
+    fn nci(&mut self, _: &[u8], _: u64) -> Result<Vec<Vec<u8>>, String> {
+        Ok(self.nci.clone())
     }
     fn dsp_has(&mut self, t: &str) -> Result<bool, String> {
         Ok(self.dsp.contains(&t))

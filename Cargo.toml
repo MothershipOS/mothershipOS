@@ -10,6 +10,7 @@ repository = "https://github.com/MothershipOS/mothershipOS"
 
 [workspace.dependencies]
 mship-core = { path = "crates/mship-core" }
+mship-disk = { path = "crates/mship-disk" }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

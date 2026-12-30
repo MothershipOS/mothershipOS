@@ -15,6 +15,6 @@ macro_rules! classes {
 classes! {
     display => "display", display_power => "display-power", gpu => "gpu", touch => "touch", keys => "keys",
     audio => "audio", battery => "battery", bt => "bt", camera => "camera", fingerprint => "fingerprint",
-    gnss => "gnss", modem => "modem", net_shared => "net-shared", power => "power", sensors => "sensors",
+    gnss => "gnss", modem => "modem", net_shared => "net-shared", nfc => "nfc", power => "power", alarm => "alarm", sensors => "sensors",
     usb => "usb", wifi => "wifi",
 }

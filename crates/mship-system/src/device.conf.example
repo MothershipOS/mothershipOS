@@ -1,0 +1,5 @@
+# written by mship-system session-setup (mship_core::device)
+output DSI-1 scale 2 bg #242424 solid_color
+input type:touch map_to_output DSI-1
+workspace terminal gaps top 60
+output DP-1 disable

@@ -76,12 +76,24 @@ enum VmCmd {
     /// freeze it (it wakes on a key, a click or `mship vm wake`)
     Sleep { vm: String },
     Wake { vm: String },
+    /// delete a stopped VM for good, with all its data (apps, files, accounts)
+    Remove {
+        vm: String,
+        /// don't ask
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum HandoverCmd {
     /// who holds each item now
     Status,
+    /// what became of each item a VM has or is assigned: working, waiting for its driver, refused and why
+    States {
+        #[arg(long)]
+        json: bool,
+    },
     /// who each item is assigned to (a VM's page › Hardware)
     Assoc,
     /// lend items to a VM (all assigned to it if none given)
@@ -158,8 +170,9 @@ fn run(cmd: Cmd) -> Result<Value, String> {
             VmCmd::Start { vm } => Op::VmStart { vm },
             VmCmd::Stop { vm } => return stop_vm(vm),
             VmCmd::Show { vm } => Op::VmShow { vm },
-            VmCmd::Sleep { vm } => Op::VmSleep { vm },
-            VmCmd::Wake { vm } => Op::VmWake { vm },
+            VmCmd::Sleep { vm } => Op::VmSleep { vm, by_guest: false, alarm_ms: None },
+            VmCmd::Wake { vm } => Op::VmWake { vm, reason: Default::default() },
+            VmCmd::Remove { vm, yes } => return remove_vm(vm, yes),
         },
         Cmd::Handles { json } => {
             let v = mship_core::client::call(Op::HandlesList).map_err(|e| e.to_string())?;
@@ -171,14 +184,22 @@ fn run(cmd: Cmd) -> Result<Value, String> {
             for i in &list.handles {
                 let h = &i.handle;
                 println!("{:<22} {:<14} {:<13} {:<20} {}{}", h.id, h.group.as_deref().unwrap_or("-"), i.service,
-                         format!("{} {}", h.contract, h.versions.join(",")), h.summary(), if h.present { "" } else { " (not present)" });
+                         format!("{} {}", h.contract, h.versions.join(",")), h.summary(), if h.present { String::new() } else { format!(" (not present{})", h.why.as_ref().map(|w| format!(": {w}")).unwrap_or_default()) });
             }
             return Ok(Value::Null);
         }
         Cmd::Handover { cmd } => match cmd {
             HandoverCmd::Status => Op::HandoverStatus,
+            HandoverCmd::States { json: true } => Op::HandoverStates,
+            HandoverCmd::States { json: false } => {
+                let states: std::collections::BTreeMap<String, mship_core::handle::GroupState> = serde_json::from_value(mship_core::client::call(Op::HandoverStates).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                for (g, s) in states {
+                    println!("{g:<14} {:<16} {}", s.vm, s.text());
+                }
+                return Ok(Value::Null);
+            }
             HandoverCmd::Assoc => Op::HandoverAssoc,
-            HandoverCmd::Give { vm, items } => Op::HandoverGive { vm, items },
+            HandoverCmd::Give { vm, items } => Op::HandoverGive { vm, items, when: None },
             HandoverCmd::Take { items } => Op::HandoverTake { items },
             HandoverCmd::Release { vm } => Op::HandoverRelease { vm },
             HandoverCmd::Toggle => Op::HandoverToggle,
@@ -197,6 +218,30 @@ fn run(cmd: Cmd) -> Result<Value, String> {
         Cmd::Reboot => Op::Reboot,
     };
     mship_core::client::call(op).map_err(|e| e.to_string())
+}
+
+/// Remove a VM, once its name was typed again (or with --yes).
+fn remove_vm(vm: String, yes: bool) -> Result<Value, String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    let call = |op| mship_core::client::call(op).map_err(|e| e.to_string());
+    let name = vm.trim_end_matches('/').rsplit('/').next().unwrap_or(&vm).to_string();
+    let size: mship_core::api::VmSize = serde_json::from_value(call(Op::VmSize { vm: vm.clone() })?).map_err(|e| e.to_string())?;
+    let size = mship_core::vmdata::size_text(size.bytes);
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(format!("this deletes {name} and all its data: say so with --yes"));
+        }
+        print!("{name} is deleted for good, with everything in it: its apps, files and accounts. {size} come free.\nType {name} to remove it: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).map_err(|e| e.to_string())?;
+        if line.trim() != name {
+            return Err("not removed".into());
+        }
+    }
+    call(Op::VmRemove { vm })?;
+    println!("{name}: removed, {size} came free");
+    Ok(Value::Null)
 }
 
 /// Stop a VM, wait for it, and say how it ended: only a guest that shut itself down is a success.

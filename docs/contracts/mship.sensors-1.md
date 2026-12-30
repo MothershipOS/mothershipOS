@@ -10,6 +10,8 @@ calibration and fusion inputs stay on the host.
   restart, and a service that starts after the VM or restarts while it runs reaches the guest without a VM restart.
 - **Needs work:** the HAL's sensor descriptions are its own (names "Goldfish …", fixed ranges and resolutions, 100 Hz
   at most), not the phone's parts.
+- **State** (`state <vm>`): `lent` until the guest's HAL spoke on its console, `ready` then (also while the sensor DSP doesn't
+  answer or the phone sleeps: it says so), `working` once an event was sent to the guest since it connected.
 - **Not implemented:**
   - Step counter / detector, significant motion, tilt and the phone's gestures (the DSP has them; the HAL has no
     slots for them); sensor temperature, SAR, hall.
@@ -33,7 +35,8 @@ calibration and fusion inputs stay on the host.
   - `set-delay:<ms>`: one interval for the guest's streaming sensors (clamped to 10-1000 ms). A guest should enable
     only what it uses: every enabled sensor is streamed from the hardware.
   - `time:<ns>`: accepted, unused.
-- **Host → guest**, while enabled (streaming at most once per interval, on-change sensors when they change):
+- **Host → guest**, while enabled (streaming: one per interval on average, or every sample of a slower sensor; the hardware's rates
+  rarely fit the interval, so single gaps differ; on-change sensors when they change):
   `acceleration:x:y:z` (m/s²), `gyroscope:x:y:z` (rad/s, bias removed), `magnetic:x:y:z` (µT, hard-iron bias
   removed), the `-uncalibrated` forms with the raw values, `proximity:<cm>` (0 near, 1 far), `light:<lux>`. Axes
   are Android's (the device frame: x right, y up, z out of the screen). Events are stamped when the guest receives
@@ -42,7 +45,7 @@ calibration and fusion inputs stay on the host.
   itself (SensorService fusion).
 
 ## Caps
-`sensors` (the list above with each one's part: accel/gyro STMicro LSM6DS3C, magnetometer Memsic MMC56x3x,
+`sensors` (what the sensor DSP said it has, empty until it answered; the list above with each one's part: accel/gyro STMicro LSM6DS3C, magnetometer Memsic MMC56x3x,
 proximity/light Vishay VCNL36866 on the nio), `max_rate_hz` (100).
 
 ## Shared, always attached

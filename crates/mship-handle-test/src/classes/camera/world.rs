@@ -10,6 +10,10 @@ enum Fault {
     Healthy,
     NoFrames,
     Black,
+    /// the camera at this place sees no light: black at the most it can expose
+    Covered(usize),
+    /// no light either, but the noise shows once the exposure has risen
+    Dim,
     Grey,
     Frozen,
     Leans,
@@ -71,7 +75,7 @@ impl World {
     /// One frame's figures as the guest gives them.
     fn frame(&self, s: &Stream, t: f64, black: bool, n: usize) -> Value {
         let xr = s.args["fourcc"] == "XR24";
-        let dark = black || self.fault == Black;
+        let dark = black || self.fault == Black || self.fault == Covered(s.cam) || self.fault == Dim && n < 60;
         let floor = if xr { 0 } else { 16 };
         let (min, max) = if dark { (floor, floor) } else if self.fault == Grey { (90, 90) } else { (20, 230) };
         let rgb = if xr && self.fault == SwappedColours { [60.0, 90.0, 120.0] } else { [120.0, 90.0, 60.0] };
@@ -193,9 +197,12 @@ impl Rig for FakeRig {
                 .map_or("1280x720@30".into(), |s| format!("{}x{}@{}", s.args["width"], s.args["height"], s.args["fps"]));
             json!({"camera": n, "mode": m, "streaming": false})
         }).collect();
+        let most = !matches!(w.fault, Black);
+        let light: serde_json::Map<_, _> = w.running().iter()
+            .map(|i| (NAMES[*i].to_string(), json!({"exposure": if most { 3000 } else { 600 }, "exposure_max": 3100, "gain": 480, "gain_max": 480}))).collect();
         let lent = if w.fault == KeepsLent || w.held() { json!("handle-test") } else { Value::Null };
         Ok(json!({"cameras": cams, "running": w.running().iter().map(|i| NAMES[*i]).collect::<Vec<_>>(), "lent": lent,
-                  "vms": {"handle-test": nodes}, "focus": {"back": {"position": 300}}}))
+                  "vms": {"handle-test": nodes}, "focus": {"back": {"position": 300}}, "light": light}))
     }
 
     fn declared(&self) -> Value {
@@ -229,6 +236,21 @@ const PICTURES: &[(Fault, &str)] = &[(NoFrames, "no frame came"), (Black, "black
 fn pictures() {
     red(first, PICTURES);
     red(turns, PICTURES);
+}
+
+#[test]
+fn a_covered_camera_is_no_broken_one() {
+    let todo = |f, case: Run| match run_in(World::new(f), case) {
+        Outcome::Manual { todo } => todo,
+        o => panic!("{f:?}: {o:?}"),
+    };
+    assert!(todo(Covered(0), first).starts_with("The back camera sees no light"));
+    let t = todo(Covered(2), turns);
+    assert!(t.starts_with("The front camera sees no light") && t.contains("The others work: back 2") && !t.contains("The back"), "{t}");
+    // black although it could expose more
+    red(first, &[(Black, "it isn't for want of light: exposure at 19 %, gain at 100 %")]);
+    assert!(matches!(run_in(World::new(Dim), first), Outcome::Pass { .. }));
+    assert!(matches!(dark("x", "", &Value::Null), Outcome::Fail { .. }));
 }
 
 #[test]

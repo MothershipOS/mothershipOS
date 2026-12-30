@@ -22,8 +22,10 @@ def port_stamp(d, part):
     """What this tree builds (mothership.handles.stamp): boot or system"""
     H = mothership.handles
     top, device = d.getVar('MOTHERSHIP_DIR'), os.path.basename(d.getVar('PORT_DIR'))
-    for f in H.boot_inputs(top, device) if part == 'boot' else H.inputs(top, device, H.SYSTEM):
-        bb.parse.mark_dependency(d, top + '/' + f)
+    files = H.boot_inputs(top, device) if part == 'boot' else H.inputs(top, device, H.SYSTEM)
+    # the folders too: a new file (a patch) changes the stamp and no file the last parse knew
+    for f in files + sorted({os.path.dirname(f) for f in files}):
+        bb.parse.mark_dependency(d, os.path.normpath(top + '/' + f))
     return H.stamp(top, device)[part]
 
 def port_get(d, path):

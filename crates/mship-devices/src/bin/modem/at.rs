@@ -33,7 +33,10 @@ pub fn split(buf: &mut Vec<u8>, pdu: &mut bool) -> Vec<Vec<u8>> {
             let t = String::from_utf8_lossy(&unit).trim().to_ascii_uppercase();
             *pdu = t.starts_with("AT+CMGS=") || t.starts_with("AT+CMGW=");
         }
-        out.push(unit);
+        // Android 17's HAL ends an SMS PDU's Ctrl-Z with a CR too
+        if unit != b"\r" {
+            out.push(unit);
+        }
     }
     out
 }
@@ -46,7 +49,9 @@ pub struct Guest {
 }
 
 impl Guest {
-    fn queue(&mut self, b: &[u8]) {
+    /// Lines, however they end (radio::wire).
+    fn queue(&mut self, text: &str) {
+        let b = &crate::radio::wire(text);
         if self.out.len() + b.len() <= OUT_MAX {
             self.out.extend_from_slice(b);
         }
@@ -76,6 +81,9 @@ pub struct At {
     pbuf: Vec<u8>,
     /// the vsock CID of the VM holding the handle
     pub owner: Option<u32>,
+    /// since the attach: a command of the holder's went to the modem; the modem said something after it
+    pub asked: bool,
+    pub answered: bool,
     /// guests already logged as connected to the empty slot (logged once)
     idle: std::collections::BTreeSet<u32>,
 }
@@ -85,7 +93,7 @@ impl At {
         let listener = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, PORT)?;
         listener.set_nonblocking(true)?;
         log(format!("modem slot: vsock port {PORT}, AT port {path}"));
-        Ok(Self { listener, guests: BTreeMap::new(), path: path.into(), port: None, pbuf: vec![], owner: None, idle: Default::default() })
+        Ok(Self { listener, guests: BTreeMap::new(), path: path.into(), port: None, pbuf: vec![], owner: None, asked: false, answered: false, idle: Default::default() })
     }
 
     pub fn listener_fd(&self) -> RawFd {
@@ -165,7 +173,7 @@ impl At {
         }
     }
 
-    /// Lines to the holder (each framed CR LF, as a modem sends them); false: no holder connected.
+    /// Lines to the holder; false: no holder connected.
     pub fn tell_holder(&mut self, lines: &[String]) -> bool {
         match self.owner {
             Some(c) => self.tell(c, lines),
@@ -180,9 +188,7 @@ impl At {
         }
         match self.guests.get_mut(&cid) {
             Some(g) => {
-                for l in lines {
-                    g.queue(format!("\r\n{l}\r\n").as_bytes());
-                }
+                g.queue(&lines.join("\r"));
                 true
             }
             None => false,
@@ -247,7 +253,8 @@ impl At {
             log(format!("modem < {:?}", String::from_utf8_lossy(&out)));
         }
         if let Some(g) = self.owner.and_then(|c| self.guests.get_mut(&c)) {
-            g.queue(&out);
+            self.answered |= self.asked && !out.is_empty();
+            g.queue(&String::from_utf8_lossy(&out));
         }
     }
 
@@ -265,7 +272,7 @@ mod tests {
 
     #[test]
     fn units() {
-        let mut b = b"AT+CSQ\rAT+CMGS=23\r0011000B91\x1aAT+CL".to_vec();
+        let mut b = b"AT+CSQ\rAT+CMGS=23\r0011000B91\x1a\rAT+CL".to_vec();
         let mut pdu = false;
         let u = split(&mut b, &mut pdu);
         assert_eq!(u, vec![b"AT+CSQ\r".to_vec(), b"AT+CMGS=23\r".to_vec(), b"0011000B91\x1a".to_vec()]);

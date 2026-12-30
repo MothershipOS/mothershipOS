@@ -15,13 +15,13 @@ before working out a fix again. Prefer the contracts over device-specific shortc
 
 Structure: mothershipOS (host OS + contracts + the kernel source in kernel/, this one) holds one port per phone as a
 git submodule: devices/nio (motorola_nio), devices/polaris (xiaomi_polaris). Separate repositories side by side with
-it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a VM store server).
+it: one per VM (../pixelOS_17_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a VM store server).
 
 ## Start here
 - [README](README.md): what it is, what works on each phone, building, supporting a new device
 - [Architecture](docs/architecture.md): host, ports and VMs; boot; display, GPU, input, network, power
 - [Hardware handles](docs/hardware-handles.md): how hardware is lent to VMs (the broker, ownership, release semantics)
-- [Dev workflow](docs/dev-workflow.md): building with `./build` and `cargo xtask`, deploying to a phone, debugging
+- [Dev workflow](docs/dev-workflow.md): building with `./build`, installing on a phone, trying one program, debugging
 - [Support a new device](docs/new-device.md): the steps with their commands, from choosing the way to boot to the handle tests
 - [Ports](docs/ports.md): what a phone port provides (port.json), the build targets (`<device>-uboot`, `<device>-el2`), adding a phone
 - [Kernel](kernel/README.md): the stock kernel, one for all phones; the patches and a phone's options are in devices/<device>/kernel/
@@ -32,7 +32,7 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 - [Contracts index](docs/contracts/README.md)
 - [mship.display](docs/contracts/mship.display-1.md), [mship.display-power](docs/contracts/mship.display-power-1.md), [mship.touch](docs/contracts/mship.touch-1.md), [mship.keys](docs/contracts/mship.keys-1.md), [mship.gpu](docs/contracts/mship.gpu-1.md)
 - [mship.wifi](docs/contracts/mship.wifi-1.md), [mship.net-shared](docs/contracts/mship.net-shared-1.md), [mship.bt](docs/contracts/mship.bt-1.md), [mship.modem](docs/contracts/mship.modem-1.md)
-- [mship.camera](docs/contracts/mship.camera-1.md), [mship.audio](docs/contracts/mship.audio-1.md), [mship.usb](docs/contracts/mship.usb-1.md), [mship.battery](docs/contracts/mship.battery-1.md), [mship.power](docs/contracts/mship.power-1.md), [mship.fingerprint](docs/contracts/mship.fingerprint-1.md)
+- [mship.camera](docs/contracts/mship.camera-1.md), [mship.nfc](docs/contracts/mship.nfc-1.md), [mship.audio](docs/contracts/mship.audio-1.md), [mship.usb](docs/contracts/mship.usb-1.md), [mship.battery](docs/contracts/mship.battery-1.md), [mship.power](docs/contracts/mship.power-1.md), [mship.fingerprint](docs/contracts/mship.fingerprint-1.md)
 - [Compatibility registry](docs/compat.md): versions, releases, open gaps
 
 ## Platforms (what a VM sees)
@@ -40,12 +40,12 @@ it: one per VM (../pixelOS_16_VM, ../ubuntu_26.04_desktop_VM), and ../vmstore (a
 - [efi-virt-arm64](docs/platforms/efi-virt-arm64-1.md): Linux VMs
 
 ## VMs
-- [PixelOS](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/README.md): Android 16 (Cuttlefish arm64) as a VM
+- [PixelOS](https://github.com/MothershipOS/pixelOS_17_VM/blob/main/README.md): Android 17 (Cuttlefish arm64) as a VM
 - [Ubuntu desktop](https://github.com/MothershipOS/ubuntu_26.04_desktop_VM/blob/main/README.md): Ubuntu 26.04 (GNOME) as a VM
-- [VM packages](docs/vm-packages.md): how a VM repository or a prebuilt package is installed on the phone (`mship-system vm-install`)
+- [VM packages](docs/vm-packages.md): how a VM repository or a prebuilt package is installed on the phone (`mship-system vm-install`), and removed (`mship vm remove`)
 - [vmstore](https://github.com/MothershipOS/vmstore): a self-hosted VM store (a folder per VM: package, info.txt, icon)
 - [Guest side of the contracts](guest/README.md): guest drivers, as source the VMs build in
-- [Android VM](https://github.com/MothershipOS/pixelOS_16_VM/blob/main/docs/android-vm.md): how PixelOS is built, packaged and run; status and gaps
+- [Android VM](https://github.com/MothershipOS/pixelOS_17_VM/blob/main/docs/android-vm.md): how PixelOS is built, packaged and run; status and gaps
 
 ## Port: Motorola nio
 - [Port README](https://github.com/MothershipOS/motorola_nio/blob/main/README.md): kernel options, device tree, boot chain (u-boot as the EL2 hypervisor), firmware

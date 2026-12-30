@@ -56,7 +56,7 @@ fn slots() -> Value {
     put("modem", nic("02:6d:76", ":00"), "no mobile data card (MAC 02:6d:76:*:00)");
     put("net-shared", nic("02:6d:76", ":02"), "no shared-internet card (MAC 02:6d:76:*:02)");
     put("wifi", nic("02:6d:73", ":03"), "no native Wi-Fi card (MAC 02:6d:73:*:03)");
-    for (class, n) in [("bt", 5), ("gnss", 6), ("sensors", 13)] {
+    for (class, n) in [("bt", 5), ("gnss", 6), ("nfc", 12), ("sensors", 13)] {
         let dev = format!("/dev/hvc{n}");
         // the kernel makes hvc0-7 whether or not a console is behind them: only opening tells
         use std::os::unix::fs::OpenOptionsExt;

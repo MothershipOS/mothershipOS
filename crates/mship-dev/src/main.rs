@@ -1,15 +1,17 @@
 //! mship-dev: the mothershipOS developer tools, run on the PC, for the port named by `MSHIP_PORT` (default
 //! nio).
 //!
-//! The dev link (USB NCM: the PC is 10.42.0.1, the phone 10.42.0.2): `sh`, `proxy`, `deploy`, `handles`.
+//! The dev link (USB NCM: the PC is 10.42.0.1, the phone 10.42.0.2): `sh`, `push`, `pull`, `install`, `deploy`, `try`, `handles`,
+//! `proxy`.
 //! The diagnostic initramfs (USB ACM): `console`. Recovery: `edl`. The debug UART: `uart`. Backups to the NAS:
 //! `backup`. (One-off prototypes stay in archive/prototypes.)
 
 mod backup;
 mod console;
-mod deploy;
 mod edl;
 mod handles;
+mod install;
+mod link;
 mod live;
 mod proxy;
 mod serial;
@@ -31,7 +33,7 @@ pub fn repo() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."))
 }
 
-/// The device (its folder in mothershipOS/devices; `MSHIP_PORT`, default nio, as for `cargo xtask`; its repository's
+/// The device (its folder in mothershipOS/devices; `MSHIP_PORT`, default nio; its repository's
 /// name works too).
 pub fn port_name() -> String {
     let name = std::env::var("MSHIP_PORT").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "nio".into());
@@ -73,10 +75,21 @@ enum Cmd {
     Proxy { #[arg(default_value = "10.42.0.1")] bind: String, #[arg(default_value_t = 3128)] port: u16 },
     /// The diagnostic initramfs shell over USB ACM: wait | run <cmd>... | collect <dir> | reboot [mode]
     Console { action: Vec<String>, #[arg(long, default_value_t = 30.0)] timeout: f64 },
-    /// Write a boot image to the running phone's boot partition (the port's device.json boot.partition), verify it
-    /// and reboot
-    #[command(alias = "deploy-fit")]
-    Deploy { fit: Option<PathBuf>, #[arg(long)] no_reboot: bool },
+    /// The phone's images onto the running phone, then restart it (FOLDER: out/<target> of ./build, or one like it)
+    Install {
+        folder: Option<PathBuf>,
+        /// the images and the boot image from before the last install (again: forth)
+        #[arg(long, conflicts_with = "folder")] back: bool,
+        #[arg(long)] no_reboot: bool,
+    },
+    /// Only the boot image (./build <target> mship-boot-image), then restart
+    Deploy { image: PathBuf, #[arg(long)] no_reboot: bool },
+    /// A program built here instead of the images' one, until the phone restarts or --off; its service is restarted
+    Try { program: PathBuf, #[arg(long)] off: bool },
+    /// A file onto the phone
+    Push { file: PathBuf, to: String },
+    /// A file from the phone (to: a file, or the working directory)
+    Pull { from: String, to: Option<PathBuf> },
     /// Qualcomm EDL (Sahara + Firehose) over raw USB or a serial port
     Edl {
         #[arg(long)] loader: Option<String>,
@@ -137,7 +150,16 @@ fn run(cli: Cli) -> Result<i32> {
         Cmd::Sh { command, timeout } => shell::main(&command, timeout),
         Cmd::Proxy { bind, port } => proxy::main(&bind, port).map(|_| 0),
         Cmd::Console { action, timeout } => console::main(&action, timeout),
-        Cmd::Deploy { fit, no_reboot } => deploy::main(&fit.unwrap_or_else(deploy::default_image), !no_reboot),
+        Cmd::Install { back: true, no_reboot, .. } => install::back(!no_reboot).map(|()| 0),
+        Cmd::Install { folder, no_reboot, .. } => install::install(folder, !no_reboot).map(|()| 0),
+        Cmd::Deploy { image, no_reboot } => install::deploy(&image, !no_reboot).map(|()| 0),
+        Cmd::Try { program, off } => link::try_program(&program, off).map(|()| 0),
+        Cmd::Push { file, to } => link::push(&file, &to).map(|()| 0),
+        Cmd::Pull { from, to } => {
+            let name = PathBuf::from(PathBuf::from(&from).file_name().context("which file?")?);
+            let to = to.map_or(name.clone(), |t| if t.is_dir() { t.join(&name) } else { t });
+            link::pull(&from, &to).map(|()| 0)
+        }
         Cmd::Edl { loader, port, attach, program, digest, read, expect, commit, reset, info } => {
             if info {
                 return edl::info(port.as_deref());

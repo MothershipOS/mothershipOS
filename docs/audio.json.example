@@ -1,0 +1,23 @@
+{
+  "_doc": "What a new phone says about its sound (docs/new-device.md, docs/contracts/mship.audio-1.md). Copy it to devices/<device>/rootfs/etc/mothership/audio.json. Every TODO needs an answer from this phone: with one left, the build stops and the output stays silent. Take away what the phone doesn't have. Kinds of protection: smart_amp, audio_dsp, fixed_limit, none.",
+  "speaker": {
+    "node": "alsa_output.platform-sound.HiFi__Speaker__sink",
+    "protection": {
+      "kind": "smart_amp",
+      "state": "TODO: the read-only ALSA control that says Off, Ready or Active",
+      "gate": { "patch": "TODO: the kernel patch that lets nothing play without it", "option": "TODO: CONFIG_ of its driver" },
+      "evidence": { "basis": "written", "doc": "docs/audio.md#speaker-protection", "note": "TODO: what isn't proven on the phone yet" }
+    }
+  },
+  "earpiece": {
+    "node": "alsa_output.platform-sound.HiFi__Earpiece__sink",
+    "protection": {
+      "kind": "fixed_limit",
+      "limits": { "TODO: the ALSA control of its amplifier's gain": 0 },
+      "gate": { "hardware": "TODO: why no setting drives it harder" },
+      "evidence": { "basis": "vendor", "doc": "docs/audio.md#earpiece", "note": "TODO: which of the maker's own settings this is" }
+    }
+  },
+  "headphones": { "node": "TODO: the sink of the jack", "protection": "external" },
+  "mic": "alsa_input.platform-sound.HiFi__Mic__source"
+}

@@ -14,7 +14,7 @@ use crate::{Case, Ctx, Level, Outcome};
 pub mod outside;
 pub mod util;
 
-use outside::{Endpoint, HOST, Role, Seen};
+use outside::{Endpoint, HOST, Length, Role, Seen};
 use util::{Step, attach, done, fail, handle, hex, random, sh, unhex, until};
 
 const GROUP: &str = "internet";
@@ -54,6 +54,14 @@ pub trait Net {
     /// sockets on the VM's gateway address
     fn gateway(&self, addr: &str) -> Result<Endpoint, String> {
         Endpoint::on(addr).map_err(|e| format!("listen on {addr}: {e}"))
+    }
+    /// how much is sent each way
+    fn length(&self) -> Length {
+        Length::Time(Duration::from_millis(1500))
+    }
+    /// the time a stream took, as measured
+    fn took(&self, ms: u64) -> u64 {
+        ms
     }
     fn nat_source(&self) -> String;
     fn tap(&self, name: &str) -> Tap;
@@ -255,13 +263,18 @@ fn transfer(c: &mut dyn Ctx, n: &dyn Net) -> Step<String> {
     let (before, errors) = (n.tap(&l.tap).lost, n.tap_write_errors(&c.vm().dir));
     let seed = u64::from_le_bytes(random()) >> 12;
     let far = o.serve(Role::Sink(seed));
-    let r = guest(c, "upload", json!({"to": o.tcp_addr(), "seed": seed, "ms": 1500}))?;
+    let mut upload = json!({"to": o.tcp_addr(), "seed": seed});
+    match n.length() {
+        Length::Time(d) => upload["ms"] = json!(d.as_millis() as u64),
+        Length::Bytes(b) => upload["bytes"] = json!(b),
+    }
+    let r = guest(c, "upload", upload)?;
     let seen = far.join().unwrap_or(Err("test thread died".into())).map_err(|e| fail(format!("upload: {e}"), CARD))?;
-    let up = stream_verdict("upload", r["sent"].as_u64().unwrap_or(0), seen.bytes, seen.ms, seen.bad_at, &r["error"])?;
-    let far = o.serve(Role::Source(seed ^ 0xffff0, Duration::from_millis(1500)));
+    let up = stream_verdict("upload", r["sent"].as_u64().unwrap_or(0), seen.bytes, n.took(seen.ms), seen.bad_at, &r["error"])?;
+    let far = o.serve(Role::Source(seed ^ 0xffff0, n.length()));
     let r = guest(c, "download", json!({"to": o.tcp_addr(), "seed": seed ^ 0xffff0}))?;
     let sent = far.join().unwrap_or(Err("test thread died".into())).map_err(|e| fail(format!("download: {e}"), CARD))?;
-    let down = stream_verdict("download", sent.bytes, r["received"].as_u64().unwrap_or(0), r["ms"].as_u64().unwrap_or(0), r["bad_at"].as_u64(), &r["error"])?;
+    let down = stream_verdict("download", sent.bytes, r["received"].as_u64().unwrap_or(0), n.took(r["ms"].as_u64().unwrap_or(0)), r["bad_at"].as_u64(), &r["error"])?;
     let new = n.tap_write_errors(&c.vm().dir).saturating_sub(errors);
     if new > 0 {
         return Err(fail(format!("crosvm could not write {new} frames to the attached card"), "with the card up this is an offload the tap refuses (crosvm's virtio-net, TUNSETOFFLOAD); down, frames sent while blank are expected"));

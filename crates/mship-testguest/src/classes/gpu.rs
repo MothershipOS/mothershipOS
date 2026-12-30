@@ -62,11 +62,15 @@ fn native_draw(args: &Value) -> Result<Value, String> {
     let (t0, rects) = (n.timestamp()?, native::cells(w, h, token));
     let (f, cs) = n.draw(&dst, stride, &rects, 1, None)?;
     finish(&f)?;
+    let caps = (n.caps.gpu_id, n.caps.chip_id);
     if Native::done_word(&cs) != 1 {
         return Err("the fence signalled, but the GPU's last write is not there".into());
     }
     let (wrong, first) = compare(dst.map.bytes(), w, h, stride as usize, token);
-    Ok(json!({"pixels": w * h, "wrong": wrong, "first": first, "gpu_ticks": n.timestamp()?.wrapping_sub(t0), "gpu_id": n.caps.gpu_id, "chip_id": n.caps.chip_id}))
+    let ticks = n.timestamp()?.wrapping_sub(t0);
+    // stays open while this guest runs: the host counts the GPU's time per open context, and forgets it with the context
+    std::mem::forget(n);
+    Ok(json!({"pixels": w * h, "wrong": wrong, "first": first, "gpu_ticks": ticks, "gpu_id": caps.0, "chip_id": caps.1}))
 }
 
 /// Pixels of an XRGB8888 image that are not the test picture's, and the first of them.

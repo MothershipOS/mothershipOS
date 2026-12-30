@@ -1,0 +1,18 @@
+From: mothershipOS
+Subject: [PATCH] tty: hvc: room for 32 consoles
+
+The tty driver has as many devices as HVC_ALLOC_TTY_ADAPTERS says, 8: /dev/hvc8 and up never exist, however many
+virtio consoles the VMM offers. The cuttlefish-arm64 platform has 20 (sensors: hvc13, or hvc18 and hvc19). Android's
+common kernels have 64 here.
+
+--- a/drivers/tty/hvc/hvc_console.h
++++ b/drivers/tty/hvc/hvc_console.h
+@@ -30,7 +30,7 @@
+  * for the tty device.  Since this driver supports hotplug of vty adapters we
+  * need to make sure we have enough allocated.
+  */
+-#define HVC_ALLOC_TTY_ADAPTERS	8
++#define HVC_ALLOC_TTY_ADAPTERS	32
+ 
+ struct hvc_struct {
+ 	struct tty_port port;

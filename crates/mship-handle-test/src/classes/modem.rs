@@ -52,7 +52,8 @@ fn behind(ctx: &mut dyn Ctx, p: &mut dyn Phone) -> Result<Value, Outcome> {
                 there is a QMI backend (modem/main.rs, serve: published at every start)";
     if at_ports(p).is_empty() {
         let qmi = if s["modem"].is_null() { "none answers QMI either".to_string() } else { format!("one answers QMI ({}), which guests cannot use", s["modem"].as_str().unwrap_or("?")) };
-        return fail(format!("the handle is offered, but no modem has an AT port (/dev/wwan*at*); {qmi}"), look);
+        let is = if h["present"] == false { "the port has a modem (device.json)" } else { "the handle is offered" };
+        return fail(format!("{is}, but no modem has an AT port (/dev/wwan*at*); {qmi}"), look);
     }
     if s["modem"].is_null() {
         return fail(format!("the AT port {} is there, but the modem's QMI services are not", at_ports(p)[0]), LOG);
@@ -175,7 +176,7 @@ fn network(ctx: &mut dyn Ctx, p: &mut dyn Phone) -> Run {
             return fail(format!("{what}: {line} in the guest, the modem says {here:?}"), DIALECT);
         }
     }
-    if let Some(name) = cops.split('"').nth(1).filter(|n| !net.contains(n)) {
+    if let Some(name) = cops.split(',').nth(2).filter(|n| *n != "0" && !net.contains(*n)) {
         return fail(format!("the guest's operator is {name:?}, the modem's network {net:?}"), DIALECT);
     }
     if let (Some(dbm), Some("5")) = (rsrp(&net), tech.split(',').next()) {
@@ -316,7 +317,7 @@ mod tests {
                         "AT+CGMM" => json!(["+CSQ: 1", "SDX55", "OK"]),
                         "AT+CGSN" => json!([if bad == Bad::OtherImei { "000000000000000" } else { IMEI }, "OK"]),
                         "AT+CSQ" => json!([format!("+CSQ: {}", v.join(",")), "OK"]),
-                        "AT+COPS?" => json!([format!("+COPS: 0,0,\"{}\"", if bad == Bad::Operator { "Other" } else { "Telekom.de" }), "OK"]),
+                        "AT+COPS?" => json!([format!("+COPS: 0,2,{}", if bad == Bad::Operator { "26202" } else { "26201" }), "OK"]),
                         "AT+CREG?" => json!(["+CREG: 0,1", "OK"]),
                         "AT+CEREG?" => json!(["+CEREG: 0,1", "OK"]),
                         "AT+CTEC?" => json!(["+CTEC: 5,63", "OK"]),
@@ -336,7 +337,7 @@ mod tests {
             _ => Value::Null,
         }));
         let h = json!({"id": "modem:0", "caps": {"at": "cuttlefish-modem-simulator", "data": ["ipv4"], "slots": 2, "voice": "signalling", "sms": "3gpp", "nr": "nsa"}});
-        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false };
+        let c = FakeCtx { w: w.clone(), handles: vec![h], guest, attach_fails: false, ported: true, keeps: false };
         let mut p = FakePhone::new(&w);
         if bad != Bad::QmiOnly {
             p.files.insert("/dev".into(), vec!["null".into(), "wwan0at0".into()]);
@@ -374,6 +375,21 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_without_a_modem_is_no_failure() {
+        for f in [hardware, caps, identity, network, lent, killed, calls] as [Body; 7] {
+            let (mut c, mut p) = world(Bad::QmiOnly);
+            c.handles[0]["present"] = json!(false);
+            c.handles[0]["why"] = json!("not ported yet");
+            c.ported = false;
+            assert_eq!(outcome(f(&mut c, &mut p)), Outcome::NotHere { why: "not ported yet".into() });
+        }
+        // the port has one, and it isn't there
+        let (mut c, mut p) = world(Bad::QmiOnly);
+        c.handles[0]["present"] = json!(false);
+        fails(outcome(hardware(&mut c, &mut p)), "the port has a modem (device.json), but no modem has an AT port");
+    }
+
+    #[test]
     fn faults_go_red() {
         for f in [hardware, identity, network, lent, killed, calls] as [Body; 6] {
             fails(run(f, Bad::QmiOnly), "no modem has an AT port");
@@ -381,7 +397,7 @@ mod tests {
         fails(run(identity, Bad::DeadPort), "no answer");
         fails(run(identity, Bad::OtherImei), "not the IMEI");
         fails(run(network, Bad::Signal), "RSRP 60");
-        fails(run(network, Bad::Operator), "Other");
+        fails(run(network, Bad::Operator), "26202");
         fails(run(lent, Bad::StaysOpen), "stays open");
         fails(run(lent, Bad::Leaks), "before lending");
         fails(run(lent, Bad::NoHostData), "the host's data: off");

@@ -301,6 +301,10 @@ fn power_text(p: Option<&PowerState>) -> String {
         out.push(format!("  demand     {}", if demand.is_empty() { "-".into() } else { demand.join(" ") }));
         out.push(format!("  source     {}   seq {}   updated {age} ago", e.source, e.seq));
         out.push(format!("  reason     {}", if e.reason.is_empty() { "-" } else { &e.reason }));
+        if let Some(s) = p.slept.get(n) {
+            let wakes: Vec<String> = s.wakes.iter().map(|(r, c)| format!("{}={c}", r.name())).collect();
+            out.push(format!("  slept      {} times, {} s; woken by {}", s.sleeps, s.asleep_ms / 1000, if wakes.is_empty() { "-".into() } else { wakes.join(" ") }));
+        }
     }
     out.join("\n")
 }
@@ -313,9 +317,8 @@ pub fn power_page(s: &S) -> adw::NavigationPage {
     let act = Rows::new(group("VM actions", ""));
     let upd = {
         let (me, act) = (Rc::downgrade(s), act.clone());
-        move || {
+        move |p: Option<PowerState>| {
             let Some(s) = me.upgrade() else { return };
-            let p: Option<PowerState> = s.broker.state(Topic::Power).and_then(|v| serde_json::from_value(v).ok());
             text.set_label(&power_text(p.as_ref()));
             act.clear();
             for (n, e) in p.map(|p| p.participants).unwrap_or_default() {
@@ -334,12 +337,20 @@ pub fn power_page(s: &S) -> adw::NavigationPage {
             }
         }
     };
-    upd();
-    let p = page("Power votes", &[&g_raw, &act.group], None);
     let upd = Rc::new(upd);
-    let u2 = upd.clone();
-    s.follow(&p.page, &[Topic::Power], move || u2()); // changes at once; the timer keeps the ages moving
-    s.live(&p.page, 2, move || upd());
+    let known = {
+        let (me, upd) = (Rc::downgrade(s), upd.clone());
+        move || upd(me.upgrade().and_then(|s| s.broker.state(Topic::Power)).and_then(|v| serde_json::from_value(v).ok()))
+    };
+    known();
+    let p = page("Power votes", &[&g_raw, &act.group], None);
+    s.follow(&p.page, &[Topic::Power], known); // changes at once; the timer keeps the ages and the temperature moving
+    let me = Rc::downgrade(s);
+    s.live(&p.page, 2, move || {
+        let Some(s) = me.upgrade() else { return };
+        let upd = upd.clone();
+        s.broker.get(Op::PowerGet, move |r: Result<PowerState, String>| upd(r.ok()));
+    });
     p.page
 }
 

@@ -83,7 +83,9 @@ open while it runs (powers the actuator) and V4L2_CID_FOCUS_ABSOLUTE set from th
 the GPU: a 160x90 grid): coarse
 sweep (step 96 of 0..1023), fine sweep (step 16) around the best, locked until sharpness drops below 60 % or
 brightness moves by 30 % for 10 frames; `"autofocus": false` per camera in `/etc/mothership/camera.json` turns it
-off; `status` reports each running camera's lens position and state. Control socket `/run/mothership/camera.sock` (`attach <vm>`, `detach <vm> [reason]`, `status`), mothershipd group
+off; `status` reports each running camera's lens position and state (`focus`), and its exposure and analogue gain with
+their maxima (`light`: a black picture at both maxima means no light). Control socket `/run/mothership/camera.sock` (`attach <vm>`, `detach <vm> [reason]`, `status`). The nodes outlive the
+service (`/run/mothership/camera-nodes.json`): restarted, it takes them over with the mode, focus and streams the guest has. mothershipd group
 `cameras` (lent while the VM runs). Kernel: mship-vcam (patch 0035), sensor drivers `ov64b` (patch 0008) and `motcam` (patch 0028: OV16A10,
 OV16A1Q, OV02B1B, S5K4H7), lens driver `motvcm` (patch 0033: GT9767, GT9772), CAMSS (patch 0009), dma-buf heaps
 for libcamera; libcamera tuning files per sensor (`devices/nio/rootfs/usr/share/libcamera/ipa/simple/`). Bring-up: `devices/nio/docs/camera.md`.

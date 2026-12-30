@@ -1,5 +1,7 @@
 [Unit]
 Description=mothershipOS swap file (room for VMs side by side; RAM stays first)
+Wants=mship-swapfile.service
+After=mship-swapfile.service
 ConditionPathExists=/var/lib/mothership/swapfile
 
 [Swap]

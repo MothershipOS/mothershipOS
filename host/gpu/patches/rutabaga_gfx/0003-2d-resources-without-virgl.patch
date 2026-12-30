@@ -1,0 +1,288 @@
+Patch rutabaga_gfx 0.1.80 (crates.io copy): 2D resources and buffers in guest memory without virgl.
+
+With the context types drm:cross-domain virglrenderer has no GL renderer: it refuses every 2D resource (EINVAL), so a
+guest's console, boot splash and dumb buffers never reach the display, and it can't read a buffer in guest memory for
+it. Every virtio-gpu guest may use both. The 2D component takes them, beside virglrenderer; each call goes to the
+component that made the resource. With virgl nothing changes.
+
+--- a/src/rutabaga_core.rs
++++ b/src/rutabaga_core.rs
+@@ -44,6 +44,7 @@
+ use crate::rutabaga_utils::VulkanInfo;
+ use crate::rutabaga_utils::RUTABAGA_BLOB_FLAG_USE_CROSS_DEVICE;
+ use crate::rutabaga_utils::RUTABAGA_BLOB_FLAG_USE_SHAREABLE;
++use crate::rutabaga_utils::RUTABAGA_BLOB_MEM_GUEST;
+ use crate::rutabaga_utils::RUTABAGA_CAPSET_CROSS_DOMAIN;
+ use crate::rutabaga_utils::RUTABAGA_CAPSET_DRM;
+ use crate::rutabaga_utils::RUTABAGA_CAPSET_GFXSTREAM_COMPOSER;
+@@ -519,6 +520,18 @@
+     }
+ }
+ 
++/// mothershipOS: the component that made a resource: the 2D one for those of a host without virgl, else the default.
++fn component_of(
++    resource: &RutabagaResource,
++    default_component: RutabagaComponentType,
++) -> RutabagaComponentType {
++    if resource.component_mask == 1 << (RutabagaComponentType::Rutabaga2D as u8) {
++        RutabagaComponentType::Rutabaga2D
++    } else {
++        default_component
++    }
++}
++
+ /// The global library handle used to query capability sets, create resources and contexts.
+ ///
+ /// Currently, Rutabaga only supports one default component.  Many components running at the
+@@ -763,6 +776,16 @@
+         component.poll_descriptor()
+     }
+ 
++    /// mothershipOS: what makes 2D resources and buffers in guest memory.
++    fn component_2d_or_default(&self) -> RutabagaComponentType {
++        let two_d = RutabagaComponentType::Rutabaga2D;
++        if self.components.contains_key(&two_d) {
++            two_d
++        } else {
++            self.default_component
++        }
++    }
++
+     /// Creates a resource with the `resource_create_3d` metadata.
+     pub fn resource_create_3d(
+         &mut self,
+@@ -771,7 +794,7 @@
+     ) -> RutabagaResult<()> {
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&self.component_2d_or_default())
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         if self.resources.contains_key(&resource_id) {
+@@ -816,16 +839,16 @@
+         resource_id: u32,
+         mut vecs: Vec<RutabagaIovec>,
+     ) -> RutabagaResult<()> {
+-        let component = self
+-            .components
+-            .get_mut(&self.default_component)
+-            .ok_or(RutabagaError::InvalidComponent)?;
+-
+         let resource = self
+             .resources
+             .get_mut(&resource_id)
+             .ok_or(RutabagaError::InvalidResourceId)?;
+ 
++        let component = self
++            .components
++            .get_mut(&component_of(resource, self.default_component))
++            .ok_or(RutabagaError::InvalidComponent)?;
++
+         component.attach_backing(resource_id, &mut vecs)?;
+         resource.backing_iovecs = Some(vecs);
+         Ok(())
+@@ -833,16 +856,16 @@
+ 
+     /// Detaches any previously attached iovecs from the resource.
+     pub fn detach_backing(&mut self, resource_id: u32) -> RutabagaResult<()> {
+-        let component = self
+-            .components
+-            .get_mut(&self.default_component)
+-            .ok_or(RutabagaError::InvalidComponent)?;
+-
+         let resource = self
+             .resources
+             .get_mut(&resource_id)
+             .ok_or(RutabagaError::InvalidResourceId)?;
+ 
++        let component = self
++            .components
++            .get_mut(&component_of(resource, self.default_component))
++            .ok_or(RutabagaError::InvalidComponent)?;
++
+         component.detach_backing(resource_id);
+         resource.backing_iovecs = None;
+         Ok(())
+@@ -850,15 +873,16 @@
+ 
+     /// Releases guest kernel reference on the resource.
+     pub fn unref_resource(&mut self, resource_id: u32) -> RutabagaResult<()> {
++        let resource = self
++            .resources
++            .remove(&resource_id)
++            .ok_or(RutabagaError::InvalidResourceId)?;
++
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&component_of(&resource, self.default_component))
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+-        self.resources
+-            .remove(&resource_id)
+-            .ok_or(RutabagaError::InvalidResourceId)?;
+-
+         component.unref_resource(resource_id);
+         Ok(())
+     }
+@@ -872,16 +896,16 @@
+         transfer: Transfer3D,
+         buf: Option<IoSlice>,
+     ) -> RutabagaResult<()> {
+-        let component = self
+-            .components
+-            .get(&self.default_component)
+-            .ok_or(RutabagaError::InvalidComponent)?;
+-
+         let resource = self
+             .resources
+             .get_mut(&resource_id)
+             .ok_or(RutabagaError::InvalidResourceId)?;
+ 
++        let component = self
++            .components
++            .get(&component_of(resource, self.default_component))
++            .ok_or(RutabagaError::InvalidComponent)?;
++
+         component.transfer_write(ctx_id, resource, transfer, buf)
+     }
+ 
+@@ -896,16 +920,16 @@
+         transfer: Transfer3D,
+         buf: Option<IoSliceMut>,
+     ) -> RutabagaResult<()> {
+-        let component = self
+-            .components
+-            .get(&self.default_component)
+-            .ok_or(RutabagaError::InvalidComponent)?;
+-
+         let resource = self
+             .resources
+             .get_mut(&resource_id)
+             .ok_or(RutabagaError::InvalidResourceId)?;
+ 
++        let component = self
++            .components
++            .get(&component_of(resource, self.default_component))
++            .ok_or(RutabagaError::InvalidComponent)?;
++
+         component.transfer_read(ctx_id, resource, transfer, buf)
+     }
+ 
+@@ -961,9 +985,18 @@
+             return Err(RutabagaError::InvalidResourceId);
+         }
+ 
++        // mothershipOS: a buffer in guest memory without a dmabuf of it: only the 2D component can
++        // read it for the display
++        let component_type = if resource_create_blob.blob_mem == RUTABAGA_BLOB_MEM_GUEST
++            && handle.is_none()
++        {
++            self.component_2d_or_default()
++        } else {
++            self.default_component
++        };
+         let component = self
+             .components
+-            .get_mut(&self.default_component)
++            .get_mut(&component_type)
+             .ok_or(RutabagaError::InvalidComponent)?;
+ 
+         let mut context = None;
+@@ -1552,7 +1585,13 @@
+             push_capset(RUTABAGA_CAPSET_CROSS_DOMAIN);
+         }
+ 
+-        if self.default_component == RutabagaComponentType::Rutabaga2D {
++        // mothershipOS: without virgl, virglrenderer refuses every 2D resource (a guest's console, boot splash and dumb
++        // buffers) and can't read a buffer in guest memory: the 2D component does both beside it
++        let no_gl = self.default_component == RutabagaComponentType::VirglRenderer
++            && self.capset_mask != 0
++            && self.capset_mask & (1 << RUTABAGA_CAPSET_VIRGL2) == 0;
++
++        if self.default_component == RutabagaComponentType::Rutabaga2D || no_gl {
+             let rutabaga_2d = Rutabaga2D::init(self.fence_handler.clone())?;
+             rutabaga_components.insert(RutabagaComponentType::Rutabaga2D, rutabaga_2d);
+         }
+@@ -1582,6 +1621,80 @@
+             .unwrap()
+     }
+ 
++    /// virglrenderer without virgl: it refuses every call the 2D component must take.
++    struct NoGl;
++    impl crate::rutabaga_core::RutabagaComponent for NoGl {}
++
++    #[test]
++    fn without_virgl_the_2d_component_has_the_2d_resources() {
++        let mut r = new_2d();
++        r.default_component = RutabagaComponentType::VirglRenderer;
++        r.components
++            .insert(RutabagaComponentType::VirglRenderer, Box::new(NoGl));
++
++        let (w, h) = (4u32, 2u32);
++        let mut guest: Vec<u8> = (0..w * h * 4).map(|i| i as u8).collect();
++        let iovecs = |g: &mut Vec<u8>| {
++            vec![RutabagaIovec {
++                base: g.as_mut_ptr() as *mut _,
++                len: g.len(),
++            }]
++        };
++        let read = |r: &mut Rutabaga, id: u32| {
++            let mut out = vec![0u8; (w * h * 4) as usize];
++            let mut t = Transfer3D::new_2d(0, 0, w, h, 0);
++            t.stride = w * 4;
++            r.transfer_read(0, id, t, Some(std::io::IoSliceMut::new(&mut out)))
++                .unwrap();
++            out
++        };
++
++        // a dumb buffer
++        let create = ResourceCreate3D {
++            target: RUTABAGA_PIPE_TEXTURE_2D,
++            format: 1,
++            bind: RUTABAGA_PIPE_BIND_RENDER_TARGET,
++            width: w,
++            height: h,
++            depth: 1,
++            array_size: 1,
++            last_level: 0,
++            nr_samples: 0,
++            flags: 0,
++        };
++        r.resource_create_3d(1, create).unwrap();
++        r.attach_backing(1, iovecs(&mut guest)).unwrap();
++        r.transfer_write(0, 1, Transfer3D::new_2d(0, 0, w, h, 0), None)
++            .unwrap();
++        assert_eq!(read(&mut r, 1), guest);
++        r.detach_backing(1).unwrap();
++        r.unref_resource(1).unwrap();
++        assert!(r.unref_resource(1).is_err());
++
++        // a buffer in guest memory
++        let blob = |blob_mem| ResourceCreateBlob {
++            blob_mem,
++            blob_flags: 0,
++            blob_id: 0,
++            size: (w * h * 4) as u64,
++        };
++        r.resource_create_blob(0, 2, blob(RUTABAGA_BLOB_MEM_GUEST), Some(iovecs(&mut guest)), None)
++            .unwrap();
++        r.resources
++            .get_mut(&2)
++            .unwrap()
++            .info_2d
++            .as_mut()
++            .unwrap()
++            .scanout_stride = Some(w * 4);
++        assert_eq!(read(&mut r, 2), guest);
++
++        // the GPU's own buffers stay the default component's
++        assert!(r
++            .resource_create_blob(0, 3, blob(RUTABAGA_BLOB_MEM_HOST3D), None, None)
++            .is_err());
++    }
++
+     #[test]
+     fn snapshot_restore_2d_no_resources() {
+         let mut snapshot_dir = std::env::temp_dir();

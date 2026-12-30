@@ -30,7 +30,7 @@ pub type Table = &'static [(&'static str, &'static [Entry])];
 pub const CONTRACTS: Table = &[
     ("mship.display", &[Entry::new("1.0", "2026.1")]),
     ("mship.display-power", &[Entry::new("1.0", "2026.1")]),
-    ("mship.touch", &[Entry::new("1.0", "2026.1")]),
+    ("mship.touch", &[Entry::new("1.1", "2026.1")]),
     ("mship.keys", &[Entry::new("1.0", "2026.1")]),
     ("mship.net-shared", &[Entry::new("1.0", "2026.1")]),
     ("mship.gpu", &[Entry::new("1.0", "2026.1")]),
@@ -38,11 +38,15 @@ pub const CONTRACTS: Table = &[
     ("mship.bt", &[Entry::new("1.0", "2026.1")]),
     ("mship.battery", &[Entry::new("1.0", "2026.1")]),
     ("mship.usb", &[Entry::new("1.0", "2026.1")]),
-    ("mship.modem", &[Entry::new("1.0", "2026.1")]),
+    ("mship.modem", &[Entry::new("1.1", "2026.1")]),
     ("mship.camera", &[Entry::new("1.0", "2026.1")]),
-    ("mship.audio", &[Entry::new("1.0", "2026.1")]),
+    ("mship.audio", &[Entry::new("1.1", "2026.1")]),
     ("mship.gnss", &[Entry::new("1.0", "2026.1")]),
     ("mship.sensors", &[Entry::new("1.0", "2026.1")]),
+    ("mship.nfc", &[Entry::new("1.0", "2026.1")]),
+    ("mship.fingerprint", &[Entry::new("1.0", "2026.1")]),
+    ("mship.power", &[Entry::new("1.1", "2026.1")]),
+    ("mship.alarm", &[Entry::new("1.0", "2026.1")]),
 ];
 
 pub const PLATFORMS: Table = &[

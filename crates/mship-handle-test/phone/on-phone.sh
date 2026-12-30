@@ -1,31 +1,23 @@
 #!/bin/sh
-# On the phone, as root (mship-dev handles sends it): on-phone.sh install <unpacked folder> | remove
-B=/usr/local/bin/mship-handle-test; D=/usr/local/share/mothership/handle-test; U=/etc/systemd/system/mship-handle-test-restore.service
+# On the phone, as root (mship-dev handles sends it): on-phone.sh install <address of handle-test.tar> | remove
+# Everything is in one folder of the phone's data; the unit that puts a cut-off run back is part of the images.
+D=/var/lib/mothership/handle-test
 bad() { echo "FAILED: $*"; exit 1; }
+# what the package has, by its own list; then the folders, which have to be empty
+clear() {
+	[ -f "$1/SHA256SUMS" ] && (cd "$1" && cut -c67- SHA256SUMS | while read -r f; do rm -f "./$f"; done)
+	rm -f "$1/SHA256SUMS"
+	[ ! -d "$1" ] || busybox find "$1" -depth -type d -exec rmdir {} + || bad "$1 has other files in it"
+}
 case $1 in
 install)
-	[ -f /var/lib/mothership/handle-tests.restore.json ] && bad "a run was cut off and not put back: mship-handle-test --restore first"
-	(cd "$2" && sha256sum -c SHA256SUMS >/dev/null) || bad checksums
-	mkdir -p /usr/local/bin /usr/local/share/mothership && rm -rf "$D" && cp -r "$2/handle-test" "$D" || bad "copying"
-	cp "$2/mship-handle-test" "$B.new" && chmod 755 "$B.new" && mv "$B.new" "$B" || bad "copying"
-	# the phone restarted in the middle of a run: the user's assignments come back at boot
-	cat > "$U" <<'S'
-[Unit]
-Description=mothershipOS handle tests: put back what a run that was cut off left changed
-ConditionPathExists=/var/lib/mothership/handle-tests.restore.json
-After=mothershipd.service
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/mship-handle-test --restore
-[Install]
-WantedBy=multi-user.target
-S
-	systemctl daemon-reload && systemctl enable mship-handle-test-restore.service 2>/dev/null || bad "the restore unit"
+	[ -f /var/lib/mothership/handle-tests.restore.json ] && bad "a run was cut off and not put back: $D/mship-handle-test --restore first"
+	clear "$D"; mkdir -p "$D" && busybox wget -q -O - "$2" | tar -xf - -C "$D" || bad "copying"
+	(cd "$D" && sha256sum -c SHA256SUMS > /dev/null) || bad checksums
 	sync; echo INSTALLED ;;
 remove)
 	systemctl is-active --quiet handle-test-run && bad "a run is going on: systemctl stop handle-test-run (it puts everything back)"
-	if [ -x "$B" ]; then "$B" --restore || bad "not everything is as it was: nothing removed"; fi
+	if [ -x "$D/mship-handle-test" ]; then "$D/mship-handle-test" --restore || bad "not everything is as it was: nothing removed"; fi
 	[ -d /var/lib/mothership/vms/handle-test ] && bad "the test VM's directory is still there"
-	systemctl disable mship-handle-test-restore.service 2>/dev/null
-	rm -rf "$D" "$B" "$U"; systemctl daemon-reload; sync; echo REMOVED ;;
+	clear "$D"; sync; echo REMOVED ;;
 esac

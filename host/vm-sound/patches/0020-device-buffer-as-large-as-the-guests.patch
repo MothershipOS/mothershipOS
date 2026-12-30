@@ -1,0 +1,50 @@
+mothershipOS: the device's buffer is as large as the guest's. PipeWire takes as many frames at once as its graph's
+cycle is long: 128 or 256 where this stream decides, but 1024 (its default) or up to 2048 where it doesn't. With one
+guest period (480 frames at 10 ms) in the buffer each such cycle ended in an underrun and the sound ran at half its
+speed: 1000 ms took 2126 ms at 1024. That small buffer (0009) kept the backend from running ahead of real time when it
+completed requests as they were copied; since 0011 they are complete when played. It also leaves 0019 something to
+complete while the device stands still: with one period in the device it was one period. The device's period, and with
+it the cycle this stream asks PipeWire for, stays half the guest's.
+
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -64,6 +64,11 @@
+     };
+ }
+ 
++/// mothershipOS: the device's buffer in frames, for its period and the guest's buffer.
++fn device_buffer(period: u32, guests: u32) -> u32 {
++    guests.max(2 * period)
++}
++
+ fn update_pcm(
+     pcm_: &Arc<Mutex<PCM>>,
+     stream_id: usize,
+@@ -220,7 +225,10 @@
+             // > as well as the parameters set in the snd_pcm_hardware structure (in the driver).
+             //
+             // So, if the operation fails let's assume the ALSA runtime has set a better value.
+-            let buffer_frames = 2 * period_frames;
++            // mothershipOS: as large as the guest's: PipeWire takes as much at once as its graph's cycle is long (up to
++            // 2048 frames, whatever this stream asks for), and a cycle that finds less ends in an underrun. Requests are
++            // complete when they are played, so this doesn't run ahead of real time
++            let buffer_frames = device_buffer(period_frames, u32::from(s.params.buffer_bytes) / frame_size);
+             if let Err(err) = hwp.set_buffer_size_near(i64::from(buffer_frames)) {
+                 log::error!("could not set buffer size {}: {}", buffer_frames, err);
+             }
+@@ -864,6 +872,15 @@
+     use super::{test_utils::setup_alsa_conf, *};
+     use crate::{stream::PcmParams, virtio_sound::*};
+ 
++    #[test]
++    fn test_device_buffer() {
++        // a guest's 10 ms periods and 80 ms: a graph's cycle of 1024 or 2048 frames finds enough
++        assert_eq!(device_buffer(240, 3840), 3840);
++        // none told, or too small
++        assert_eq!(device_buffer(4800, 0), 9600);
++        assert_eq!(device_buffer(240, 240), 480);
++    }
++
+     const RATES: [u8; _VIRTIO_SND_PCM_RATE_MAX as usize] = [
+         virtio_sound::VIRTIO_SND_PCM_RATE_5512,
+         virtio_sound::VIRTIO_SND_PCM_RATE_8000,

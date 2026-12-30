@@ -3,12 +3,14 @@
 //! ticks, PSS and GPU time of the VMM's process tree.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
 
 use mship_core::status::{Resources, VmResources};
 
 use crate::util::{load_value, rd, rd_u64};
 use crate::vm;
+
+/// The video core's clock, by its name in each SoC's clock driver.
+const VENUS_CLOCKS: [&str; 2] = ["video_cc_mvs0_clk", "video_cc_vcodec0_core_clk"];
 
 /// /proc/<pid>/stat -> (ppid, utime + stime). Pure.
 pub fn parse_stat(stat: &str) -> Option<(i32, u64)> {
@@ -103,7 +105,7 @@ pub fn collect() -> Resources {
     Resources {
         t: monotonic(),
         gpu_ns: gpu.values().sum(),
-        venus_hz: rd_u64(Path::new("/sys/kernel/debug/clk/video_cc_mvs0_clk/clk_rate")),
+        venus_hz: VENUS_CLOCKS.iter().map(|c| rd_u64(format!("/sys/kernel/debug/clk/{c}/clk_rate"))).find(|hz| *hz != 0).unwrap_or(0),
         vms,
     }
 }

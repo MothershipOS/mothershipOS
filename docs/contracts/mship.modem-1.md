@@ -11,10 +11,15 @@ holds it, the host has no mobile data.
   (IPv4) on the VM's NIC, SMS both ways, call signalling both ways. The group can be lent and taken back while the VM
   runs.
 - **Needs work:**
+  - Android 17's radio HAL while its VM holds the modem (registration, data, SMS, calls): written after its source, not
+    tested with a SIM. It has one data call at a time (no MMS on an APN of its own while another is up), and its
+    network type list and an operator search don't work in the HAL itself.
   - IPv6 and several simultaneous data calls (Android's IMS and MMS APNs) are untested; only IPv4 is routed.
   - The guest's RIL never tells the modem when a data call ends (Cuttlefish's RIL only takes its interface down),
     so a call lives until the guest dials again (reused) or the handle is released.
   - Cell bandwidth and frequency range in `%CGFPCCFG` are not reported (0); cell info lists are the RIL's own.
+- **State** (`state <vm>`): `lent` until the modem is up and the guest's radio stack has the AT channel open, `ready` then,
+  `working` once the modem answered a command of the guest's since the attach, or a data call is up (it says which).
 - **Not implemented:**
   - Voice audio: calls are signalled, but the speech path needs the host kernel's voice stack: the vocoder runs on
     the SM8250's ADSP and the SDX55 exchanges speech frames with it over PCIe (a shared mailbox, `voice_mhi`),
@@ -27,27 +32,39 @@ holds it, the host has no mobile data.
   port 9600, the port Cuttlefish's RIL finds in `androidboot.modem_simulator_ports`) speaking the dialect of
   Cuttlefish's modem simulator (`device/google/cuttlefish/host/commands/modem_simulator`), so the stock
   Cuttlefish RIL works unchanged:
+  - **Lines (1.1):** a command ends with CR. Every line to the guest, answers and unsolicited results alike, ends with one
+    CR: no LF, nothing in front, no empty lines (not V.250's CR LF). The SMS prompt is `> ` and CR. Values have no
+    quotes, except where given below. Final results are `OK` and `+CME ERROR: <n>` with an `<n>` the simulator has: an
+    `ERROR` or another code of the modem's arrives as 4, its `NO CARRIER`, `BUSY` and `NO ANSWER` as 30. Android 17's
+    radio HAL (goldfish) takes nothing else and hangs on an answer it doesn't know; Android 16's RIL takes both forms.
+  - **Two radio stacks (1.1):** the simulator's dialect is read in two ways. A guest that sends `AT+CEREG=<n>` is Android
+    17's radio HAL (the older RIL never does) and gets: the technology in `+CTEC` as a bit (LTE 32, not 5) and in `%CGFPCCFG` as an index (LTE 5, not 32); on connecting
+    `+CFUN: 0` and `+CFUN: 1` (look at the SIM again), then registration, technology and signal unasked, and those again
+    after `AT+CFUN=1`; a data call by `AT+CGDCONT` and `AT+CGCONTRDP=<cid>` alone, answered with the APN in
+    quotes and one DNS server, or with an error: a second APN beside an active
+    one, the APN `ims`, or a call that isn't up after 2 s (the next try gets it).
   - **Network, from the modem's state:** `AT+CSQ` (the simulator's 22 values: GSM, LTE RSSI/RSRP/RSRQ/RSSNR,
     WCDMA, NR SS-RSRP/RSRQ/SINR; INT_MAX = not available), `AT+CTEC?` / `=?` / `=<current>,<preferred mask>`
     (technology index: 0 GSM, 1 WCDMA, 5 LTE, 6 NR; setting the mask sets the modem's mode preference),
     `AT+CREG` / `+CGREG` / `+CEREG` (`?` and `=<n>`; with n=2 `<stat>,"<lac/tac>","<cell>",<AcT>`, AcT 3 GSM,
-    6 WCDMA, 7 LTE, 11 NR), `AT+COPS?` and the simulator's three-format query (long, short, numeric).
-  - **Identity:** `AT+CICCID` (the card's ICCID), `AT+CGSN` (the modem's IMEI).
+    6 WCDMA, 7 LTE, 11 NR), `AT+COPS?` (`0,2,<numeric>`, without service
+    `0,0,0`) and the simulator's three-format query (long, short, numeric; without service `+CME ERROR: 30`).
+  - **Identity:** `AT+CICCID` (the card's ICCID), `AT+CGSN` and `AT+CGSN=2` (the modem's IMEI).
   - **Unsolicited, on change:** `+CREG:` / `+CGREG:` / `+CEREG:` (per their `<n>`), `+CTEC: <technology>`,
     `+CSQ:` (signal: the modem reports crossings of thresholds around Android's signal levels),
     `%CGFPCCFG: <status>,<bandwidth>,<technology>,<frequency range>,<cid>` per active data call (status 1 the
     serving cell; with an NR leg next to LTE, EN-DC / 5G NSA, a second line with status 2 and technology NR;
     bandwidth and frequency range 0 = unknown).
-  - **SMS:** incoming SMS arrive as `+CMT: ,<length>` and the PDU (empty SMSC address `00`, then the TPDU);
+  - **SMS:** incoming SMS arrive as `+CMT: 0` (as the simulator, no length) and the PDU (empty SMSC address `00`, then the TPDU);
     `AT+CNMA` (or `=1`) acknowledges, `AT+CNMA=2` refuses (the network retries later). `AT+CNMI` is answered
     `OK` (delivery is always on). Sending is standard (`AT+CMGS`, PDU up to Ctrl-Z or ESC).
-  - **Calls:** `RING` while a call is incoming or waiting, `NO CARRIER` when one ends; the guest lists calls with
+  - **Calls:** `RING` while a call is incoming or waiting, and when one ended (look at the calls again); the guest lists calls with
     `AT+CLCC` (voice calls only), answers with `ATA`, dials with `ATD<number>;`, hangs up with `ATH` / `AT+CHLD`.
   - **Data calls are the host's.** `AT+CGDCONT=<cid>,"<type>","<apn>",...` defines a context (the host keeps it;
     the modem's own profiles are not touched). `ATD*99***<n>#` starts the context defined last (the simulator's
-    RIL dials 1 for it), `AT+CGACT=1,<cid>...` the named ones: answered `OK` or `ERROR`, never `CONNECT`.
-    `AT+CGACT=1,0` is `OK` and does nothing; `AT+CGACT=0[,<cid>...]` ends the guest's calls; `AT+CGDATA` is
-    `ERROR`. `AT+CGACT?` lists the active ones, `AT+CGDCONT?` gives an active context's address as
+    RIL dials 1 for it), `AT+CGACT=1,<cid>...` the named ones: answered `OK` or an error, never `CONNECT`.
+    `AT+CGACT=1,0` is `OK` and does nothing; `AT+CGACT=0[,<cid>...]` ends the guest's calls; `AT+CGDATA` is an
+    error. `AT+CGACT?` lists the active ones, `AT+CGDCONT?` gives an active context's address as
     `"<address>/<prefix length>"`, `AT+CGCONTRDP=<cid>` its gateway and DNS servers (space separated).
   - **Everything else** is standard 3GPP TS 27.007 / 27.005 / V.250 as the phone's modem implements it (SIM access
     and PIN, call control, DTMF, USSD, supplementary services, SMS sending, network selection, radio power).
@@ -64,11 +81,14 @@ holds it, the host has no mobile data.
 
 ## Attached / empty
 - **Empty:** the guest talks to a modem without a SIM card and without service: network queries answer "not
-  registered", SIM commands `+CME ERROR: 10`, dialing `NO CARRIER`, settings `OK` (Android: radio on, no SIM;
+  registered", SIM commands `+CME ERROR: 10`, dialing `+CME ERROR: 30`, `AT+CGSN=2` 15 zeros, settings `OK` (Android: radio on, no SIM;
   nothing retries).
 - **Attach:** the guest's connection is closed once, so its stack reconnects and initializes the modem itself
   (fresh on attach: no call, no data call of the guest's; the modem's own state, registration and SIM stay as
   they are).
+- **Asleep:** the channel stays open while the VM is suspended. An incoming call or SMS wakes the VM (`vm.wake`, reason `call`; data for it:
+  `network`), its lines wait in the channel. Not implemented: they wait until something else wakes the VM. Whether the modem wakes the
+  phone: the handle's `wake` ([hardware-handles.md §2c](../hardware-handles.md#2c-what-wakes-the-phone)).
 - **Release (any reason):** every call is hung up (`AT+CHUP`), the radio is switched on again (`AT+CFUN=1`: a guest
   may have turned it off), the guest's data calls end, the guest's connection is closed and the slot is empty.
   Packets in flight are lost; nothing the guest started completes.
@@ -76,7 +96,7 @@ holds it, the host has no mobile data.
 - The SIM's provisioning, the modem's power and its recovery, its SMS routing and its voice domain (circuit
   switched preferred: no IMS) are never the guest's.
 
-**History:** 1.0 (2026.1) initial.
+**History:** 1.0 (2026.1) initial. 1.1 (2026.1): how lines end, `AT+CGSN=2`, `RING` when a call ended, `+CMT: 0`, Android 17's radio HAL.
 
 **Implementation:** `mship-modem` (`crates/mship-devices/src/bin/modem`, `mship-modem.service`):
 - `main.rs`: the modem's QRTR TFTP service (`/lib/firmware/qcom/sdx55m`, `/var/lib/mothership/modem/readwrite`),

@@ -1,6 +1,6 @@
 [package]
 name = "mship-devices"
-description = "mothershipOS device services: the phone's battery, Bluetooth, cameras, fingerprint reader, GNSS receiver, modem, sensors, USB devices and Wi-Fi bands for VMs"
+description = "mothershipOS device services: the phone's battery, Bluetooth, cameras, fingerprint reader, GNSS receiver, modem, NFC reader, sensors, USB devices and Wi-Fi bands for VMs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -44,6 +44,10 @@ path = "src/bin/modem/main.rs"
 [[bin]]
 name = "mship-net"
 path = "src/bin/net.rs"
+
+[[bin]]
+name = "mship-nfc"
+path = "src/bin/nfc/main.rs"
 
 [[bin]]
 name = "mship-sensors"

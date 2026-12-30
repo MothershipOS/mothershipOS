@@ -15,6 +15,13 @@ plugged in later. The host keeps the USB controllers, the port's power and role,
     `devices/nio/docs/usb.md`), including the monitor's or dock's keyboard and mouse the Ubuntu desktop VM takes
     through this handle; the verified path uses dummy_hcd only.
   - Isochronous devices (webcams, USB audio) are untested through crosvm's passthrough.
+  - Attaching before the guest's xHCI driver runs: crosvm's `UsbPort::attach` (`devices/src/usb/xhci/usb_hub.rs`) takes
+    the port first and then sends the connect event; if that fails (no event ring yet), `connect_backend` returns an
+    error and the port stays taken by a device `crosvm usb list` doesn't have, so it can't be detached and each retry
+    takes another port. Our `host/gpu/patches/crosvm/0005-xhci-no-events-while-halted.patch` should avoid the failure (a
+    controller is halted from reset until the driver runs it, and a halted one sends no event), which is not tested. Until
+    it is, the handle has `needs_guest`: an Android VM gets `usb` at its first frame, one that shows nothing doesn't get
+    it by itself. Linux VMs get it at their start. If the failure remains: free the port in `connect_backend`.
   - The VM's crosvm control socket is created by the launcher, not allocated by a broker.
 - **Not implemented:** per-device assignment (one device to one VM, another to another): the whole group moves.
 
@@ -54,5 +61,5 @@ rescan, `crosvm usb attach/detach` on the VM's control socket (`<vm dir>/crosvm.
 the usbdevfs node as root, and crosvm gets the fd), `USBDEVFS_RESET` and `drivers_probe` to give devices
 back, control socket `/run/mothership/usb.sock` (`attach <vm>`, `detach <vm> [reason]`, `status`), the owner
 kept in `/run/mothership/usb-owner` and attachments recovered from `crosvm usb list` after a service
-restart. mothershipd group `usb` (lent while the VM runs). Android: the guest fstab lets vold mount
+restart. mothershipd group `usb` (lent while the VM runs, from its first frame). Android: the guest fstab lets vold mount
 USB disks (`pixelOS_16_VM/patches/device/google/cuttlefish/0001-fstab-vold-usb-disks.patch`).

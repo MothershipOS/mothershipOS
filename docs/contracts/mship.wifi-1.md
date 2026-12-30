@@ -14,12 +14,16 @@ stations on two channels, otherwise one `wifi:any`.
   (`Failed to add peer`, then RDDM), on the VM's AP and on another AP of the network alike. From a VM's first connect
   NetworkManager's device is disconnected (`nmcli device disconnect`, no autoconnect), again at each phone resume and
   whenever the host associates anyway (checked every 2 s); it reconnects once no VM has been
-  connected or connecting for 60 s. Across the phone's suspend: the bands are released before and attached after.
+  connected or connecting for 60 s. Across the phone's suspend: see [Asleep](#asleep).
   Scheduled scans (the guest driver runs them as host scans at the requested interval, and at once when bands come
   back): PixelOS rejoins while asleep after a phone resume (PNO; `MothershipWifiOverlay` sets
   `config_wifi_background_scan_support`). A BSS that doesn't answer
   (connect timeout) is skipped for 5 minutes and the same connect goes to the strongest other BSS of the SSID in the
   VM's bands; the guest sees only the final result (Android disables a network after a few failures).
+  On a WCN3990 (polaris): a VM's own station next to the phone's connected one, and its scans of each band. Joining a
+  network from a VM isn't tested there.
+- **State** (`state <vm> <band>`): `lent` until the guest's driver finished its hello, `ready` with the band's interface up,
+  `working` once a network heard in the band reached the guest since the attach, or it is connected there.
 - **Broken:** recovery from a firmware crash. The QCA6390 firmware can crash during a connection
   (`firmware crashed: MHI_CB_EE_RDDM` after `Failed to add peer` in the kernel log) and ath11k does not recover it;
   reloading `ath11k_pci` does not bring the firmware back (it stops after `qca6390 hw2.0`), only a reboot does. Until
@@ -31,7 +35,15 @@ stations on two channels, otherwise one `wifi:any`.
     PMF-optional to no PMF when the host wiphy lacks it (PMF-required networks fail).
   - No rfkill state: an unattached band is only disabled channels. The host's regulatory domain isn't forwarded
     (`regdom`); the guest uses its own permissive "99" domain.
-- **Not implemented:** WPA3-SAE (1.1).
+- **Works, off by default:** the bridge's part of [Asleep](#asleep). On nio, 6 of 6 TCP messages sent to PixelOS while the phone
+  slept woke both and were answered after 0.64 to 1.87 s. It is off on every phone, because 1 of 44 suspends with the radio on
+  lost Wi-Fi until a recovery that isn't proven. On: `"asleep": "on"` in `/etc/mothership/wifi-bridge.json`, or `wake.network: true`
+  in the port's `device.json`. Off, a VM loses its connection when the phone sleeps, and messages wait until something else wakes it.
+- **Not verified:** the bridge's part of Asleep on polaris (there the host's own station, armed by hand, wakes the phone: its [wifi.md](../../devices/polaris/docs/wifi.md)); a silent TCP connection over 15 minutes; group rekey during a suspend.
+- **Not implemented:**
+  - Asleep: looking for a network while the phone is suspended. A VM that lost its connection sleeps on without Wi-Fi until
+    something else wakes the phone.
+  - WPA3-SAE (1.1).
 
 ## Guest view
 - **Data:** one virtio-net device (the platform says which) carries the band interface's Ethernet II frames
@@ -71,10 +83,48 @@ signal_mbm, ies}}, `disconnected` {reason, locally_generated}, `cqm` {rssi_event
 `attached` {bands}, `detached` {reason}.
 
 ## Host rules
-- Frequencies outside the attached bands are rejected (`-EINVAL`); results are filtered to them.
-- No AP, monitor, mesh or P2P. The guest can't change the regulatory domain (it receives `regdom`), the MAC
-  address or transmit power.
+- Frequencies outside the attached bands are rejected (`-EINVAL`), in a scan's list too; results are filtered to
+  them. A `connect` always goes to a frequency of the attached bands: a `bssid` that wasn't heard there and comes
+  without a `freq` is rejected (`-EINVAL`), a network that wasn't heard there without either is `-ENOENT`; hints
+  outside them are ignored.
+- The station's MAC is never the phone's own or another VM's (`-EADDRINUSE`).
+- No AP, monitor, mesh or P2P. The guest can't change the regulatory domain (it receives `regdom`) or
+  transmit power.
 - Scans may be coalesced or rate-limited. A scan result older than the last attach is never delivered.
+
+## Asleep
+What a VM and the bridge do while the VM is suspended ([mship.power](mship.power-1.md#sleep-of-a-vm-that-decides-itself)). No new
+message: guest drivers of every 1.x minor can be on the other side.
+
+**The guest** keeps its association: its driver doesn't disconnect for a suspend. It sends nothing while asleep, and reads what
+waited for it after its resume.
+
+**The bridge:**
+- Keeps the band attached and the station associated, keys and power save included. A suspend of the VM, or of the phone, is no release:
+  no `disconnected`, no `detached`. Only what really happened on the air (deauthenticated, out of range, the band taken away) is sent;
+  it waits in the channel until the guest runs.
+- Wakes the VM that holds the band, and no other, with `vm.wake {"vm": NAME, "reason": "network"}` to mothershipd, on:
+
+  | Wakes | Doesn't |
+  |---|---|
+  | a frame for the station's own address (IPv4, IPv6, EAPOL) | broadcast and multicast (ARP for others, mDNS, SSDP, router advertisements) |
+  | ARP or neighbour solicitation for the station's own IP address, if nobody answers it for the station | the same if the host or the firmware answers it |
+  | the connection's end (`disconnected`): the guest has to look for a network | scan results, beacons, a new channel of the same network |
+
+- One wake per sleep: `vm.wake` for a VM that runs is harmless, but it isn't sent per frame.
+- Asks again if the VM falls asleep with a frame still waiting. A `vm.wake` up to 2 s before the VM's suspend counts for that suspend
+  (mothershipd resumes it at once), so the bridge need not know the exact moment.
+- Queue: the frame that wakes is delivered. Of what arrives while the VM is asleep, at most 64 frames wait, none older than 10 s; the oldest is
+  dropped first, but never the one that woke. TCP and the senders repeat what is lost.
+
+**Who wakes the phone:** its Wi-Fi chip has to raise an interrupt for such a frame while the phone is suspended. The port says in its
+`device.json` whether it does: `wake.network` ([ports.md](../ports.md)); the handle shows it as `wake`
+([hardware-handles.md §2c](../hardware-handles.md#2c-what-wakes-the-phone)). Only then does the bridge keep the radio on in a suspend, unless `"asleep"` in
+`/etc/mothership/wifi-bridge.json` (`"on"` or `"off"`) says otherwise. Without it a frame waits at the access point until something else wakes the
+phone.
+
+**How long the guest stays awake:** until its driver has had no frame for 0.3 s and nobody in it holds a wakelock (Android's network stack and
+apps take theirs when the data reaches them).
 
 ## Negotiation
 `hello` from the guest: `{"op": "hello", "contract": "mship.wifi", "versions": ["1.0"]}`. Host answer:

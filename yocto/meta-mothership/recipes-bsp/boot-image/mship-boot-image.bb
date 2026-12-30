@@ -34,6 +34,7 @@ python () {
     else:
         uris.append("file://boot.its")
     d.setVar('SRC_URI', ' '.join(uris))
+    d.setVar('BOOT_STAMP', port_stamp(d, 'boot'))
 }
 # what the board DTS /include/s (the port's layer names them)
 PORT_BOOT_INCLUDES ?= ""
@@ -41,7 +42,7 @@ PORT_BOOT_INCLUDES ?= ""
 B = "${WORKDIR}/build"
 do_compile[cleandirs] = "${B} ${B}/root ${B}/fit"
 python do_compile() {
-    import gzip, hashlib, re, shutil, subprocess, tarfile
+    import gzip, hashlib, json, re, shutil, subprocess, tarfile
     b, u, port = d.getVar('B'), d.getVar('UNPACKDIR'), d.getVar('PORT_DIR')
     stage, deploy = d.getVar('STAGING_DIR_HOST'), d.getVar('DEPLOY_DIR_IMAGE')
     boot, root, el2 = port_json(d)['boot'], b + '/root', d.getVar('MSHIP_BOOT') == 'el2'
@@ -118,6 +119,9 @@ python do_compile() {
             f.write(initramfs)
         subprocess.check_call(['mkimage', '-q', '-f', 'boot.its', out], cwd=fit)
     mothership.bootimage.check_size(out, int(boot['max_size']))
+    # for `mship-dev deploy`: which kernel this is (the phone says its own in /proc/version)
+    with open(out, 'rb') as f, open(out + '.json', 'w') as o:
+        json.dump({'machine': d.getVar('MACHINE'), 'sha256': hashlib.file_digest(f, 'sha256').hexdigest(), 'stamp': d.getVar('BOOT_STAMP')}, o)
 }
 do_install[noexec] = "1"
 do_deploy() {

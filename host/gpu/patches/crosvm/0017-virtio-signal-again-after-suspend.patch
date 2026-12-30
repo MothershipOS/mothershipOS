@@ -1,0 +1,116 @@
+virtio: what a device signals while the guest is suspended must not be lost. The guest's kernel switches its ITS off
+before PSCI SYSTEM_SUSPEND, and KVM drops MSIs to an ITS that is off. Our devices keep their state (no_soft_reset) and
+go on working: a packet or a vsock connection that came in during the sleep raised an interrupt that never arrived, and
+with VIRTIO_RING_F_EVENT_IDX the queue never raised another. On nio: no vsock connection into PixelOS any more, until it
+was restarted. Now every queue in use, and the configuration, signals again when the guest puts the device back to D0.
+
+vhost: a mask change of the config or event queue vector was taken for queue 0's, whose interrupts then went there.
+
+diff --git a/devices/src/virtio/vhost/worker.rs b/devices/src/virtio/vhost/worker.rs
+index f270444..dfb43fe 100644
+--- a/devices/src/virtio/vhost/worker.rs
++++ b/devices/src/virtio/vhost/worker.rs
+@@ -203,14 +203,18 @@ impl<T: Vhost> Worker<T> {
+                     }
+                     Token::ControlNotify => match self.server_tube.recv() {
+                         Ok(VhostDevRequest::MsixEntryChanged(index)) => {
+-                            let mut qindex = 0;
+-                            for (&queue_index, queue) in self.queues.iter() {
+-                                if queue.vector() == index as u16 {
+-                                    qindex = queue_index;
+-                                    break;
+-                                }
+-                            }
+-                            let response = match self.set_vring_call_for_entry(qindex, index) {
++                            // mothershipOS: the config and event queue vectors belong to no queue here.
++                            // They were taken for queue 0's, whose interrupts then went to them.
++                            let queue = self
++                                .queues
++                                .iter()
++                                .find(|(_, queue)| queue.vector() as usize == index)
++                                .map(|(&queue_index, _)| queue_index);
++                            let set = match queue {
++                                Some(q) => self.set_vring_call_for_entry(q, index),
++                                None => Ok(()),
++                            };
++                            let response = match set {
+                                 Ok(()) => VhostDevResponse::Ok,
+                                 Err(e) => {
+                                     error!(
+diff --git a/devices/src/virtio/virtio_pci_device.rs b/devices/src/virtio/virtio_pci_device.rs
+index 1fd6a95..0541040 100644
+--- a/devices/src/virtio/virtio_pci_device.rs
++++ b/devices/src/virtio/virtio_pci_device.rs
+@@ -58,7 +58,6 @@ use self::virtio_pci_common_config::VirtioPciCommonConfig;
+ use super::*;
+ #[cfg(target_arch = "x86_64")]
+ use crate::acpi::PmWakeupEvent;
+-#[cfg(target_arch = "x86_64")]
+ use crate::pci::pm::PciDevicePower;
+ use crate::pci::pm::PciPmCap;
+ use crate::pci::pm::PmConfig;
+@@ -718,8 +717,27 @@ impl VirtioPciDevice {
+         }
+     }
+ 
++    /// mothershipOS: the guest woke the device (D3 -> D0, in its resume). While it was suspended its interrupt
++    /// controller took no MSIs: a GICv3 ITS is switched off before the guest sleeps, and KVM drops what is sent to it.
++    /// The devices went on working all the same (`no_soft_reset`), and with VIRTIO_RING_F_EVENT_IDX a queue whose
++    /// interrupt was lost never sends another one. So all of them are sent again; one too many does no harm.
+     #[cfg(not(target_arch = "x86_64"))]
+-    fn handle_pm_status_change(&mut self, _status: &PmStatusChange) {}
++    fn handle_pm_status_change(&mut self, status: &PmStatusChange) {
++        if status.to == PciDevicePower::D0 {
++            if let Some(interrupt) = &self.interrupt {
++                signal_all(interrupt, &self.queues);
++            }
++        }
++    }
++}
++
++/// The interrupt of every queue in use, and that of a changed configuration.
++#[cfg(any(test, not(target_arch = "x86_64")))]
++fn signal_all(interrupt: &Interrupt, queues: &[QueueConfig]) {
++    for queue in queues.iter().filter(|queue| queue.ready()) {
++        interrupt.signal_used_queue(queue.vector());
++    }
++    interrupt.signal_config_changed();
+ }
+ 
+ impl PciDevice for VirtioPciDevice {
+@@ -1546,6 +1564,35 @@ impl SharedMemoryMapper for VmRequester {
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::*;
++
++    // a guest's interrupt controller loses what comes while it is suspended: every queue in use has to signal again
++    #[test]
++    fn signals_every_queue_in_use_again() {
++        let (_irqchip, tube) = Tube::pair().unwrap();
++        let msix = Arc::new(Mutex::new(MsixConfig::new(4, tube, 0, "test".to_owned())));
++        msix.lock().write_msix_capability(2, &0x8000u16.to_le_bytes()); // enabled, every vector still masked
++        let interrupt = Interrupt::new(
++            IrqLevelEvent::new().unwrap(),
++            Some(msix.clone()),
++            0,
++            #[cfg(target_arch = "x86_64")]
++            None,
++        );
++        let queues: Vec<QueueConfig> = [(1, true), (2, false), (3, true)]
++            .into_iter()
++            .map(|(vector, ready)| {
++                let mut queue = QueueConfig::new(4, 0);
++                queue.set_vector(vector);
++                queue.set_ready(ready);
++                queue
++            })
++            .collect();
++        signal_all(&interrupt, &queues);
++        let mut pending = [0u8; 8];
++        msix.lock().read_pba_entries(0, &mut pending);
++        assert_eq!(pending[0], 0b1011);
++    }
+ 
+     #[cfg(feature = "pci-hotplug")]
+     #[test]

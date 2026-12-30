@@ -14,8 +14,11 @@ mod guest_side;
 enum Fault {
     #[default]
     None,
-    /// what wifi.rs r_scan does: channels outside the band are dropped from the list, then "none named" scans all
+    /// channels outside the band are dropped from the list, then "none named" scans all
     ScansAnyway,
+    /// a join without a channel goes to the kernel
+    JoinsAnyway,
+    TakesAnyMac,
     WrongChannels,
     HearsOthers,
     HearsNothing,
@@ -41,6 +44,7 @@ struct Bridge {
 }
 
 const FIVE: [u32; 2] = [5180, 5200];
+const HOST: [u8; 6] = [2, 0, 0, 0, 0, 9];
 const AP: [u8; 6] = [0xaa, 0xbb, 0xcc, 0, 0, 1];
 
 fn list(f: &[u32]) -> Vec<u8> {
@@ -86,6 +90,9 @@ impl Bridge {
                 self.send(64, id, &status(0));
                 self.scanned = true;
             }
+            CONNECT if self.fault != Fault::JoinsAnyway || body.len() > 32 => self.send(64, id, &status(-libc::EINVAL)),
+            CONNECT => self.send(64, id, &status(0)),
+            SET_MAC if body[4..10] == HOST && self.fault != Fault::TakesAnyMac => self.send(64, id, &status(-libc::EADDRINUSE)),
             SET_MAC if body[4] & 2 == 0 => self.send(64, id, &status(-libc::EINVAL)),
             SET_MAC => {
                 self.mac = body[4..10].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
@@ -222,6 +229,9 @@ impl Radio for FakeRadio {
         let on = b.attached && b.fault != Fault::NotWired || b.fault == Fault::StaysWired;
         Wiring { tap_up: on, iface_up: on, tap_to_iface: on, iface_to_tap: on, redirected: b.redirected }
     }
+    fn own_mac(&mut self) -> String {
+        "02:00:00:00:00:09".into()
+    }
     fn mac(&mut self, _: &str) -> String {
         self.0.lock().unwrap().mac.clone()
     }
@@ -280,6 +290,8 @@ fn frames_case() {
 fn limits_case() {
     green(limits);
     red(limits, Fault::ScansAnyway, "should be refused (-22); status 0");
+    red(limits, Fault::JoinsAnyway, "on an unknown channel");
+    red(limits, Fault::TakesAnyMac, "the phone's own MAC");
 }
 
 #[test]
@@ -304,6 +316,9 @@ fn what_the_radio_can_do() {
     let (two, one) = (radio::combinations(two), radio::combinations(one));
     assert_eq!(two, [Combination { stations: 2, channels: 2 }, Combination { stations: 2, channels: 1 }]);
     assert_eq!(one, [Combination { stations: 2, channels: 1 }, Combination { stations: 1, channels: 1 }]);
+    // iw leaves a line empty between two combinations (the nio's QCA6390)
+    let apart = "\tvalid interface combinations:\n\t\t * #{ managed } <= 2, #{ AP, P2P-client, P2P-GO } <= 16, #{ P2P-device } <= 1,\n\t\t   total <= 16, #channels <= 1, STA/AP BI must match\n\n\t\t * #{ managed } <= 2, #{ AP, P2P-client, P2P-GO } <= 16, #{ P2P-device } <= 1,\n\t\t   total <= 4, #channels <= 2, STA/AP BI must match\n\tHT Capability overrides:\n\t\t * MCS: ff\n";
+    assert_eq!(radio::combinations(apart), [Combination { stations: 2, channels: 1 }, Combination { stations: 2, channels: 2 }]);
     let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
     let have = [("2g", [2412].into()), ("5g", [5180].into())].into();
     assert!(handles_verdict(&ids(&["wifi:2g", "wifi:5g"]), &two, &have).is_ok());
