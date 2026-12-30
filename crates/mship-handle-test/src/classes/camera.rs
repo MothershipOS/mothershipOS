@@ -244,6 +244,11 @@ fn rate(frames: &[Value]) -> f64 {
     (frames.len() - 1) as f64 * 1000.0 / (num(last, "ts") - num(first, "ts"))
 }
 
+/// The rate is further off than allowed (or not known).
+fn off(rate: f64, fps: f64) -> bool {
+    !((rate / fps - 1.0).abs() <= RATE)
+}
+
 /// The frames are a running camera's: Ok(what they show), Err(what is wrong).
 fn live(frames: &[Value], fps: f64) -> Result<String, String> {
     if frames.len() < 4 {
@@ -269,10 +274,12 @@ fn live(frames: &[Value], fps: f64) -> Result<String, String> {
     let skews: Vec<i64> = frames.iter().filter_map(|f| f["skew"].as_i64()).collect();
     let bent: Vec<i64> = skews.iter().copied().filter(|s| s.abs() > 1).collect();
     if bent.len() * 2 > skews.len() {
-        // the figures decide between a stride and a slanted pattern in a dark sensor's noise
         let luma = frames.iter().map(|f| num(f, "mean")).sum::<f64>() / frames.len() as f64;
-        return Err(format!("the picture leans: each line is shifted by {} pixels against the one before (a wrong stride{}; luma {luma:.0}, shifts {skews:?})", bent[bent.len() / 2],
-            if luma < DARK { ", or, as it is dark, a pattern in the sensor's noise: repeat it in the light" } else { "" }));
+        // a wrong stride shifts every frame's lines alike; noise alone gives no shift at all (the guest's skew())
+        let same = bent.iter().map(|b| bent.iter().filter(|o| *o == b).count()).max().unwrap_or(0);
+        let why = if same * 2 > bent.len() { format!("each line is shifted by {} pixels against the one before (a wrong stride", bent[bent.len() / 2]) }
+            else { "its lines are shifted differently in every frame (no wrong stride: the pixels' bytes are out of step, some were lost or added".to_string() };
+        return Err(format!("the picture leans: {why}; luma {luma:.0}, shifts {skews:?})"));
     }
     let mut gaps: Vec<f64> = frames.windows(2).map(|w| (num(&w[1], "ts") - num(&w[0], "ts")) / (num(&w[1], "seq") - num(&w[0], "seq")).max(1.0)).collect();
     gaps.sort_by(f64::total_cmp);
@@ -280,7 +287,7 @@ fn live(frames: &[Value], fps: f64) -> Result<String, String> {
     if gaps[0] <= 0.0 || !rate.is_finite() {
         return Err("the frames' times don't move forward".into());
     }
-    if (rate / fps - 1.0).abs() > RATE {
+    if off(rate, fps) {
         return Err(format!("expected {fps:.0} frames a second, measured {rate:.1}"));
     }
     let mean = frames.iter().map(|f| num(f, "mean")).sum::<f64>() / frames.len() as f64;
@@ -366,7 +373,7 @@ fn check(c: &mut dyn Ctx, r: &mut dyn Rig, vm_cam: &Value, name: &str, want: (u6
     // the service leaves whole frames out to keep the rate: over a dozen frames one more or less, and the first ones'
     // uneven start, are most of the allowed 15 %. Off there: counted over many frames, with the same limit
     let short = rate(&frames[2.min(frames.len() - 1)..]);
-    if short.is_finite() && short > 0.0 && (short / want.2 - 1.0).abs() > RATE {
+    if short.is_finite() && short > 0.0 && off(short, want.2) {
         let (_, more, _, now) = shoot(c, r, a.clone(), EXPOSED).map_err(named)?;
         (frames, st) = (more, now);
     }
@@ -541,6 +548,14 @@ fn playing(c: &mut dyn Ctx, r: &mut dyn Rig) -> Outcome {
             }
             if got.len() <= 12 {
                 return Err(fail(format!("{turn}: {} frames in 3 s for a stream that was already open", got.len()), format!("{SOURCE} control() attach, reconcile()")));
+            }
+            // a dozen frames with their uneven start don't tell the rate (see check()): off there, counted over many
+            for _ in 0..100 {
+                if !off(rate(&got[2..]), fps) || got.len() > EXPOSED {
+                    break;
+                }
+                r.sleep(100);
+                got = since(c, n)?;
             }
             live(&got[2..], fps).map_err(|e| fail(format!("{turn}: {e}"), look.clone()))?;
             lend(c, false)?;

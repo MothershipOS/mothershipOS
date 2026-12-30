@@ -175,9 +175,10 @@ tick (a file whose process is gone is ignored), adds its own handles (display, s
 internet, the external display, the GPU), groups them, and publishes the result on the `handles` topic
 (`handles.list`; `mship handles`). Handover and a VM's page › Hardware work from it: there is no list of hardware in
 mothershipOS's code. A new device service shows up in the UI, assignable or shared as its descriptors say, without
-a change anywhere else. When a service appears, or its file shows a new pid (a restart), mothershipd lends its groups
-(again) to the running VMs they are assigned to (`display`/`buttons` only to the shown VM); a group whose service is
-gone is held by nobody until the service is back.
+a change anywhere else. When a service's file shows a new pid (a restart), mothershipd lends its groups again to the
+running VMs that have them, whether assigned or given by name (`mship handover give`). When a service appears, its groups
+go to the running VM that had them when it went away, else to the one they are assigned to (`display`/`buttons` only to
+the shown VM); a group whose service is gone is held by nobody until the service is back.
 
 Handles on the nio:
 

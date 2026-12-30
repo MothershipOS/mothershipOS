@@ -17,7 +17,11 @@ enum Fault {
     Grey,
     Frozen,
     Leans,
+    /// each frame's lines are shifted by another amount
+    OutOfStep,
     HalfRate,
+    /// the first dozen frames come faster, then the rate is right
+    QuickStart,
     WrongCamera,
     StaysOn,
     SwappedColours,
@@ -80,7 +84,7 @@ impl World {
         let (min, max) = if dark { (floor, floor) } else if self.fault == Grey { (90, 90) } else { (20, 230) };
         let rgb = if xr && self.fault == SwappedColours { [60.0, 90.0, 120.0] } else { [120.0, 90.0, 60.0] };
         let mut v = json!({"seq": n, "ts": t, "bytes": 1000, "min": min, "max": max, "mean": if dark { floor } else { 90 }, "rgb": rgb,
-            "hash": if self.fault == Frozen || dark { 0 } else { n }, "after_ms": (t as u64).saturating_sub(s.start), "skew": if self.fault == Leans { -8 } else { 0 }});
+            "hash": if self.fault == Frozen || dark { 0 } else { n }, "after_ms": (t as u64).saturating_sub(s.start), "skew": match self.fault { Leans => -8, OutOfStep => [12, -4, 0, 20, -28][n % 5], _ => 0 }});
         if !xr {
             v["u"] = json!(128.0);
             v["v"] = json!(128.0);
@@ -105,7 +109,7 @@ impl World {
             let mut t = (*a).max(s.start) as f64 + 400.0;
             while t < until {
                 out.push(self.frame(s, t, false, out.len()));
-                t += step;
+                t += if self.fault == QuickStart && out.len() < 12 { step * 0.8 } else { step };
             }
             if b.is_some_and(|b| b > s.start && b < end) && self.fault != NoBlack && t < end as f64 {
                 for _ in 0..if self.fault == ManyBlack { 5 } else { 1 } {
@@ -229,7 +233,7 @@ fn red(case: Run, faults: &[(Fault, &str)]) {
     }
 }
 
-const PICTURES: &[(Fault, &str)] = &[(NoFrames, "no frame came"), (Black, "black"), (Grey, "even colour"), (Frozen, "frozen"), (Leans, "stride"),
+const PICTURES: &[(Fault, &str)] = &[(NoFrames, "no frame came"), (Black, "black"), (Grey, "even colour"), (Frozen, "frozen"), (Leans, "(a wrong stride"), (OutOfStep, "out of step"),
     (HalfRate, "frames a second"), (WrongCamera, "the host runs"), (StaysOn, "still runs")];
 
 #[test]
@@ -271,7 +275,8 @@ fn focus_state() {
 #[test]
 fn handovers() {
     red(playing, &[(NoBlack, "last picture"), (ManyBlack, "5 black"), (GoesOn, "more pictures"), (AlwaysOpen, "without the handle"), (NotRunning, "already open"),
-                   (StreamEnds, "ended by itself"), (KeepsLent, "still lends")]);
+                   (StreamEnds, "ended by itself"), (KeepsLent, "still lends"), (HalfRate, "frames a second"), (Leans, "stride")]);
+    assert!(matches!(run_in(World::new(QuickStart), playing), Outcome::Pass { .. }));
 }
 
 #[test]

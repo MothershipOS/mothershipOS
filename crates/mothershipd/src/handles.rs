@@ -92,8 +92,15 @@ fn groups(handles: &[HandleInfo]) -> Vec<GroupInfo> {
 impl Registry {
     #[cfg(test)]
     pub fn of(handles: Vec<Handle>) -> Self {
+        let r = Self::default();
+        r.set(handles);
+        r
+    }
+
+    #[cfg(test)]
+    pub fn set(&self, handles: Vec<Handle>) {
         let handles: Vec<HandleInfo> = handles.into_iter().map(|h| HandleInfo { service: "test".into(), handle: h }).collect();
-        Self { list: Mutex::new(HandleList { groups: groups(&handles), handles }), pids: Mutex::default() }
+        *self.list.lock().unwrap() = HandleList { groups: groups(&handles), handles };
     }
 
     /// Read the published handles again.

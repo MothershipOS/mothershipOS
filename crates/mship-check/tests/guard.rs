@@ -74,7 +74,7 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/dev/urandom", "always there"),
     ("/var/lib/mothership/installed", "made by the first install; each VM's record is checked (vm.<id>.install)"),
     ("/var/lib/mothership/removing", "made by the first removal of a VM"),
-    ("/dev/stdout", "always there"),
+    ("/dev/fd/3", "a descriptor of the program itself (/proc/self/fd), always there"),
     ("/dev/vda1", "the VM's, not the phone's"),
     ("/dev/hvc19", "the VM's, not the phone's"),
     ("/mnt/vendor/persist/sensors/", "names in the sensor DSP's own file list, served from /var/lib/mothership/sensors"),

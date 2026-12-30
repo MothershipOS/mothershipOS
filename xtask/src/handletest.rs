@@ -71,6 +71,8 @@ pub fn package() -> Result<()> {
     let kernel = std::env::var_os("MSHIP_TEST_KERNEL").map(PathBuf::from)
         .unwrap_or_else(|| target_dir().join("test-kernel/Image"));
     ensure!(kernel.is_file(), "{}: no kernel for the test VM (crates/mship-handle-test/vm/kernel/build.sh ../ubuntu_26.04_desktop_VM target/test-kernel, or MSHIP_TEST_KERNEL)", kernel.display());
+    // the kernel's name for the clock chip's driver; without it every alarm case fails as if the phone were at fault
+    ensure!(std::fs::read(&kernel)?.windows(9).any(|w| w == b"rtc-pl031"), "{}: a kernel without the VM's clock (rtc-pl031), made before build.sh had it: build it again", kernel.display());
     // static, both: the guest is alone in its initramfs, and the tests don't depend on what the phone's images have. Other
     // flags, so a target directory of its own
     let bin = match std::env::var_os("MSHIP_TEST_BIN") {

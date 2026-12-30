@@ -751,6 +751,15 @@ struct RawSensor {
     subdev: Option<PathBuf>,
 }
 
+/// `cam` with a camera's raw frames on its stdout and nothing else there. It prints a line for every frame on its own
+/// stdout; in between the frames, each line would shift all that follow (RAW10 then comes apart: every fourth pixel is
+/// another's low bits). So the frames have a descriptor of their own.
+fn raw_frames(cam: &str, id: &str) -> Command {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r#"exec 3>&1 >/dev/null; exec "$0" -c "$1" --capture -s role=raw --file=/dev/fd/3"#, cam, id]);
+    cmd
+}
+
 /// Exposure control for a raw camera: mean brightness towards a target with the sensor's exposure, then gain.
 struct RawAe {
     subdev: Option<File>,
@@ -1029,9 +1038,7 @@ impl Service {
             let Some(src_nr) = self.lent.as_ref().and_then(|vm| self.vms.get(vm)).and_then(|n| n.get(i)).map(|n| n.src_nr) else { continue };
             let mut cmd = if c.raw.is_some() {
                 // raw mono frames (no software ISP for them), unpacked here
-                let mut cmd = Command::new("cam");
-                cmd.args(["-c", &c.id, "--capture", "-s", "role=raw", "--file=/dev/stdout"]);
-                cmd
+                raw_frames("cam", &c.id)
             } else {
                 // the software ISP's buffers queued on the source node as they are (dma-bufs)
                 let caps = format!("video/x-raw,width={},height={},framerate={}/1,format=BGRx,pixel-aspect-ratio=1/1", mode.width, mode.height, mode.fps);
@@ -1387,6 +1394,20 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_cameras_frames_come_without_cams_text() {
+        use std::os::unix::fs::PermissionsExt;
+        // as cam does: text on stdout, each frame appended to the file, which it opens anew
+        let cam = std::env::temp_dir().join(format!("mship-cam-{}", std::process::id()));
+        std::fs::write(&cam, "#!/bin/sh\nfor a; do case $a in --file=*) f=${a#--file=};; esac; done\necho \"Using camera $2\"\n\
+                              for i in 1 2 3; do printf 'FRAME' >> $f; echo \"$i (30.00 fps) seq: $i\"; done\n").unwrap();
+        std::fs::set_permissions(&cam, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = raw_frames(cam.to_str().unwrap(), "/base/soc@0/a camera").output();
+        std::fs::remove_file(&cam).unwrap();
+        let out = out.unwrap();
+        assert_eq!((String::from_utf8_lossy(&out.stdout).as_ref(), String::from_utf8_lossy(&out.stderr).as_ref()), ("FRAMEFRAMEFRAME", ""));
+    }
 
     #[test]
     fn ioctl_numbers() {

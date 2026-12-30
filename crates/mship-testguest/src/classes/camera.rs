@@ -539,6 +539,30 @@ mod tests {
         assert_eq!(figures(&f, &b)["skew"], Value::Null);
     }
 
+    /// A dark room: the lean of a dim picture under noise shows, noise alone doesn't lean.
+    #[test]
+    fn a_dim_picture_leans_only_when_it_is_leaned() {
+        let (w, h) = (1600, 1200);
+        for (light, leans) in [(14, true), (0, false)] {
+            for lean in [0usize, 4, 8, 37] {
+                let f = Format { width: w, height: h, fourcc: "NV12".into(), stride: w, size: 0, chroma: w * h };
+                let mut b = vec![128u8; w * h * 3 / 2];
+                let mut noise = 0x2545_f491_4f6c_dd1du64;
+                for y in 0..h {
+                    for x in 0..w {
+                        noise ^= noise << 13;
+                        noise ^= noise >> 7;
+                        noise ^= noise << 17;
+                        let at = (x + y * lean) % w;
+                        b[y * w + x] = 17 + if (at * 9 / w + y * 3 / h) % 2 == 0 { light } else { 0 } + ((noise >> 32) % 4) as u8;
+                    }
+                }
+                let want = if leans { json!(-(lean as i32)) } else { Value::Null };
+                assert_eq!(figures(&f, &b)["skew"], want, "light {light}, leaned by {lean}");
+            }
+        }
+    }
+
     #[test]
     fn the_copied_lines_are_enough() {
         for (w, h, cc, stride, scanlines) in [(640, 480, "NV12", 704, 32), (1280, 720, "XR24", 5120, 1), (3968, 2980, "NV12", 3968, 1), (320, 50, "NV12", 320, 1)] {

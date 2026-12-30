@@ -119,6 +119,8 @@ struct Inner {
     /// a lend that failed: group -> (VM name, why); until it succeeds, or the VM stops
     refused: BTreeMap<String, (String, String)>,
     lent_at: BTreeMap<String, Instant>,
+    /// groups whose service went away while a VM (dir) had them: they go back to it with the service
+    away: BTreeMap<String, String>,
     /// the VMs (dirs) whose guest is up: groups that need its driver may go to them
     up: BTreeSet<String>,
     /// what the service of a lent group said last
@@ -195,7 +197,7 @@ impl Handover {
                 }
             }
         }
-        let inner = Inner { st, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), up: BTreeSet::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
+        let inner = Inner { st, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), away: BTreeMap::new(), up: BTreeSet::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
         Self { inner: Mutex::new(inner), looked: Default::default(), reg, publish: Box::new(publish), env }
     }
 
@@ -215,38 +217,49 @@ impl Handover {
         self.all().into_iter().map(|g| { let o = a.get(&g).cloned().unwrap_or_else(|| "host".into()); (g, o) }).collect()
     }
 
-    /// The registry changed or device services (re)started: hardware is hot-plugged. Every group assigned to a
-    /// running VM is lent now if it may be (screen groups only to the shown VM): one whose service just appeared, and
-    /// again one whose service restarted (the new process doesn't know it was lent).
+    /// The registry changed or device services (re)started: hardware is hot-plugged. A group a running VM has stays with
+    /// it, assigned or given by name, and is lent to it again when its service restarted (the new process doesn't know it
+    /// was lent). One nobody has goes to the VM that had it when its service went away, else to the running VM it is
+    /// assigned to, if it may be lent now (screen groups only to the shown VM).
     pub fn handles_changed(&self, started: &[String]) {
         let mut i = self.inner.lock().unwrap();
         let all = self.all();
         for g in &all {
             i.st.entry(g.clone()).or_insert_with(|| "host".into());
         }
-        // a group whose service went away is held by nobody (it comes back to its assigned VM with the service)
-        for (g, h) in i.st.iter_mut() {
+        // a group whose service went away is held by nobody until the service is back
+        let Inner { st, away, .. } = &mut *i;
+        for (g, h) in st.iter_mut() {
             if !all.contains(g) && *h != "host" {
                 println!("handover: {g} unplugged from {} (its service is gone)", base(h));
-                *h = "host".into();
+                away.insert(g.clone(), std::mem::replace(h, "host".into()));
             }
         }
         let shown = holder(&i, "display");
         let mut lend: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let runs = |d: &str| (self.env.running)(Path::new(d));
         for (g, owner) in self.assoc() {
-            if owner == "host" {
+            let had = i.away.remove(&g).filter(|d| runs(d));
+            let has = holder(&i, &g);
+            if has != "host" && runs(&has) {
+                if self.reg.services(&g).iter().any(|s| started.contains(s)) {
+                    lend.entry(has).or_default().push(g);
+                }
                 continue;
             }
-            let d = self.env.vms.join(&owner);
-            let d = d.canonicalize().unwrap_or(d).to_string_lossy().into_owned();
+            let d = match had {
+                Some(d) => d,
+                None if owner == "host" => continue,
+                None => {
+                    let d = self.env.vms.join(&owner);
+                    d.canonicalize().unwrap_or(d).to_string_lossy().into_owned()
+                }
+            };
             let Some(group) = self.reg.group(&g) else { continue };
-            if !(self.env.running)(Path::new(&d)) || (group.lend == Lend::WhileShown && shown != d) || (group.needs_guest && !i.up.contains(&d)) {
+            if !runs(&d) || (group.lend == Lend::WhileShown && shown != d) || (group.needs_guest && !i.up.contains(&d)) {
                 continue;
             }
-            let restarted = self.reg.services(&g).iter().any(|s| started.contains(s));
-            if holder(&i, &g) != d || restarted {
-                lend.entry(d).or_default().push(g);
-            }
+            lend.entry(d).or_default().push(g);
         }
         for (d, groups) in lend {
             println!("handover: hot-plugging {} into {}", groups.join(", "), base(&d));
@@ -437,6 +450,7 @@ impl Handover {
     // ------------------------------------------------ transitions
     fn take_locked(&self, i: &mut Inner, items: &[&str]) -> BTreeMap<String, String> {
         let prev = holder(i, "display");
+        i.away.retain(|g, _| !items.contains(&g.as_str()));
         let items: Vec<&str> = items.iter().copied().filter(|it| holder(i, it) != "host").collect();
         for item in &items {
             let holder = holder(i, item);
@@ -639,6 +653,7 @@ impl Handover {
         let mut i = self.inner.lock().unwrap();
         i.refused.retain(|_, (v, _)| *v != base(&d)); // its next start tries again
         i.up.remove(&d);
+        i.away.retain(|_, o| *o != d);
         let held: Vec<String> = i.st.iter().filter(|(_, o)| **o == d).map(|(k, _)| k.clone()).collect();
         if held.is_empty() {
             return i.st.clone();
@@ -685,6 +700,8 @@ impl Handover {
     /// Everything (or the named groups) back to mothershipOS.
     pub fn take_named(&self, items: &[String]) -> BTreeMap<String, String> {
         let all = self.all();
+        // also what a VM would get back when its service returns
+        self.inner.lock().unwrap().away.retain(|g, _| !items.is_empty() && !items.contains(g));
         let items: Vec<&str> = all.iter().map(String::as_str).filter(|g| items.is_empty() || items.iter().any(|x| x == g)).collect();
         self.take(&items)
     }
@@ -715,6 +732,7 @@ impl Handover {
     pub fn tick(&self) {
         let mut i = self.inner.lock().unwrap();
         i.up.retain(|d| (self.env.running)(Path::new(d)));
+        i.away.retain(|_, d| (self.env.running)(Path::new(d)));
         let running_groups: Vec<String> = self.reg.groups().into_iter().filter(|g| g.lend == Lend::WhileRunning).map(|g| g.name).collect();
         let gone: Vec<&str> = running_groups
             .iter()
@@ -927,6 +945,57 @@ mod lending_tests {
             h.give_when(&vm, when);
             assert_eq!(attaches(&asked), ["camera", "gnss", "usb", "wifi"]);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_restarted_service_lends_again_to_who_has_it() {
+        let (h, asked, _, dir) = starting("given");
+        let vm = dir.join("vms/vm");
+        // wifi-2g is assigned to nobody and location to another VM: both are only given; cameras is assigned
+        std::fs::write(dir.join("config/hardware.json"), json!({"cameras": "vm", "location": "new"}).to_string()).unwrap();
+        h.give_named(&vm, ["wifi-2g", "location", "cameras", "usb"].map(String::from).to_vec()).unwrap();
+        attaches(&asked);
+        // another service comes or changes: nobody loses anything
+        h.handles_changed(&["other".into()]);
+        assert!(attaches(&asked).is_empty());
+        h.handles_changed(&["test".into()]);
+        assert_eq!(attaches(&asked), ["camera", "gnss", "usb", "wifi"], "the new process must be told");
+        assert_eq!(held(&h), ["cameras", "location", "usb", "wifi-2g"]);
+        // taken back: a restart doesn't lend it again
+        h.take_named(&["wifi-2g".into()]);
+        h.handles_changed(&["test".into()]);
+        assert_eq!(attaches(&asked), ["camera", "gnss", "usb"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_that_was_away_gives_back_what_the_vm_had() {
+        let (h, asked, _, dir) = starting("away");
+        let vm = dir.join("vms/vm");
+        std::fs::remove_file(dir.join("config/hardware.json")).unwrap();
+        let all = h.reg.list().handles.into_iter().map(|i| i.handle).collect::<Vec<_>>();
+        let there = |on: bool| {
+            h.reg.set(if on { all.clone() } else { vec![] });
+            h.handles_changed(&if on { vec!["test".into()] } else { vec![] });
+        };
+        let give = || h.give_named(&vm, vec!["wifi-2g".into()]).unwrap();
+        give();
+        attaches(&asked);
+        there(false);
+        assert!(held(&h).is_empty(), "nobody has it while its service is gone");
+        there(true);
+        assert_eq!((attaches(&asked), held(&h)), (vec!["wifi".to_string()], vec!["wifi-2g".to_string()]));
+        // taken back while it was away, or the VM stopped meanwhile
+        there(false);
+        h.take_named(&["wifi-2g".into()]);
+        there(true);
+        assert!(held(&h).is_empty());
+        give();
+        there(false);
+        h.release(&vm);
+        there(true);
+        assert!(held(&h).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
