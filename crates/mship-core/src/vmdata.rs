@@ -22,8 +22,9 @@ const LOCKS: &str = "/run/mothership/changing";
 pub const PLACES: &[&str] = &[
     "/var/lib/mothership/installed/{vm}.json",
     "/var/lib/mothership/installed/{vm}.tmp",
-    // its memory limit
+    // the user's settings for it: its name, its memory limit
     "/var/lib/mothership/config/vms/{vm}.json",
+    "/var/lib/mothership/config/vms/{vm}.json.tmp",
     "/var/lib/mothership/config/vms/{vm}.tmp",
     // its fingerprints, and its credential for enrolling them
     "/var/lib/mothership/fingerprint/{vm}/",

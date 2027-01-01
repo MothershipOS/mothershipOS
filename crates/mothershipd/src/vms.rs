@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mship_core::api::{ShowResult, VmInfo, VmList, WakeReason};
-use mship_core::{device, installed};
+use mship_core::{device, installed, vmconf};
 use mship_host::util::{Error, Result, fail, load_value};
 use mship_host::{vm, vmnet as hvmnet};
 
@@ -20,8 +20,6 @@ use crate::session;
 
 /// runs a VM from its vm.json (its package can bring another: vm.json "launcher")
 const VM_LAUNCHER: &str = "/usr/local/bin/mship-launch";
-const VM_NAMES: &[(&str, &str)] = &[("ubuntu-touch-2004", "Ubuntu Touch 20.04"), ("ubuntu-touch-2404", "Ubuntu Touch 24.04"),
-                                    ("ubuntu-touch", "Ubuntu Touch 26.04 (dev)")];
 /// "starting" lasts until the VM runs, or this long when it never does
 const STARTING: Duration = Duration::from_secs(20);
 
@@ -99,9 +97,11 @@ impl Vms {
                 let d = Path::new(vm::VMS).join(&name);
                 let conf = load_value(d.join("vm.json"));
                 let c = conf.clone().unwrap_or_default();
-                let fallback = VM_NAMES.iter().find(|(n, _)| *n == name).map(|(_, t)| t.to_string()).unwrap_or_else(|| name.clone());
+                let package = vmconf::package_name(&name, c["name"].as_str());
+                let shown = vmconf::shown_name(Path::new("/"), &name, c["name"].as_str());
                 VmInfo {
-                    name: c["name"].as_str().map(String::from).unwrap_or(fallback),
+                    package_name: (shown != package).then_some(package),
+                    name: shown,
                     manifest: conf.is_some(),
                     running: vm::running(&d),
                     busy: busy.get(&name).cloned(),
@@ -231,6 +231,23 @@ impl Vms {
         Ok(())
     }
 
+    /// `vm.rename`: the name the user gives a VM (empty: its package's again). Its id and folder stay.
+    pub fn rename(&self, name: &str, typed: &str) -> Result<()> {
+        // two at once must not both take one name
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        if self.busy.lock().unwrap().what(name).is_some_and(|w| w == "removing") {
+            return fail(format!("{name} is removing"));
+        }
+        let root = Path::new("/");
+        let package = |n: &str| load_value(Path::new(vm::VMS).join(n).join("vm.json")).and_then(|c| c["name"].as_str().map(String::from));
+        let others: Vec<String> = vm::all().iter().filter(|n| *n != name).map(|n| vmconf::shown_name(root, n, package(n).as_deref())).collect();
+        let new = vmconf::check_name(typed, &vmconf::package_name(name, package(name).as_deref()), &others).map_err(Error)?;
+        vmconf::set_name(root, name, new.as_deref()).map_err(|e| Error(format!("{name}'s name: {e}")))?;
+        self.tick();
+        Ok(())
+    }
+
     /// `mship-system vm-repair`: done when it returns (a disk that is made again takes minutes).
     pub fn repair(self: &Arc<Self>, name: &str) -> Result<()> {
         vm::vm_dir(name)?;
@@ -317,7 +334,7 @@ impl Vms {
         if conf.is_some() && !mine("display") && mine("display-ext") {
             self.handover.give(&d, None);
             let msg = if device::external_output().is_some() { "is on the external display" } else { "shows once a monitor is connected" };
-            return Ok(ShowResult { message: Some(format!("{} {msg}", c["name"].as_str().unwrap_or(name))) });
+            return Ok(ShowResult { message: Some(format!("{} {msg}", vmconf::shown_name(Path::new("/"), name, c["name"].as_str()))) });
         }
         if c["display_mode"].as_str() == Some("window") {
             // a window in the host's compositor, on its workspace (sway config: 3 = the external display if any)

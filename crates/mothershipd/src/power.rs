@@ -508,7 +508,7 @@ impl Power {
         i.crossed.retain(|_, (t, _)| t.elapsed() < CROSSED);
         self.clock.set(i.next_wake()); // a VM killed asleep takes its alarm along
         for (n, conf) in &running {
-            let name = Some(conf["name"].as_str().unwrap_or(n).to_string());
+            let name = Some(mship_core::vmconf::shown_name(Path::new("/"), n, conf["name"].as_str()));
             let v = if let Some(f) = i.frozen.get(n) {
                 Vote { state: VoteState::Suspended, may_sleep: true, demand: BTreeMap::new(),
                        reason: asleep_text(f.alarm, alarm::clock_ms(libc::CLOCK_BOOTTIME)), seq: 0,

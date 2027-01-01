@@ -8,7 +8,7 @@
 //!   in its balloon and is lent and taken back as it runs. The user can cap what it
 //!   sees ([`memory_limit`]), and so can the package (`resources.memory_mb`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// MB the host keeps for itself (sway, shell, services, GPU buffers)
 pub const HOST_RESERVE_MB: u64 = 1536;
@@ -34,22 +34,13 @@ pub fn host_available_mb() -> u64 {
     meminfo("MemAvailable").unwrap_or(0) / 1024
 }
 
-/// The user's settings for a VM (its page): not in its directory, which is its package's.
-pub fn settings(vm: &str) -> PathBuf {
-    Path::new("/var/lib/mothership/config/vms").join(format!("{vm}.json"))
-}
-
 /// The most RAM the user gives a VM (MB); None: no limit of the user's.
 pub fn memory_limit(vm: &str) -> Option<u64> {
-    serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(settings(vm)).ok()?).ok()?["memory_mb"].as_u64()
+    crate::vmconf::memory_limit(Path::new("/"), vm)
 }
 
 pub fn set_memory_limit(vm: &str, mb: Option<u64>) -> std::io::Result<()> {
-    let p = settings(vm);
-    std::fs::create_dir_all(p.parent().unwrap_or(Path::new("/")))?;
-    let tmp = p.with_extension("tmp");
-    std::fs::write(&tmp, format!("{}\n", serde_json::json!({"memory_mb": mb})))?;
-    std::fs::rename(tmp, p)
+    crate::vmconf::set_memory_limit(Path::new("/"), vm, mb)
 }
 
 /// The RAM a VM sees (MB): the pool, or less with a cap.

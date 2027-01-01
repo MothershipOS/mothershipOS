@@ -82,6 +82,9 @@ pub enum Op {
         #[serde(default)]
         mb: Option<u64>,
     },
+    /// the name the user gives the VM (empty: its package's again), as [`crate::vmconf::check_name`] takes it
+    #[serde(rename = "vm.rename")]
+    VmRename { vm: String, name: String },
     #[serde(rename = "vm.stop")]
     VmStop { vm: String },
     #[serde(rename = "vm.show")]
@@ -435,7 +438,11 @@ pub struct PowerState {
 pub struct VmInfo {
     /// directory name under /var/lib/mothership/vms
     pub vm: String,
+    /// what to show: the user's name for it, else its package's
     pub name: String,
+    /// its package's name, while the user's replaces it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
     /// it has a vm.json
     pub manifest: bool,
     pub running: bool,

@@ -100,6 +100,7 @@ impl Daemon {
                 self.vms.tick();
                 ok(serde_json::json!({}))
             }),
+            Op::VmRename { vm, name } => vm_name(&vm).and_then(|n| host(self.vms.rename(&n, &name))),
             Op::VmStop { vm } => vm_name(&vm).and_then(|n| host(self.vms.stop(&n))),
             Op::VmShow { vm } => vm_name(&vm).and_then(|n| host(self.vms.show(&n))),
             Op::VmSleep { vm, by_guest, alarm_ms } => vm_name(&vm).and_then(|n| host(self.power.freeze(&n, None, by_guest, alarm_ms))),
