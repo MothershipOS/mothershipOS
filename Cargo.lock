@@ -1368,6 +1368,7 @@ dependencies = [
  "log",
  "mship-core",
  "mship-liquid",
+ "resvg",
  "serde",
  "serde_json",
 ]
