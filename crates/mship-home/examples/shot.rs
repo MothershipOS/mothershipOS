@@ -1,6 +1,7 @@
 //! Pictures and recordings of the UI, without a window: the simulated mothershipd, the real screens, the real renderer.
 //!
 //! - `shot --scene home-3 --size 1080x2160 [--inset 60] --out x.png`; `--scene all --out folder`: every scene
+//!   It measures the texts' contrast too, and fails when one is hard to read.
 //! - `shot --record tour --fps 60 --size .. --out folder`: numbered PNGs; `--out -`: raw RGBA for
 //!   `ffmpeg -f rawvideo -pix_fmt rgba -s 1080x2160 -r 60 -i - tour.mp4`
 //!
@@ -13,12 +14,13 @@ use mship_home::input::{Input, Key};
 use mship_home::sim::Sim;
 use mship_home::ui::kit::Act;
 use mship_home::ui::{App, Screen, Wall};
-use mship_liquid::geom::{Vec2, vec2};
+use mship_liquid::font::measure;
+use mship_liquid::geom::{Rect, Vec2, vec2};
 use mship_liquid::offscreen::Offscreen;
-use mship_liquid::scene::Scene;
+use mship_liquid::scene::{Item, Layer, Scene};
 use mship_liquid::theme::Theme;
 
-const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast"];
+const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "battery-charging", "battery-low", "battery-full"];
 
 /// What the finger and the keyboard do, and when (s).
 enum Do {
@@ -86,8 +88,9 @@ fn scene(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "vm-long" => ("long", vec![(0.8, Do::Tap(Act::Edit("long".into())))], 3.0),
         "rename-long" => ("long", vec![(0.8, Do::Tap(Act::Edit("accents".into()))), (2.0, Do::Tap(Act::Page("name"))), (2.5, Do::Type(" à la maison"))], 5.5),
         "remove" => ("3", vec![(0.8, Do::Tap(Act::Edit("sailfish".into()))), (2.0, Do::Tap(Act::Page("remove")))], 4.5),
-        "add" => ("8", vec![(0.8, Do::Tap(Act::Add))], 3.0),
-        "power" => ("3", vec![(0.8, Do::Swipe(vec2(54.0, 0.0), Vec2::default(), 0.8))], 3.0),
+        "add" => ("3", vec![(0.8, Do::Tap(Act::Add))], 3.0),
+        "power" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
+        "battery-charging" | "battery-low" | "battery-full" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
         "toast" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into())))], 6.5),
         _ => return None,
     })
@@ -97,24 +100,21 @@ fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
     let up = |y: f32| Do::Swipe(vec2(150.0, 620.0), vec2(0.0, y), 0.16);
     Some(match name {
         "tour" => (
-            "8",
+            "3",
             vec![
                 (1.0, Do::Tap(Act::Start("sailfish".into()))),
-                (3.0, up(-170.0)),
-                (4.6, up(-220.0)),
-                (6.0, Do::Swipe(vec2(150.0, 300.0), vec2(0.0, 300.0), 0.14)),
-                (7.6, Do::Tap(Act::Wake("ubuntu".into()))),
-                (9.2, Do::Tap(Act::Edit("pixelos".into()))),
-                (11.2, Do::Tap(Act::Page("name"))),
-                (11.6, Do::Type(" at home")),
-                (13.0, Do::Key(Key::Enter)),
-                (14.5, Do::Key(Key::Back)),
-                (16.0, Do::Tap(Act::Stop("debian".into()))),
-                (17.0, Do::Tap(Act::Add)),
-                (19.0, Do::Key(Key::Back)),
+                (6.6, Do::Tap(Act::Edit("pixelos".into()))),
+                (8.6, Do::Tap(Act::Page("name"))),
+                (9.2, Do::Type(" at home")),
+                (10.7, Do::Key(Key::Enter)),
+                (12.0, Do::Key(Key::Back)),
+                (13.4, Do::Tap(Act::Edit("ubuntu".into()))),
+                (14.8, Do::Tap(Act::Wake("ubuntu".into()))),
+                (16.2, Do::Key(Key::Back)),
             ],
-            20.5,
+            18.0,
         ),
+        "scroll" => ("8", vec![(0.6, up(-170.0)), (2.2, up(-220.0)), (4.0, Do::Swipe(vec2(150.0, 300.0), vec2(0.0, 300.0), 0.14))], 6.5),
         "start" => ("3", vec![(0.6, Do::Tap(Act::Start("sailfish".into())))], 7.0),
         "page" => ("3", vec![(0.5, Do::Tap(Act::Edit("ubuntu".into()))), (2.2, Do::Key(Key::Back))], 3.5),
         _ => return None,
@@ -153,9 +153,9 @@ fn args() -> Result<Args, String> {
 }
 
 /// Run the plan frame by frame; `each` gets every scene.
-fn run(a: &Args, sim: &str, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(&Scene, f64) -> Result<(), String>) -> Result<(), String> {
+fn run(a: &Args, sim: Sim, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(&Scene, f64) -> Result<(), String>) -> Result<(), String> {
     let screen = Screen { px: a.px, top_inset_px: a.inset };
-    let mut app = App::new(Box::new(Sim::new(sim)), Theme::default());
+    let mut app = App::new(Box::new(sim), Theme::default());
     let mut hand = Hand::new(plan);
     for n in 0..=(end * a.fps as f64) as u64 {
         let now = n as f64 / a.fps as f64;
@@ -168,33 +168,101 @@ fn run(a: &Args, sim: &str, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut
     Ok(())
 }
 
-fn shot(a: &Args, name: &str, out: &Path, gpu: &mut Offscreen) -> Result<(), String> {
-    let (sim, mut plan, end) = scene(name).ok_or(format!("no scene {name}: {}", SCENES.join(" ")))?;
-    // the settings button is where the screen ends
-    if name == "power" {
-        let y = a.px.1 as f32 * Theme::default().layout.width_dp / a.px.0 as f32 - 54.0;
-        plan = vec![(0.8, Do::Swipe(vec2(54.0, y), Vec2::default(), 0.8))];
-    }
+fn shot(a: &Args, name: &str, out: &Path) -> Result<(), String> {
+    // one for each: the clock starts again, and text would flow over from the last scene
+    let gpu = &mut Offscreen::new(a.px)?;
+    let (sim, plan, end) = scene(name).ok_or(format!("no scene {name}: {}", SCENES.join(" ")))?;
     let mut last = (Scene::default(), 0.0);
+    let sim = match name {
+        "battery-charging" => Sim::new(sim).battery(48, true),
+        "battery-low" => Sim::new(sim).battery(12, false),
+        "battery-full" => Sim::new(sim).battery(100, true),
+        _ => Sim::new(sim),
+    };
     run(a, sim, plan, end, |s, now| {
         last = (s.clone(), now);
         // the letters only flow in frames that are drawn: the last second is enough
         if now < end - 1.0 { Ok(()) } else { gpu.draw(s, &Theme::default(), now).map(|_| ()) }
     })?;
-    while gpu.draw(&last.0, &Theme::default(), last.1)? {
-        last.1 += 1.0 / 60.0;
+    settle(gpu, &last.0, &mut last.1)?;
+    gpu.save(out)?;
+    let bad = contrast(a, name, gpu, last.0, last.1)?;
+    if bad == 0 { Ok(()) } else { Err(format!("{name}: {bad} lines below {LEGIBLE}:1")) }
+}
+
+fn settle(gpu: &mut Offscreen, s: &Scene, now: &mut f64) -> Result<(), String> {
+    while gpu.draw(s, &Theme::default(), *now)? {
+        *now += 1.0 / 60.0;
     }
-    gpu.save(out)
+    Ok(())
+}
+
+/// The least contrast of text with what is around it (WCAG AA).
+const LEGIBLE: f32 = 4.5;
+
+/// How many lines of the picture are hard to read: the strokes' colour against the same place without text, as drawn. Lines
+/// that are blurred below a sheet, or fading at a list's edge, don't count.
+fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, mut now: f64) -> Result<usize, String> {
+    let with = gpu.pixels();
+    let from = s.items.iter().rposition(|i| matches!(i, Item::Backdrop { .. })).unwrap_or(0);
+    let mut layers: Vec<Layer> = vec![];
+    let mut texts = vec![];
+    for (n, i) in s.items.iter().enumerate() {
+        match i {
+            Item::Push(l) => layers.push(*l),
+            Item::Pop => {
+                layers.pop();
+            }
+            Item::Text(t) if n >= from => {
+                let size = measure(&t.text, t.face, t.dot, a.px.0 as f32 / s.size.x);
+                let r = Rect { x: t.pos.x, y: t.pos.y, w: size.x, h: size.y };
+                let whole = |l: &Layer| l.opacity > 0.99 && l.clip.is_none_or(|c| r.y >= c.y + l.feather && r.bottom() <= c.bottom() - l.feather);
+                if layers.iter().all(whole) && !t.text.trim().is_empty() {
+                    texts.push((t.text.clone(), r));
+                }
+            }
+            _ => {}
+        }
+    }
+    let bare = Scene { items: s.items.iter().filter(|i| !matches!(i, Item::Text(_))).cloned().collect(), ..s };
+    settle(gpu, &bare, &mut now)?;
+    let without = gpu.pixels();
+    let k = a.px.0 as f32 / bare.size.x;
+    let light = |p: &[u8], at: usize| {
+        let c = |v: u8| if v <= 10 { v as f32 / 3294.6 } else { ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4) };
+        0.2126 * c(p[at]) + 0.7152 * c(p[at + 1]) + 0.0722 * c(p[at + 2])
+    };
+    let mut bad = 0;
+    for (text, r) in texts {
+        let mut px = vec![];
+        for y in (r.y * k).max(0.0) as u32..((r.bottom() * k) as u32).min(a.px.1) {
+            for x in (r.x * k).max(0.0) as u32..((r.right() * k) as u32).min(a.px.0) {
+                let at = ((y * a.px.0 + x) * 4) as usize;
+                px.push((light(&with, at), light(&without, at)));
+            }
+        }
+        let most = px.iter().map(|(w, o)| (w - o).abs()).fold(0.0, f32::max);
+        // the strokes' middle: where the text changed the picture most
+        let mut ratio: Vec<f32> = px.iter().filter(|(w, o)| (w - o).abs() > most * 0.6).map(|(w, o)| (w.max(*o) + 0.05) / (w.min(*o) + 0.05)).collect();
+        ratio.sort_by(f32::total_cmp);
+        // most of a line, not its average
+        let r = ratio.get(ratio.len() / 5).copied().unwrap_or(0.0);
+        if r < LEGIBLE {
+            eprintln!("{name}: {r:.1}:1 {text:?}");
+            bad += 1;
+        }
+    }
+    Ok(bad)
 }
 
 fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
-    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour start page"))?;
+    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start page"))?;
     let mut n = 0;
     let mut pipe = std::io::stdout().lock();
     if a.out != "-" {
         std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
     }
-    run(a, sim, plan, end, |s, now| {
+    run(a, Sim::new(sim), plan, end, |s, now| {
         gpu.draw(s, &Theme::default(), now)?;
         n += 1;
         if a.out == "-" { pipe.write_all(&gpu.pixels()).map_err(|e| e.to_string()) } else { gpu.save(Path::new(&a.out).join(format!("{n:05}.png"))) }
@@ -203,16 +271,16 @@ fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
 
 fn main() -> Result<(), String> {
     let a = args()?;
-    let mut gpu = Offscreen::new(a.px)?;
     if let Some(m) = &a.record {
-        return record(&a, m, &mut gpu);
+        return record(&a, m, &mut Offscreen::new(a.px)?);
     }
     match a.scene.as_deref() {
         Some("all") => {
             std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
-            SCENES.iter().try_for_each(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png")), &mut gpu))
+            let bad: Vec<String> = SCENES.iter().filter_map(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png"))).err()).collect();
+            if bad.is_empty() { Ok(()) } else { Err(bad.join("\n")) }
         }
-        Some(s) => shot(&a, s, Path::new(&a.out), &mut gpu),
+        Some(s) => shot(&a, s, Path::new(&a.out)),
         None => Err("--scene <name> or --record <motion>".into()),
     }
 }

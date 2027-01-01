@@ -2,19 +2,21 @@
 
 use std::collections::HashMap;
 
+use mship_core::api::Op;
 use mship_core::vmconf::NAME_MAX;
+use mship_core::vmdata::size_text;
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Rect, rect, vec2};
-use mship_liquid::scene::Face;
+use mship_liquid::scene::{Face, Item, Picture};
 
 use super::Wish;
 use super::field::Field;
-use super::kit::{Act, CLEAR, Cx, Fx, Out, round_button, row};
+use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row};
 use super::layout::Line;
 use super::sheet::Page;
 use super::vmpage::{heading, level, paragraph};
 use crate::input::{Input, Key};
-use crate::model::Install;
+use crate::model::{Install, Offer};
 
 pub struct Add {
     search: Field,
@@ -43,6 +45,52 @@ impl Add {
         fx.close = true;
     }
 
+    /// A VM of the store: what it is, and its install.
+    fn offer(&mut self, cx: &Cx, out: &mut Out, o: &Offer, at: Rect) -> f32 {
+        let t = cx.theme;
+        let job = cx.model.installs.iter().find(|i| i.id == o.id);
+        let busy = job.is_some_and(|i| !i.failed);
+        let (icon, wide) = (44.0, 92.0);
+        let can = o.missing.is_empty() && !busy;
+        let x = at.x + 14.0 + icon + 12.0;
+        let w = at.right() - x - 14.0 - if can { wide + 8.0 } else { 0.0 };
+        let (words, color) = match job {
+            Some(i) if i.failed => (if i.detail.is_empty() { "it didn't work".into() } else { i.detail.clone() }, t.text.error),
+            Some(i) => (i.progress.map_or(i.detail.clone(), |p| format!("{} {:.0} %", i.detail, p * 100.0)), t.text.dim),
+            None if !o.missing.is_empty() => (format!("The phone lacks {}.", o.missing.join(", ")), t.text.warn),
+            None => ([o.summary.as_str(), &size_text(o.size)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "), t.text.dim),
+        };
+        let place = out.items.len();
+        let mut y = at.y + 12.0;
+        y += paragraph(cx, out, &format!("offer/{}", o.id), &o.name, rect(x, y, w, 0.0), Face::Bold, t.text.body_dot, t.text.bright, 1) + 2.0;
+        y += paragraph(cx, out, &format!("offer-what/{}", o.id), &words, rect(x, y, w, 0.0), Face::Small, t.text.small_dot, color, 2);
+        if busy {
+            y += 8.0;
+            y += self.bar(cx, out, &o.id, job.and_then(|i| i.progress), rect(x, y, w, 8.0));
+        }
+        let h = (y + 12.0 - at.y).max(68.0);
+        let mid = at.y + h / 2.0;
+        out.items.push(Item::Picture(Picture { image: o.image.clone(), rect: rect(at.x + 14.0, mid - icon / 2.0, icon, icon), opacity: 1.0, saturation: 1.0, tint: None }));
+        out.solid(rect(at.x, at.y, at.w, h), 20.0, t.text.bright.alpha(0.05));
+        if let Some(card) = out.items.pop() {
+            out.items.insert(place, card);
+        }
+        if can {
+            button(cx, out, rect(at.right() - 12.0 - wide, mid - 22.0, wide, 44.0), "", if job.is_some() { "Retry" } else { "Install" }, Tone::Main, Act::Of("install", o.id.clone()));
+        }
+        h
+    }
+
+    /// Nobody knows how far: half, and still.
+    fn bar(&mut self, cx: &Cx, out: &mut Out, id: &str, progress: Option<f32>, r: Rect) -> f32 {
+        let want = progress.unwrap_or(0.5);
+        let s = self.bars.entry(id.into()).or_insert(Spring::at(want));
+        s.target = want;
+        let v = out.spring(cx, s, 0.6, 1.0);
+        level(cx, out, r, v, cx.theme.text.normal.alpha(0.8));
+        r.h
+    }
+
     fn install(&mut self, cx: &Cx, out: &mut Out, i: &Install, at: Rect) -> f32 {
         let t = cx.theme;
         let color = if i.failed { t.text.error } else { t.text.bright };
@@ -66,13 +114,7 @@ impl Add {
         }
         if !i.failed {
             y += 10.0;
-            // nobody knows how far: half, and still
-            let want = i.progress.unwrap_or(0.5);
-            let s = self.bars.entry(i.id.clone()).or_insert(Spring::at(want));
-            s.target = want;
-            let v = out.spring(cx, s, 0.6, 1.0);
-            level(cx, out, rect(x, y, w, 14.0), v, t.text.normal.alpha(0.6));
-            y += 14.0;
+            y += self.bar(cx, out, &i.id, i.progress, rect(x, y, w, 8.0));
         }
         (y + 14.0 - at.y).max(56.0)
     }
@@ -91,8 +133,16 @@ impl Page for Add {
         out.symbol("search", rect(well.x + 18.0, well.center().y - 10.0, 20.0, 20.0), t.text.dim, 1.0);
         let inner = rect(well.x + 48.0, well.y, well.w - 48.0 - 14.0, well.h);
         self.search.draw(cx, out, inner, "add-search", "search the store", self.focused, Act::Page("field"));
-        round_button(cx, out, rect(at.right() - b, y, b, b), "show", Act::Page("search"));
+        round_button(cx, out, rect(at.right() - b, y, b, b), "go", Act::Page("search"));
         y += b + 16.0;
+
+        // what the store has, as far as it answered: a few, those that can be installed first
+        let mut offers: Vec<&Offer> = cx.model.offers.iter().collect();
+        offers.sort_by_key(|o| !o.missing.is_empty());
+        offers.truncate(3);
+        for o in &offers {
+            y += self.offer(cx, out, o, rect(at.x, y, at.w, 0.0)) + 8.0;
+        }
 
         let sub = match cx.model.updates {
             0 => "find, install and update VMs".to_string(),
@@ -102,10 +152,11 @@ impl Page for Add {
         y += row(cx, out, rect(at.x, y, at.w, 0.0), "store", "VM store", &sub, t.text.bright, Some(Act::Page("store")));
 
         self.bars.retain(|id, _| cx.model.installs.iter().any(|i| i.id == *id && !i.failed));
-        if !cx.model.installs.is_empty() {
+        let others: Vec<&Install> = cx.model.installs.iter().filter(|i| !offers.iter().any(|o| o.id == i.id)).collect();
+        if !others.is_empty() {
             y += 24.0;
             y += paragraph(cx, out, "add-installing", "Installing", rect(at.x + 4.0, y, at.w, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 1) + 8.0;
-            for i in &cx.model.installs {
+            for i in others {
                 let place = out.items.len();
                 let h = self.install(cx, out, i, rect(at.x, y, at.w, 0.0));
                 let back = if i.failed { t.text.error.alpha(0.10) } else { t.text.bright.alpha(0.05) };
@@ -123,6 +174,10 @@ impl Page for Add {
 
     fn act(&mut self, _cx: &Cx, a: &Act, fx: &mut Fx) {
         match a {
+            Act::Of("install", id) => {
+                fx.ask(Op::StoreInstall { vm: id.clone() }, "");
+                fx.ask(Op::StoreStatus, "");
+            }
             Act::Page("field") => {
                 self.focused = true;
                 fx.wish(Wish::Keyboard(true));
@@ -161,8 +216,6 @@ impl Page for Add {
 
 #[cfg(test)]
 mod tests {
-    use mship_core::api::Op;
-
     use super::*;
     use crate::ui::Ask;
     use crate::ui::vmpage::tests::{NIO, Run};
@@ -210,11 +263,34 @@ mod tests {
     }
 
     #[test]
+    fn what_the_store_has_can_be_installed_from_the_sheet() {
+        let mut r = Run::new("3", NIO);
+        r.tap(Act::Add);
+        r.pass(1.5);
+        assert!(r.says("Debian") && !r.says("PixelOS 2"), "{:?}", r.texts());
+        assert!(!r.has(Act::Of("install", "postmarket".into())) && r.says("lacks qemu-img"), "{:?}", r.texts());
+        r.tap(Act::Of("install", "debian".into()));
+        assert!(r.sent().contains(&Op::StoreInstall { vm: "debian".into() }));
+        r.pass(4.0);
+        assert!(r.says("%") && !r.has(Act::Of("install", "debian".into())), "{:?}", r.texts());
+        r.pass(14.0);
+        assert!(r.app.model.vm("debian").is_some() && r.app.model.offers.iter().all(|o| o.id != "debian"));
+    }
+
+    #[test]
+    fn without_a_store_the_sheet_is_still_there() {
+        let mut r = Run::new("offline", NIO);
+        r.app.act(Act::Add, r.now);
+        r.pass(1.5);
+        assert!(r.has(Act::Page("store")) && r.has(Act::Page("field")));
+    }
+
+    #[test]
     fn updates_and_installs_are_shown() {
         let mut r = open();
         assert!(r.says("1 update is waiting"), "{:?}", r.texts());
         r.app.request(Op::StoreInstall { vm: "debian".into() }, Ask::Store);
         r.pass(4.5);
-        assert!(r.says("Installing") && r.says("Debian") && r.says("%"), "{:?}", r.texts());
+        assert!(r.says("Debian") && r.says("%"), "{:?}", r.texts());
     }
 }

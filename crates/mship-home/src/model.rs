@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, Topic, VmInfo, VmList, VoteState};
+use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
 use mship_core::status::{HostStatus, WifiStatus};
 use mship_liquid::scene::Image;
 use serde::de::DeserializeOwned;
@@ -20,6 +20,8 @@ pub struct Model {
     pub status: Status,
     /// installs from the store in progress
     pub installs: Vec<Install>,
+    /// what the store has and this phone doesn't; empty while nobody asked it
+    pub offers: Vec<Offer>,
     /// how many VMs have an update
     pub updates: usize,
     /// whether anybody sees this screen: the host has the display and it is on
@@ -73,6 +75,9 @@ pub struct Status {
     /// None: no battery
     pub battery: Option<u32>,
     pub charging: bool,
+    pub full: bool,
+    /// °C
+    pub temp: Option<f32>,
     /// 0..4, None: not connected
     pub wifi: Option<u8>,
     pub clock24: bool,
@@ -88,6 +93,19 @@ pub struct Install {
     pub failed: bool,
 }
 
+/// A VM of the store that isn't installed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    /// the package's bytes
+    pub size: u64,
+    pub image: Image,
+    /// what its install needs and the phone doesn't have
+    pub missing: Vec<String>,
+}
+
 /// What mothershipd said last, and what has to be remembered to understand it.
 #[derive(Default)]
 pub struct Feed {
@@ -98,8 +116,8 @@ pub struct Feed {
     handles: HandleList,
     host: Option<HostStatus>,
     store: StoreStatus,
-    /// names and icons from the store's list, by id
-    shop: HashMap<String, (String, Option<String>)>,
+    /// the store's list, as it was last read
+    shop: Vec<StoreVm>,
     clock12: bool,
     /// the power key's count; the first value is only where it stands
     menus: Option<u64>,
@@ -162,7 +180,7 @@ impl Feed {
     }
 
     pub fn shop(&mut self, l: mship_core::api::StoreList) {
-        self.shop = l.vms.into_iter().map(|v| (v.id, (v.name, v.icon))).collect();
+        self.shop = l.vms;
     }
 
     pub fn clock24(&mut self, on: bool) {
@@ -208,9 +226,10 @@ impl Feed {
     pub fn model(&self) -> Model {
         let has = |h: &str, id: &str| self.handover.holders.get(h).is_some_and(|o| o.rsplit('/').next() == Some(id));
         let label = |g: &str| self.handles.groups.iter().find(|i| i.name == g).map_or(g, |i| i.label.as_str()).to_string();
+        let shop = |id: &str| self.shop.iter().find(|s| s.id == id);
         let vms = self.vms.iter().map(|v| {
             let id = v.vm.as_str();
-            let icon = self.shop.get(id).and_then(|(_, i)| i.as_deref()).map(std::path::Path::new);
+            let icon = shop(id).and_then(|s| s.icon.as_deref()).map(std::path::Path::new);
             Vm {
                 id: id.into(),
                 name: if v.name.trim().is_empty() { id.into() } else { v.name.clone() },
@@ -227,7 +246,7 @@ impl Feed {
         });
         let name = |id: &str| {
             let own = self.vms.iter().find(|v| v.vm == id).map(|v| v.name.clone());
-            own.or_else(|| self.shop.get(id).map(|s| s.0.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| id.into())
+            own.or_else(|| shop(id).map(|s| s.name.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| id.into())
         };
         let installs = self.store.jobs.iter().map(|(id, j)| Install {
             id: id.clone(),
@@ -245,13 +264,27 @@ impl Feed {
             status: Status {
                 battery: battery.and_then(|b| b.capacity).map(|c| c.clamp(0, 100) as u32),
                 charging: battery.is_some_and(|b| b.status.as_deref() == Some("Charging")),
+                full: battery.is_some_and(|b| b.status.as_deref() == Some("Full")),
+                temp: battery.map(|b| b.temp as f32).filter(|t| *t != 0.0),
                 wifi: host.and_then(|h| bars(&h.wifi)),
                 clock24: !self.clock12,
             },
             installs: installs.collect(),
+            offers: self.shop.iter().filter(|s| !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
             updates: self.store.updates.len(),
             seen: !screen_off && self.handover.holders.get("display").is_none_or(|h| h == "host"),
         }
+    }
+}
+
+fn offer(s: &StoreVm) -> Offer {
+    Offer {
+        id: s.id.clone(),
+        name: if s.name.is_empty() { s.id.clone() } else { s.name.clone() },
+        summary: s.summary.clone(),
+        size: s.size,
+        image: crate::icons::vm(&s.id, None, s.icon.as_deref().map(std::path::Path::new), None),
+        missing: s.missing.clone(),
     }
 }
 

@@ -411,7 +411,7 @@ impl VmPage {
         y += centred(cx, out, "remove-title", &title, inner(y), Face::Bold, t.text.name_dot, t.text.bright, 6) + 12.0;
         let what = "It is deleted for good, with its apps, files and accounts. This can't be undone.";
         y += centred(cx, out, "remove-what", what, inner(y), Face::Regular, t.text.body_dot, t.text.dim, 5) + 16.0;
-        let free = self.size.map_or("…".to_string(), |b| format!("{} come free", size_text(b)));
+        let free = self.size.map_or("…".to_string(), |b| format!("Frees {}", size_text(b)));
         y += centred(cx, out, "remove-free", &free, inner(y), Face::Bold, t.text.body_dot, t.text.normal, 1) + 24.0;
         let w = (at.w - 12.0) / 2.0;
         button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
@@ -655,7 +655,7 @@ pub(super) mod tests {
 
     pub struct Run {
         pub app: App,
-        now: f64,
+        pub now: f64,
         screen: Screen,
         asked: Rc<RefCell<Vec<Op>>>,
     }
@@ -849,7 +849,7 @@ pub(super) mod tests {
         let removes = |r: &Run| r.asked_for(|o| matches!(o, Op::VmRemove { .. }));
         let mut r = Run::open("3", "sailfish");
         r.tap(Act::Page("remove"));
-        assert!(r.says("Remove Sailfish OS?") && r.says("come free") && removes(&r) == 0, "{:?}", r.texts());
+        assert!(r.says("Remove Sailfish OS?") && r.says("Frees") && removes(&r) == 0, "{:?}", r.texts());
         r.tap(Act::Page("keep"));
         assert!(!r.has(Act::Page("remove-yes")) && removes(&r) == 0);
         r.tap(Act::Page("remove"));

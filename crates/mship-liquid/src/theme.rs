@@ -72,6 +72,7 @@ pub struct TextStyle {
     pub off: Color,
     pub warn: Color,
     pub error: Color,
+    pub danger: Color,
     pub glow: f32,
     pub title_dot: f32,
     pub name_dot: f32,
@@ -124,6 +125,7 @@ pub struct GlassStyles {
     pub off: Material,
     pub failed: Material,
     pub button: Material,
+    pub danger: Material,
     pub sheet: Material,
 }
 
@@ -296,7 +298,7 @@ section!(Layout {
 section!(Light { x: -1.0..1.0, y: -1.0..1.0, height: 0.1..2.0, strength: 0.0..3.0, color });
 section!(Background { top, bottom, light_a, light_b, light_c, light_strength: 0.0..1.0, grain: 0.0..0.2, parallax: 0.0..1.0 });
 section!(TextStyle {
-    bright, normal, dim, off, warn, error, glow: 0.0..1.0, title_dot: 0.5..12.0, name_dot: 0.5..8.0, state_dot: 0.5..8.0, body_dot: 0.5..8.0, small_dot: 0.5..8.0,
+    bright, normal, dim, off, warn, error, danger, glow: 0.0..1.0, title_dot: 0.5..12.0, name_dot: 0.5..8.0, state_dot: 0.5..8.0, body_dot: 0.5..8.0, small_dot: 0.5..8.0,
 });
 section!(Liquid {
     drop: 0.3..1.5, melt: 0.0..1.5, edge: 0.1..4.0, highlight: 0.0..1.0, depth: 0.0..1.0, flow_time: 0.05..5.0, flow_bounce: 0.0..1.0,
@@ -325,6 +327,7 @@ impl Theme {
             off: Material::ZERO,
             failed: Material::ZERO,
             button: Material::ZERO,
+            danger: Material::ZERO,
             sheet: Material::ZERO,
         },
         icon: Icon::ZERO,
@@ -332,7 +335,7 @@ impl Theme {
     };
 
     /// The file's sections by their names.
-    fn sections(&mut self) -> [(&'static str, &mut dyn Section); 13] {
+    fn sections(&mut self) -> [(&'static str, &mut dyn Section); 14] {
         [
             ("layout", &mut self.layout),
             ("light", &mut self.light),
@@ -344,6 +347,7 @@ impl Theme {
             ("glass.off", &mut self.glass.off),
             ("glass.failed", &mut self.glass.failed),
             ("glass.button", &mut self.glass.button),
+            ("glass.danger", &mut self.glass.danger),
             ("glass.sheet", &mut self.glass.sheet),
             ("icon", &mut self.icon),
             ("motion", &mut self.motion),

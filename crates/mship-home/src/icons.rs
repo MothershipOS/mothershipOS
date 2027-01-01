@@ -22,14 +22,14 @@ macro_rules! svgs {
 }
 
 static SYMBOL_DATA: &[(&str, &[u8])] = &svgs!(
-    "symbols", "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "store", "search", "hardware",
+    "symbols", "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware",
     "repair", "remove", "update", "power", "restart", "terminal", "warning", "memory", "wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4",
     "bolt", "dot",
 );
 
 /// Every name [`symbol`] knows ("dot" is what an unknown one gets).
 pub const SYMBOLS: &[&str] = &[
-    "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "store", "search", "hardware", "repair",
+    "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware", "repair",
     "remove", "update", "power", "restart", "terminal", "warning", "memory", "wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4", "bolt",
 ];
 

@@ -72,7 +72,7 @@ fn at_rest_no_frame_is_due_before_the_next_minute() {
         let mut r = Run::new(scene);
         let f = r.pass(3.0);
         assert!(matches!(f.next, Next::At(t) if (t - 60.0).abs() < 0.2), "{scene}: {:?}", f.next);
-        assert_eq!(r.frame().scene, r.frame().scene);
+        assert!(r.frame().scene == r.frame().scene);
     }
 }
 

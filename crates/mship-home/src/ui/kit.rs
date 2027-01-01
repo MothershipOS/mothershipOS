@@ -27,8 +27,10 @@ pub enum Act {
     /// the VM's page
     Edit(String),
     Settings,
-    /// also a long press on the settings button
+    /// the phone's sheet: the power key held, a long press on the settings button
     PowerMenu,
+    /// ... from the status line
+    Status,
     Add,
     Toast,
     /// something only the open sheet knows
@@ -208,12 +210,11 @@ pub fn button(cx: &Cx, out: &mut Out, r: Rect, symbol: &str, word: &str, tone: T
     let t = cx.theme;
     let hit = rect(r.x, r.center().y - r.h.max(t.layout.touch_min) / 2.0, r.w, r.h.max(t.layout.touch_min));
     let r = scaled(r, cx.give(&act));
-    // red on the green glass would be brown: it gets a red one
-    let glass = if tone == Tone::Danger { Material { tint: t.glass.failed.tint, glow: t.glass.failed.glow, saturation: 0.3, ..t.glass.button } } else { t.glass.button };
+    let glass = if tone == Tone::Danger { t.glass.danger } else { t.glass.button };
     let (tint, color) = match tone {
-        Tone::Main => (t.text.normal.alpha(0.28), t.text.bright),
+        Tone::Main => (t.text.normal.alpha(0.16), t.text.bright),
         Tone::Plain => (CLEAR, t.text.normal),
-        Tone::Danger => (t.text.error.alpha(0.16), t.text.error),
+        Tone::Danger => (CLEAR, t.text.danger),
     };
     out.glass(r, r.h / 2.0, tint, glass, cx.press(&act));
     let l = Line::new(&cx.m, word, vec2(0.0, 0.0), Face::Bold, t.text.body_dot);

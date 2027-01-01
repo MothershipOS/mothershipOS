@@ -210,6 +210,12 @@ impl Sim {
         }
     }
 
+    /// Start with this battery.
+    pub fn battery(mut self, percent: u32, charging: bool) -> Sim {
+        (self.battery, self.charging) = (percent, charging);
+        self
+    }
+
     /// Let `what` happen when the program's clock reaches `t`.
     pub fn at(&mut self, t: f64, what: Script) {
         self.plan(t, Do::Script(what));
@@ -378,6 +384,7 @@ impl Sim {
                         summary: summary.into(),
                         description: summary.into(),
                         size: mb << 20,
+                        missing: if id == "postmarket" { vec!["qemu-img".into()] } else { vec![] },
                         ..Default::default()
                     })
                     .collect(),
@@ -466,7 +473,8 @@ impl Sim {
             battery: BatteryStatus {
                 present: true,
                 capacity: Some(self.percent(self.now).into()),
-                status: Some(if self.charging { "Charging" } else { "Discharging" }.into()),
+                status: Some(if self.charging && self.percent(self.now) == 100 { "Full" } else if self.charging { "Charging" } else { "Discharging" }.into()),
+                temp: 31.0,
                 charger: Some(Charger { online: self.charging, ..Default::default() }),
                 ..Default::default()
             },

@@ -38,6 +38,7 @@ pub enum Origin {
     /// a VM's pill
     Pill(String),
     Settings,
+    Status,
     Add,
 }
 

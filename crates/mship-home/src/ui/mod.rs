@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use mship_core::api::{Op, ShowResult, StoreList, StoreStatus};
 use mship_core::status::RegionStatus;
 use mship_liquid::anim::Spring;
-use mship_liquid::geom::{Vec2, vec2};
+use mship_liquid::geom::{Rect, Vec2, vec2};
 use mship_liquid::scene::{Next, Scene};
 use mship_liquid::theme::Theme;
 use serde_json::Value;
@@ -81,6 +81,8 @@ enum Ask {
     Tell(String),
     /// asked by the UI itself: not even an error is shown
     Store,
+    /// an install: the store's state, and what went wrong
+    Install,
     Shop,
     Region,
     Page(u64, &'static str),
@@ -373,6 +375,7 @@ impl App {
             }
             Act::Settings => self.wishes.push(Wish::Page("phone".into())),
             Act::PowerMenu => self.open(Box::new(power::Power), Origin::Settings),
+            Act::Status => self.open(Box::new(power::Power), Origin::Status),
             Act::Add => {
                 self.request(Op::StoreStatus, Ask::Store);
                 self.request(Op::StoreList, Ask::Shop);
@@ -392,7 +395,8 @@ impl App {
         let serial = self.sheet.as_ref().map_or(0, |s| s.serial);
         for (op, name) in fx.asks {
             let who = match op {
-                Op::StoreStatus | Op::StoreInstall { .. } if name.is_empty() => Ask::Store,
+                Op::StoreStatus if name.is_empty() => Ask::Store,
+                Op::StoreInstall { .. } if name.is_empty() => Ask::Install,
                 _ if name.is_empty() => Ask::Quiet,
                 _ => Ask::Page(serial, name),
             };
@@ -424,7 +428,7 @@ impl App {
                 }
                 Incoming::Lost => self.feed.connected(false),
                 Incoming::Topic(t, v) => {
-                    let sheet = self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Settings));
+                    let sheet = self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Settings | Origin::Status));
                     if self.feed.topic(t, v) && !sheet {
                         self.act(Act::PowerMenu, now);
                     }
@@ -460,7 +464,8 @@ impl App {
             Ask::Quiet | Ask::Tell(_) if r.is_err() => self.say(r.unwrap_err(), true, now),
             Ask::Quiet => {}
             Ask::Tell(s) => self.say(s, false, now),
-            Ask::Store => match r {
+            Ask::Install if r.is_err() => self.say(r.unwrap_err(), true, now),
+            Ask::Store | Ask::Install => match r {
                 Ok(v) => {
                     if let Ok(s) = serde_json::from_value::<StoreStatus>(v) {
                         self.feed.store(s);
@@ -538,7 +543,7 @@ impl App {
             Origin::Pill(id) => Some((id.clone(), s.lift())),
             _ => None,
         });
-        self.home.draw(&cx, &mut out, wall, lifted.as_ref().map(|(i, k)| (i.as_str(), *k)));
+        self.home.draw(&cx, &mut out, lifted.as_ref().map(|(i, k)| (i.as_str(), *k)));
         if let Some(s) = &mut self.sheet {
             let l = layout::home(&self.metrics, &self.theme, 0);
             let (from, glass) = match &s.origin {
@@ -547,6 +552,7 @@ impl App {
                     // a pill that is gone: the sheet sinks away
                     (self.home.place(&cx, id).unwrap_or(l.empty.moved(vec2(0.0, self.metrics.size.y))), glass)
                 }
+                Origin::Status => (Rect { x: l.status.right() - 110.0, w: 110.0, ..l.status }, self.theme.glass.button),
                 Origin::Settings => (l.settings, self.theme.glass.button),
                 Origin::Add => (l.add, self.theme.glass.button),
             };
@@ -556,6 +562,7 @@ impl App {
             };
             s.draw(&cx, &mut out, from, glass, pill);
         }
+        self.home.status(&cx, &mut out, wall, self.sheet.as_ref().is_none_or(|s| s.closing));
         self.sheet.take_if(|s| s.gone());
         if let Some(t) = &mut self.toast {
             t.draw(&cx, &mut out);

@@ -76,7 +76,7 @@ impl Home {
     }
 
     /// `lifted`: the VM whose page grows out of its pill, and how far.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, wall: Wall, lifted: Option<(&str, f32)>) {
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, lifted: Option<(&str, f32)>) {
         let (t, m) = (cx.theme, &cx.m);
         let l = layout::home(m, t, cx.model.vms.len());
         self.scroll.step(cx.dt, t.motion.scroll_friction);
@@ -121,14 +121,15 @@ impl Home {
             out.pop();
         }
 
-        self.status(cx, out, l.status, wall);
         round_button(cx, out, l.settings, "settings", Act::Settings);
         round_button(cx, out, l.add, "plus", Act::Add);
     }
 
-    /// From the right: time, battery, Wi-Fi.
-    fn status(&self, cx: &Cx, out: &mut Out, r: Rect, wall: Wall) {
+    /// From the right: time, battery, Wi-Fi. Above everything, also above a sheet; a touch opens the phone's sheet.
+    pub fn status(&self, cx: &Cx, out: &mut Out, wall: Wall, touch: bool) {
         let (t, s) = (cx.theme, &cx.model.status);
+        let r = layout::home(&cx.m, t, 0).status;
+        let place = out.items.len();
         let ink = t.text.bright;
         let mid = r.center().y;
         let line = Line::new(&cx.m, &clock(wall, s.clock24), Vec2::default(), Face::Regular, t.text.body_dot);
@@ -139,14 +140,14 @@ impl Home {
             let (w, h) = (26.0, 13.0);
             x -= 10.0 + w + 2.5;
             let shell = rect(x, mid - h / 2.0, w, h);
-            let color = if s.charging { t.text.normal } else if b <= 15 { t.text.error } else { ink };
+            let color = if s.charging { t.text.normal } else if b <= 5 { t.text.error } else if b <= 15 { t.text.warn } else { ink };
             out.solid(shell, 4.0, ink.alpha(0.28));
             out.solid(rect(shell.right() + 1.0, mid - 2.5, 1.8, 5.0), 0.9, ink.alpha(0.45));
             let inner = shell.grown(-1.5);
             out.solid(Rect { w: (inner.w * b as f32 / 100.0).max(3.0), ..inner }, 2.7, color);
             let text = Line::new(&cx.m, &format!("{b}"), Vec2::default(), Face::Small, t.text.small_dot);
             x -= text.size.x + 6.0;
-            out.line("battery", "", &Line { pos: vec2(x, mid - text.size.y / 2.0), ..text }, Ink { color: ink, glow: 0.0, wet: 0.5 });
+            out.line("battery", "", &Line { pos: vec2(x, mid - text.size.y / 2.0), ..text }, Ink { color: if b <= 15 && !s.charging { color } else { ink }, glow: 0.0, wet: 0.5 });
             if s.charging {
                 x -= 13.0;
                 out.symbol("bolt", rect(x, mid - 7.0, 14.0, 14.0), t.text.normal, 1.0);
@@ -155,6 +156,18 @@ impl Home {
         if let Some(w) = s.wifi {
             x -= 8.0 + 17.0;
             out.symbol(&format!("wifi-{}", w.min(4)), rect(x, mid - 8.5, 17.0, 17.0), ink, 1.0);
+        }
+        // the light of a finger lies behind it
+        let p = cx.press(&Act::Status).map_or(0.0, |p| p.1);
+        if p > 0.0 {
+            out.solid(rect(x - 12.0, mid - 15.0, r.right() + 12.0 - x + 12.0, 30.0), 15.0, t.text.bright.alpha(0.16 * p));
+            if let Some(i) = out.items.pop() {
+                out.items.insert(place, i);
+            }
+        }
+        if touch {
+            let h = t.layout.touch_min.max(r.h);
+            out.hit(rect(x - 12.0, (mid - h / 2.0).max(0.0), cx.m.size.x - x + 12.0, h), false, Act::Status);
         }
     }
 }

@@ -1,4 +1,5 @@
-//! Restart, power off, and the terminal: the power key held, or a long press on the settings button.
+//! The phone's sheet: battery, settings, terminal, restart, power off. From the status line, the power key held, or a long press
+//! on the settings button.
 
 use mship_core::api::Op;
 use mship_liquid::geom::{Rect, rect};
@@ -10,6 +11,17 @@ use super::sheet::Page;
 use super::vmpage::{heading, paragraph};
 use crate::model;
 
+fn battery(s: &model::Status) -> String {
+    let Some(b) = s.battery else { return "No battery".into() };
+    let how = match (s.charging, s.full) {
+        (_, true) => ", full",
+        (true, _) => ", charging",
+        _ if b <= 15 => ", low",
+        _ => "",
+    };
+    format!("Battery {b} %{how}{}", s.temp.map_or(String::new(), |t| format!(", {t:.0} °C")))
+}
+
 /// the two large buttons
 const TALL: f32 = 60.0;
 
@@ -19,20 +31,22 @@ impl Page for Power {
     fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         let t = cx.theme;
         let mut y = at.y + 4.0;
-        y += heading(cx, out, "power", "Power", rect(at.x, y, at.w, 0.0)) + 8.0;
+        y += heading(cx, out, "power", "Phone", rect(at.x, y, at.w, 0.0)) + 6.0;
+        let line = |cx: &Cx, out: &mut Out, who: &str, s: &str, y: f32| paragraph(cx, out, who, s, rect(at.x + 4.0, y, at.w - 8.0, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 5);
+        y += line(cx, out, "phone-battery", &battery(&cx.model.status), y) + 18.0;
+        y += row(cx, out, rect(at.x, y, at.w, 0.0), "settings", "Settings", "Wi-Fi, display, battery, performance", t.text.bright, Some(Act::Page("settings"))) + 8.0;
+        y += row(cx, out, rect(at.x, y, at.w, 0.0), "terminal", "Terminal", "mothershipOS's own shell", t.text.bright, Some(Act::Page("terminal"))) + 24.0;
         let running = model::running(cx.model);
         let first = match running.len() {
             0 => "No VM is running.".to_string(),
             1 => format!("{} is shut down first.", running[0]),
             _ => format!("Shut down first: {}.", running.join(", ")),
         };
-        y += paragraph(cx, out, "power-first", &first, rect(at.x + 4.0, y, at.w - 8.0, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 5) + 20.0;
-        button(cx, out, rect(at.x, y, at.w, TALL), "restart", "Restart", Tone::Plain, Act::Page("reboot"));
+        let w = (at.w - 12.0) / 2.0;
+        button(cx, out, rect(at.x, y, w, TALL), "restart", "Restart", Tone::Plain, Act::Page("reboot"));
+        button(cx, out, rect(at.x + w + 12.0, y, w, TALL), "power", "Power off", Tone::Danger, Act::Page("off"));
         y += TALL + 12.0;
-        button(cx, out, rect(at.x, y, at.w, TALL), "power", "Power off", Tone::Danger, Act::Page("off"));
-        y += TALL + 24.0;
-        out.solid(rect(at.x + 12.0, y - 12.5, at.w - 24.0, 1.0), 0.5, t.text.dim.alpha(0.25));
-        y += row(cx, out, rect(at.x, y, at.w, 0.0), "terminal", "Terminal", "mothershipOS's own shell", t.text.normal, Some(Act::Page("terminal")));
+        y += line(cx, out, "power-first", &first, y);
         y + 4.0 - at.y
     }
 
@@ -40,8 +54,8 @@ impl Page for Power {
         let (op, word) = match a {
             Act::Page("reboot") => (Op::Reboot, "Restarting…"),
             Act::Page("off") => (Op::PowerOff, "Powering off…"),
-            Act::Page("terminal") => {
-                fx.wish(Wish::Page("terminal".into()));
+            Act::Page(p @ ("terminal" | "settings")) => {
+                fx.wish(Wish::Page(if *p == "settings" { "phone" } else { "terminal" }.into()));
                 fx.close = true;
                 return;
             }
@@ -72,11 +86,23 @@ mod tests {
     }
 
     #[test]
-    fn the_terminal_is_a_page_of_the_old_shell() {
-        let mut r = Run::new("3", NIO);
-        r.power();
-        r.tap(Act::Page("terminal"));
-        assert_eq!(r.app.wishes(), [Wish::Page("terminal".into())]);
+    fn settings_and_terminal_are_pages_of_the_old_shell() {
+        for (row, page) in [("terminal", "terminal"), ("settings", "phone")] {
+            let mut r = Run::new("3", NIO);
+            r.tap(Act::Status);
+            r.pass(1.0);
+            r.tap(Act::Page(row));
+            assert_eq!(r.app.wishes(), [Wish::Page(page.into())]);
+        }
+    }
+
+    #[test]
+    fn the_battery_in_words() {
+        let s = |b, charging, full, temp| battery(&model::Status { battery: b, charging, full, temp, ..Default::default() });
+        assert_eq!(s(Some(76), true, false, Some(31.2)), "Battery 76 %, charging, 31 °C");
+        assert_eq!(s(Some(100), false, true, None), "Battery 100 %, full");
+        assert_eq!(s(Some(12), false, false, None), "Battery 12 %, low");
+        assert_eq!(s(None, false, false, None), "No battery");
     }
 
     #[test]

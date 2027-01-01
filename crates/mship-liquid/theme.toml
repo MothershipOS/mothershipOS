@@ -42,7 +42,8 @@ normal = "#3fdc86"
 dim = "#6fcf9d"
 off = "#a3ada8"         # a VM that is off
 warn = "#ffb454"
-error = "#ff6b5e"
+error = "#ff8478"
+danger = "#ffece8"      # on a red button
 glow = 0.55             # light around it, 0 .. 1
 title_dot = 3.0         # one font pixel of the large title
 name_dot = 1.5          # ... of a VM's name
@@ -123,6 +124,19 @@ rim = 1.0
 gloss = 1.0
 saturation = 1.4
 glow = "#2bff8a28"
+glow_size = 10
+shadow = 0.5
+
+[glass.danger]          # a button that stops or deletes something
+tint = "#b3201ab0"
+thickness = 12
+bevel = 18
+frost = 0.6
+dispersion = 0.3
+rim = 1.0
+gloss = 1.0
+saturation = 0.5
+glow = "#ff3a2a30"
 glow_size = 10
 shadow = 0.5
 
