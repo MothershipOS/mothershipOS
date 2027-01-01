@@ -159,50 +159,134 @@ pub fn dot_px(dot: f32, scale: f32) -> f32 {
     (dot * scale).round().max(1.0)
 }
 
-/// How large a line is (dp), as the renderer draws it at `scale` px per dp.
-pub fn measure(text: &str, face: Face, dot: f32, scale: f32) -> Vec2 {
-    let (w, h) = cell(face);
-    let d = dot_px(dot, scale) / scale;
-    vec2(text.chars().count() as f32 * w as f32 * d, h as f32 * d)
+/// Empty columns between one letter's ink and the next one's, and what a space adds (font pixels).
+fn spacing(face: Face) -> (i32, i32) {
+    match face {
+        Face::Small => (2, 4),
+        Face::Regular | Face::Bold => (2, 5),
+    }
 }
 
-/// How many letters fit into `width` dp; the little extra keeps a line's own width from losing its last letter to rounding.
-fn cells(face: Face, dot: f32, scale: f32, width: f32) -> usize {
-    (width / measure("x", face, dot, scale).x + 1e-3).floor().max(0.0) as usize
+/// The columns with ink: the first one and how many; none for a blank letter.
+fn ink(g: Glyph) -> Option<(i32, i32)> {
+    let all = g.rows.iter().fold(0u32, |a, r| a | r);
+    let left = all.leading_zeros() + g.w - 32;
+    (all != 0).then(|| (left as i32, (32 - all.leading_zeros() - all.trailing_zeros()) as i32))
+}
+
+/// Where the next letter goes, one letter after another. Letters are as wide as their ink; digits all as wide as the widest, so
+/// that a clock or a percentage stays still.
+struct Pen {
+    face: Face,
+    digit: i32,
+    /// where the next ink starts
+    x: i32,
+    /// where the line ends: after the last ink or space
+    end: i32,
+}
+
+impl Pen {
+    fn new(face: Face) -> Pen {
+        let digit = ('0'..='9').filter_map(|c| ink(glyph(face, c))).map(|i| i.1).max().unwrap_or(0);
+        Pen { face, digit, x: 0, end: 0 }
+    }
+
+    /// The x of the letter's cell.
+    fn put(&mut self, c: char) -> i32 {
+        let (gap, space) = spacing(self.face);
+        let Some((left, mut w)) = ink(glyph(self.face, c)) else {
+            let at = self.x;
+            self.x += space;
+            self.end = self.x;
+            return at;
+        };
+        let mut at = self.x - left;
+        if c.is_ascii_digit() {
+            at += (self.digit - w) / 2;
+            w = self.digit;
+        }
+        self.end = self.x + w;
+        self.x = self.end + gap;
+        at
+    }
+}
+
+/// Each letter with the x of its cell (font pixels, may be negative: the first letter's ink begins at 0), and the line's width.
+pub fn place(text: &str, face: Face) -> (Vec<(char, i32)>, i32) {
+    let mut pen = Pen::new(face);
+    let letters = text.chars().map(|c| (c, pen.put(c))).collect();
+    (letters, pen.end)
+}
+
+/// The width of `place`, without the list.
+fn width_of(text: impl Iterator<Item = char>, face: Face) -> i32 {
+    let mut pen = Pen::new(face);
+    text.for_each(|c| {
+        pen.put(c);
+    });
+    pen.end
+}
+
+/// The x (font pixels) for a caret one pixel wide before letter `index`: the blank column left of it, -1 at the start.
+pub fn caret(text: &str, face: Face, index: usize) -> i32 {
+    let mut pen = Pen::new(face);
+    text.chars().take(index).for_each(|c| {
+        pen.put(c);
+    });
+    pen.x - 1
+}
+
+/// How large a line is (dp), as the renderer draws it at `scale` px per dp.
+pub fn measure(text: &str, face: Face, dot: f32, scale: f32) -> Vec2 {
+    let d = dot_px(dot, scale) / scale;
+    vec2(width_of(text.chars(), face) as f32 * d, cell(face).1 as f32 * d)
+}
+
+/// How many font pixels fit into `width` dp; the little extra keeps a line's own width from losing its last letter to rounding.
+fn room(dot: f32, scale: f32, width: f32) -> i32 {
+    (width * scale / dot_px(dot, scale) + 1e-3).floor() as i32
 }
 
 /// The text in at most `width` dp, cut with "…".
 pub fn fit(text: &str, face: Face, dot: f32, scale: f32, width: f32) -> String {
-    let n = cells(face, dot, scale, width);
-    if text.chars().count() <= n {
+    let room = room(dot, scale, width);
+    if width_of(text.chars(), face) <= room {
         return text.into();
     }
-    let cut: String = text.chars().take(n.saturating_sub(1)).collect();
-    if n == 0 { String::new() } else { format!("{}…", cut.trim_end()) }
+    let mut best = String::new();
+    for (end, _) in text.char_indices() {
+        let head = text[..end].trim_end();
+        if width_of(head.chars().chain(['…']), face) > room {
+            break;
+        }
+        best = format!("{head}…");
+    }
+    best
 }
 
-/// Words into lines of at most `width` dp (a word that is longer is broken).
+/// Words into lines of at most `width` dp (a word that is longer is broken; a line has one letter at least).
 pub fn wrap(text: &str, face: Face, dot: f32, scale: f32, width: f32) -> Vec<String> {
-    let n = cells(face, dot, scale, width).max(1);
+    let room = room(dot, scale, width);
+    let fits = |s: &str| width_of(s.chars(), face) <= room;
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
-        let mut word: Vec<char> = word.chars().collect();
-        loop {
-            let line = lines.last_mut().unwrap();
-            let used = line.chars().count();
-            let gap = usize::from(used > 0);
-            if used + gap + word.len() <= n {
-                line.extend(std::iter::repeat_n(' ', gap).chain(word));
-                break;
-            }
-            if used == 0 {
-                line.extend(word.drain(..n));
-            }
+        let line = lines.last_mut().unwrap();
+        let longer = if line.is_empty() { word.into() } else { format!("{line} {word}") };
+        if fits(&longer) {
+            *line = longer;
+            continue;
+        }
+        if !line.is_empty() {
             lines.push(String::new());
         }
-    }
-    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
-        lines.pop();
+        for c in word.chars() {
+            let line = lines.last_mut().unwrap();
+            line.push(c);
+            if !fits(line) && line.chars().count() > 1 {
+                line.pop();
+                lines.push(c.into());
+            }
+        }
     }
     lines
 }
@@ -314,27 +398,113 @@ mod tests {
         assert_eq!(clean(""), "");
     }
 
+    /// The pixels of a placed line.
+    fn ink_of(text: &str, face: Face) -> Vec<Vec<(i32, i32)>> {
+        let on = |(c, at): (char, i32)| {
+            let g = glyph(face, c);
+            (0..g.h).flat_map(|y| (0..g.w).filter(move |x| g.on(*x, y)).map(move |x| (at + x as i32, y as i32))).collect()
+        };
+        place(text, face).0.into_iter().map(on).collect()
+    }
+
+    fn printable() -> impl Iterator<Item = char> {
+        (' '..='~').chain(['…', 'Ž', 'ł', 'W', 'ш'])
+    }
+
+    #[test]
+    fn no_two_letters_touch_and_the_first_starts_at_the_left() {
+        for face in FACES {
+            for a in printable() {
+                for b in printable() {
+                    let text = String::from_iter([a, b]);
+                    let ink = ink_of(&text, face);
+                    let apart = ink[0].iter().all(|p| ink[1].iter().all(|q| q.0 - p.0 > 2));
+                    assert!(apart, "{face:?} {text}");
+                }
+                if let Some(left) = ink_of(&a.to_string(), face)[0].iter().map(|p| p.0).min() {
+                    // a narrow digit stands in the middle of a digit's width
+                    assert!(left == 0 || a.is_ascii_digit() && left == 1, "{face:?} {a} {left}");
+                }
+                let (letters, width) = place(&a.to_string(), face);
+                assert_eq!((letters.len(), width > 0), (1, true));
+            }
+        }
+    }
+
+    #[test]
+    fn digits_are_equally_wide_and_so_is_every_colon() {
+        for face in FACES {
+            let w = |t: &str| place(t, face).1;
+            for d in '0'..='9' {
+                assert_eq!(w(&format!("1{d}:{d}0%")), w("10:00%"), "{face:?} {d}");
+                assert_eq!(caret(&format!("{d}{d}"), face, 1), caret("00", face, 1));
+            }
+            assert!(w("i:") < w("m0"));
+            assert_eq!(w(""), 0);
+        }
+    }
+
+    #[test]
+    fn the_caret_stands_before_its_letter() {
+        for face in FACES {
+            let text = "Lift 1 tb.";
+            assert_eq!(caret(text, face, 0), -1);
+            for (i, ink) in ink_of(text, face).iter().enumerate() {
+                if let Some(left) = ink.iter().map(|p| p.0).min().filter(|_| !text.as_bytes()[i].is_ascii_digit()) {
+                    assert_eq!(caret(text, face, i), left - 1);
+                }
+            }
+            assert_eq!(caret(text, face, 99), place(text, face).1 + 1);
+        }
+    }
+
     #[test]
     fn a_long_text_is_cut_with_an_ellipsis() {
-        let one = measure("x", Face::Regular, 2.0, 2.75).x;
-        assert_eq!(fit("PixelOS", Face::Regular, 2.0, 2.75, one * 7.0), "PixelOS");
-        assert_eq!(fit("PixelOS", Face::Regular, 2.0, 2.75, one * 6.0), "Pixel…");
-        assert_eq!(fit("My phone", Face::Regular, 2.0, 2.75, one * 4.0), "My…");
-        assert_eq!(fit("PixelOS", Face::Regular, 2.0, 2.75, one * 0.5), "");
-        assert_eq!(fit("", Face::Regular, 2.0, 2.75, 0.0), "");
-        for n in 1..60 {
-            let text = "x".repeat(n);
-            assert_eq!(fit(&text, Face::Small, 1.3, 2.75, measure(&text, Face::Small, 1.3, 2.75).x), text);
+        let (face, dot, scale) = (Face::Regular, 2.0, 2.75);
+        let w = |t: &str| measure(t, face, dot, scale).x;
+        assert_eq!(fit("PixelOS", face, dot, scale, w("PixelOS")), "PixelOS");
+        assert_eq!(fit("PixelOS", face, dot, scale, w("Pixel…")), "Pixel…");
+        assert_eq!(fit("My phone", face, dot, scale, w("My p…") - 0.1), "My…");
+        assert_eq!(fit("PixelOS", face, dot, scale, w("…") - 0.1), "");
+        assert_eq!(fit("", face, dot, scale, 0.0), "");
+    }
+
+    #[test]
+    fn fitted_and_wrapped_lines_are_never_too_wide() {
+        let text = "Žofie's ubuntu 26.04 — WWW.mmmmmmmmmm iiiiiiiiiii 1111 :)";
+        for face in FACES {
+            for width in 20..300 {
+                let width = width as f32;
+                let fits = |s: &str| measure(s, face, 1.3, 2.75).x <= width + 0.01;
+                assert!(fits(&fit(text, face, 1.3, 2.75, width)));
+                let lines = wrap(text, face, 1.3, 2.75, width);
+                assert!(lines.iter().all(|l| fits(l)), "{face:?} {width} {lines:?}");
+                assert_eq!(lines.concat().replace(' ', ""), text.replace(' ', ""));
+            }
         }
     }
 
     #[test]
     fn words_wrap_and_a_long_one_is_broken() {
-        let wrap = |t, n: f32| wrap(t, Face::Small, 1.0, 1.0, n * 6.0);
-        assert_eq!(wrap("one two three", 7.0), ["one two", "three"]);
-        assert_eq!(wrap("a abcdefghij b", 4.0), ["a", "abcd", "efgh", "ij b"]);
-        assert_eq!(wrap("abcd", 4.0), ["abcd"]);
-        assert_eq!(wrap("", 4.0), [""]);
-        assert_eq!(wrap("ab", 0.0), ["a", "b"]);
+        let wrap = |t, w: &str| wrap(t, Face::Small, 1.0, 1.0, measure(w, Face::Small, 1.0, 1.0).x);
+        assert_eq!(wrap("one two three", "one two"), ["one two", "three"]);
+        assert_eq!(wrap("a abcdefgh b", "abcd"), ["a", "abcd", "efgh", "b"]);
+        assert_eq!(wrap("abcd", "abcd"), ["abcd"]);
+        assert_eq!(wrap("", "abcd"), [""]);
+        assert_eq!(wrap("ab", ""), ["a", "b"]);
+    }
+
+    /// `cargo test -p mship-liquid --lib print_some_words -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn print_some_words() {
+        for face in FACES {
+            let text = "mothershipOS PixelOS rtfl LT AV 1.,'";
+            let ink: Vec<(i32, i32)> = ink_of(text, face).concat();
+            for y in 0..cell(face).1 as i32 {
+                let row: String = (0..place(text, face).1).map(|x| if ink.contains(&(x, y)) { '#' } else { ' ' }).collect();
+                println!("{row}");
+            }
+        }
     }
 }
