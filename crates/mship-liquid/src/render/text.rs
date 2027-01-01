@@ -9,7 +9,7 @@ use skia_safe::{BlendMode, Canvas, Image, Mesh, Paint, Rect, Surface};
 
 use super::fx::{DROP_STRIDE, Shaders, Uniforms};
 use super::steps::{copy, linear};
-use super::Gpu;
+use super::{Again, Gpu};
 use crate::font;
 use crate::geom::{Vec2, vec2};
 use crate::scene::{Face, Text};
@@ -273,20 +273,20 @@ impl Lines {
         key
     }
 
-    /// Make the textures of `keys` that are missing or flow. True while something flows.
-    pub fn prepare(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, keys: &[u64], now: f64, frame: u64) -> Result<bool, String> {
+    /// Make the textures of `keys` that are missing or flow. What needs another frame.
+    pub fn prepare(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, keys: &[u64], now: f64, frame: u64) -> Result<Vec<Again>, String> {
         if self.liquid.as_ref() != Some(&theme.liquid) {
             self.liquid = Some(theme.liquid);
             self.lines.values_mut().for_each(|l| l.made = None);
         }
         let mut live = vec![];
-        let mut flowing = false;
+        let mut again = vec![];
         let mut baked = 0;
         for &k in keys {
             let Some(line) = self.lines.get_mut(&k) else { continue };
             if let Some((since, time)) = line.flow {
                 if now - since < time as f64 {
-                    flowing = true;
+                    again.push(Again::Flows(k));
                 } else {
                     line.flow = None;
                     line.mesh = None;
@@ -303,7 +303,7 @@ impl Lines {
                 baked += 1;
             } else if line.flow.is_none() {
                 // its turn is in the next frame
-                flowing = true;
+                again.push(Again::Waits(k));
             }
             live.push(k);
         }
@@ -312,7 +312,7 @@ impl Lines {
                 (self.field, self.light, self.shared) = (None, None, None);
             }
             self.tidy(frame);
-            return Ok(flowing);
+            return Ok(again);
         }
         self.idle_since = frame;
         // places in the shared textures, in rows
@@ -341,7 +341,7 @@ impl Lines {
             self.round(gpu, sh, theme, &places, (wide, y + row), several, now)?;
         }
         self.tidy(frame);
-        Ok(flowing)
+        Ok(again)
     }
 
     #[allow(clippy::too_many_arguments)]

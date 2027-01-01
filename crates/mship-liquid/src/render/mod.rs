@@ -38,6 +38,19 @@ pub struct Stats {
     pub draws: u64,
     /// shader programs the driver had to make in it: none after [`Renderer::warm_up`]
     pub programs: u64,
+    /// why [`Renderer::draw`] asked for another frame; empty: it didn't
+    pub again: Vec<Again>,
+}
+
+/// Something that isn't finished with this frame. Each ends by itself as long as the scene and the theme stay the same.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Again {
+    /// This text flows (its key: [`crate::scene::Text::id`], or one made from it when two have the same): `flow_time` after it changed.
+    Flows(u64),
+    /// This text rests, but hasn't got its own texture yet: a few lines get theirs in each frame.
+    Waits(u64),
+    /// This picture is drawn from another size: the next frame has it in its own.
+    Scaled(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,9 +162,12 @@ struct Page {
     items: Vec<Item>,
     parallax: f32,
     tilt: Vec2,
+    size: Vec2,
+    px: (u32, u32),
+    theme: Theme,
     steps: Steps,
-    /// a text on it was on its way
-    flowed: bool,
+    /// no text on it was on its way, and no picture drawn from another size
+    finished: bool,
     used: u64,
 }
 
@@ -255,17 +271,21 @@ impl Renderer {
         self.gpu.passes.clear();
         // the backend, or the last reader of pixels, may have used the same context
         self.gpu.skia.reset(None);
-        let flows = self.frame(scene, theme, fbo, px, now);
+        let again = self.frame(scene, theme, fbo, px, now);
         let sent = self.gpu.skia.flush_and_submit().map(|_| ()).map_err(|e| format!("Skia: {e:?}"));
         self.lines.forget_shared();
-        let flows = flows?;
+        let again = again?;
         sent?;
         let mut passes = std::mem::take(&mut self.gpu.passes);
         if self.gpu.timing && let Some(times) = self.gpu.gl.times() {
             passes.iter_mut().zip(times).for_each(|(p, t)| p.gpu_ms = Some(t.1));
         }
-        self.stats = Stats { passes, draws: gl::DRAWS.get() - draws, programs: gl::PROGRAMS.get() - programs };
-        Ok(flows)
+        if again != self.stats.again {
+            log::debug!("frame {}: another one is due for {again:?}", self.frame);
+        }
+        let more = !again.is_empty();
+        self.stats = Stats { passes, draws: gl::DRAWS.get() - draws, programs: gl::PROGRAMS.get() - programs, again };
+        Ok(more)
     }
 
     pub fn stats(&self) -> &Stats {
@@ -279,7 +299,7 @@ impl Renderer {
         self.gpu.timing
     }
 
-    fn frame(&mut self, scene: &Scene, theme: &Theme, fbo: u32, px: (u32, u32), now: f64) -> Result<bool, String> {
+    fn frame(&mut self, scene: &Scene, theme: &Theme, fbo: u32, px: (u32, u32), now: f64) -> Result<Vec<Again>, String> {
         let scale = px.0 as f32 / scene.size.x;
         if self.back.as_ref().is_none_or(|(t, p, _)| *p != px || t.background != theme.background) {
             self.back = None;
@@ -296,7 +316,7 @@ impl Renderer {
                 keys.push(p.text);
             }
         }
-        let mut flows = self.lines.prepare(&mut self.gpu, &self.shaders, theme, &keys, now, self.frame)?;
+        let mut again = self.lines.prepare(&mut self.gpu, &self.shaders, theme, &keys, now, self.frame)?;
 
         // pages that lie under something, the lowest first
         let backdrops: Vec<(usize, f32, Color)> = (scene.items.iter().enumerate())
@@ -323,9 +343,8 @@ impl Renderer {
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         // what is under a page that hides it isn't drawn
         let first = backdrops.iter().rposition(|b| b.1 >= PAGE_GONE).map_or(0, |i| i + 1);
-        let mut later = false;
         // pictures are uploaded before the pass begins
-        let images: Vec<Option<Image>> = placed.iter().map(|p| picture(p, pictures, &mut self.gpu, frame, &mut later)).collect();
+        let images: Vec<Option<Image>> = placed.iter().map(|p| picture(p, pictures, &mut self.gpu, frame, &mut again)).collect();
         let parallax = scene.parallax * scale;
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
             let all = skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32);
@@ -346,25 +365,26 @@ impl Renderer {
         });
         self.screen = Some((fbo, px, surface));
         done?;
-        flows |= later;
-        Ok(flows)
+        Ok(again)
     }
 
     /// The page before the backdrop `d`, made again only when it changed.
     #[allow(clippy::too_many_arguments)]
     fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, end: usize, px: (u32, u32)) -> Result<(), String> {
         let items = &scene.items[..end];
-        let same = self.pages.get(d).is_some_and(|p| p.items == items && p.parallax == scene.parallax && p.tilt == scene.tilt);
+        let same = self.pages.get(d).is_some_and(|p| {
+            p.items == items && p.parallax == scene.parallax && p.tilt == scene.tilt && p.px == px && p.size == scene.size && p.theme == *theme
+        });
         // text that flows changes a page without changing its items; once more when it has arrived
         let flows = placed.iter().any(|p| p.depth <= d && self.lines.flows(p.text));
-        let same = same && !flows && !self.pages[d].flowed;
+        let same = same && !flows && self.pages[d].finished;
         if same && self.pages[d].used + 1 >= self.frame {
             self.pages[d].used = self.frame;
             return Ok(());
         }
         let small = (px.0.div_ceil(PAGE_DIV), px.1.div_ceil(PAGE_DIV));
         let k = 1.0 / PAGE_DIV as f32;
-        let mut later = false;
+        let mut later = vec![];
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth <= d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
         let (sh, lines) = (&self.shaders, &self.lines);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
@@ -388,7 +408,18 @@ impl Renderer {
         })?;
         let steps = Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)?;
         self.pages.truncate(d);
-        self.pages.push(Page { items: items.to_vec(), parallax: scene.parallax, tilt: scene.tilt, steps, flowed: flows, used: self.frame });
+        self.pages.push(Page {
+            items: items.to_vec(),
+            parallax: scene.parallax,
+            tilt: scene.tilt,
+            size: scene.size,
+            px,
+            theme: theme.clone(),
+            steps,
+            // the screen asks for the same pictures, so it is the one that asks for the next frame
+            finished: !flows && later.is_empty(),
+            used: self.frame,
+        });
         Ok(())
     }
 
@@ -465,11 +496,16 @@ fn over(a: Color, b: Color) -> Color {
     Color { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b), a: alpha }
 }
 
-fn picture(p: &Placed, pictures: &mut picture::Pictures, gpu: &mut Gpu, frame: u64, later: &mut bool) -> Option<Image> {
+fn picture(p: &Placed, pictures: &mut picture::Pictures, gpu: &mut Gpu, frame: u64, again: &mut Vec<Again>) -> Option<Image> {
     let Item::Picture(i) = p.item else { return None };
     let r = p.rect(i.rect);
     let most = 1024.0;
-    pictures.get(gpu, &i.image, r.w.round().clamp(1.0, most) as u32, r.h.round().clamp(1.0, most) as u32, frame, later)
+    let mut later = false;
+    let image = pictures.get(gpu, &i.image, r.w.round().clamp(1.0, most) as u32, r.h.round().clamp(1.0, most) as u32, frame, &mut later);
+    if later {
+        again.push(Again::Scaled(i.image.key.clone()));
+    }
+    image
 }
 
 /// how far a glass's shadow and light reach (px)

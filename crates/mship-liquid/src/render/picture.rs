@@ -13,10 +13,13 @@ const MOST: usize = 48 << 20;
 
 #[derive(Default)]
 pub struct Pictures {
-    kept: HashMap<(String, u32, u32), Kept>,
-    /// key -> the size last asked for
-    asked: HashMap<String, (u32, u32)>,
+    kept: HashMap<Id, Kept>,
+    /// sizes that were asked for and not there, with the frame: only those of this frame and the last one
+    asked: HashMap<Id, u64>,
 }
+
+/// key and size (px)
+type Id = (String, u32, u32);
 
 struct Kept {
     /// None: it can't be drawn (said once in the log)
@@ -25,16 +28,20 @@ struct Kept {
 }
 
 impl Pictures {
-    /// The picture at about `w` x `h` px. While its size moves it is the nearest one there is, and `later` becomes true.
+    /// The picture at `w` x `h` px. A new size is made when two frames in a row ask for it: one that moves would be another picture
+    /// in each frame. Until then it is the nearest one there is, and `later` becomes true.
     pub fn get(&mut self, gpu: &mut Gpu, p: &scene::Image, w: u32, h: u32, frame: u64, later: &mut bool) -> Option<Image> {
         let id = (p.key.clone(), w, h);
         if !self.kept.contains_key(&id) {
-            let steady = self.asked.insert(p.key.clone(), (w, h)) == Some((w, h));
+            let steady = self.asked.get(&id).is_some_and(|f| f + 1 == frame);
             let near = self.kept.iter_mut().filter(|(k, v)| k.0 == p.key && v.image.is_some()).min_by_key(|(k, _)| k.1.abs_diff(w));
             if let Some((_, near)) = near.filter(|_| !steady) {
                 *later = true;
                 near.used = frame;
-                return near.image.clone();
+                let image = near.image.clone();
+                self.asked.retain(|_, f| *f + 1 >= frame);
+                self.asked.insert(id, frame);
+                return image;
             }
             let image = draw(&p.data, w, h).and_then(|i| {
                 skia_safe::gpu::images::texture_from_image(&mut gpu.skia, &i, skia_safe::gpu::Mipmapped::No, skia_safe::gpu::Budgeted::No)
@@ -49,15 +56,15 @@ impl Pictures {
         k.image.clone()
     }
 
+    /// What the last frame showed stays, even if that is too much: this one is about to ask for it.
     fn make_room(&mut self, more: usize, frame: u64) {
-        let size = |k: &(String, u32, u32)| (k.1 * k.2 * 4) as usize;
+        let size = |k: &Id| (k.1 * k.2 * 4) as usize;
         let mut sum = more + self.kept.keys().map(size).sum::<usize>();
         while sum > MOST {
-            let Some((old, _)) = self.kept.iter().filter(|k| k.1.used < frame).min_by_key(|k| k.1.used) else { return };
+            let Some((old, _)) = self.kept.iter().filter(|k| k.1.used + 1 < frame).min_by_key(|k| k.1.used) else { return };
             let old = old.clone();
             sum -= size(&old);
             self.kept.remove(&old);
-            self.asked.remove(&old.0);
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::offscreen::Offscreen;
+use mship_liquid::render::Again;
 use mship_liquid::sample::{self, Look};
 use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
 use mship_liquid::theme::Theme;
@@ -252,4 +253,105 @@ fn odd_sizes_and_values_dont_matter() {
     }
     o.draw(&Scene::default(), &t, 3.0).unwrap();
     o.renderer.draw(&scene(items), &t, 0, (0, 0), 4.0).unwrap();
+}
+
+const SIGN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 3L21 12L3 21Z M14 2h8v3h-8z" fill="white"/></svg>"#;
+
+/// A symbol, `d` dp wide.
+fn sign(key: &str, x: f32, y: f32, d: f32) -> Item {
+    Item::Picture(Picture { image: sample::image(key, SIGN), rect: rect(x, y, d, d), opacity: 1.0, saturation: 1.0, tint: None })
+}
+
+/// It rests within `most` frames, and then looks as if nothing had been drawn before.
+fn soon_like_new(o: &mut Offscreen, s: &Scene, t: &Theme, now: &mut f64, most: usize) {
+    let mut n = 1;
+    while o.draw(s, t, *now).unwrap() {
+        n += 1;
+        *now += 0.01;
+        assert!(n <= most, "no rest after {most} frames");
+    }
+    let Some(mut new) = gpu(PX) else { return };
+    let new = rest(&mut new, s, t, &mut 0.0);
+    assert_eq!(differ(&o.pixels(), &new, rect(0.0, 0.0, 393.0, 400.0), 2), 0, "not as a new one");
+}
+
+#[test]
+fn a_symbol_at_several_new_sizes_gets_sharp_at_each() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    rest(&mut o, &scene(vec![sign("a", 20.0, 20.0, 22.0)]), &t, &mut now);
+    let both = |a: f32, b: f32| scene(vec![sign("a", 20.0, 20.0, a), sign("a", 150.0, 20.0, b)]);
+    soon_like_new(&mut o, &both(32.0, 20.0), &t, &mut now, 3);
+    // sizes that move, each its own way
+    for i in 0..40 {
+        now += 0.01;
+        o.draw(&both(32.0 + i as f32, 90.0 - i as f32), &t, now).unwrap();
+    }
+    soon_like_new(&mut o, &both(72.0, 50.0), &t, &mut now, 3);
+}
+
+#[test]
+fn symbols_on_a_page_below_a_sheet_get_sharp_too() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    // hardly blurred, so that it shows
+    let below = |d: f32| scene(vec![sign("a", 50.0, 50.0, d), Item::Backdrop { blur: 0.3, dim: Color::hex(0) }, sign("a", 300.0, 300.0, 30.0)]);
+    rest(&mut o, &below(10.0), &t, &mut now);
+    soon_like_new(&mut o, &below(250.0), &t, &mut now, 3);
+}
+
+#[test]
+fn more_pictures_than_are_kept_come_to_rest() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let all = |d: f32| scene((0..14).map(|i| sign(&format!("p{i}"), 0.0, 0.0, d)).collect());
+    rest(&mut o, &all(10.0), &t, &mut now);
+    soon_like_new(&mut o, &all(512.0), &t, &mut now, 3);
+}
+
+#[test]
+fn a_page_below_a_sheet_follows_the_theme_and_the_size() {
+    let Some(mut o) = gpu(PX) else { return };
+    let mut t = Theme::default();
+    let mut now = 0.0;
+    let mut s = scene(vec![Item::Glass(glass(&t, rect(40.0, 40.0, 300.0, 300.0))), Item::Backdrop { blur: 0.5, dim: Color::hex(0) }]);
+    rest(&mut o, &s, &t, &mut now);
+    (t.background.top, t.background.bottom) = (Color::hex(0xc02020ff), Color::hex(0x2020c0ff));
+    soon_like_new(&mut o, &s, &t, &mut now, 1);
+    t.light.strength = 0.0;
+    soon_like_new(&mut o, &s, &t, &mut now, 1);
+    s.size = vec2(600.0, 610.0);
+    soon_like_new(&mut o, &s, &t, &mut now, 1);
+}
+
+#[test]
+fn every_reason_for_another_frame_is_named_and_ends() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let lines = |w: &str| scene((0..30).map(|i| Item::Text(Text { id: i, pos: vec2(10.0, i as f32 * 12.0), ..word(w, 1.0, Face::Small) })).collect());
+    let time = t.liquid.flow_time as f64;
+    for (now, w) in [(10.0, "one"), (20.0, "two")] {
+        for at in [0.0, 0.5, 0.99] {
+            let more = o.draw(&lines(w), &t, now + at * time).unwrap();
+            let flow = o.renderer.stats().again.iter().filter(|a| matches!(a, Again::Flows(_))).count();
+            // new text comes faster than changed text
+            assert!(flow == 30 && more || w == "one" && at > 0.5, "{w} {at} {flow}");
+        }
+        // 30 lines, a few a frame, without any time going by
+        let mut left = vec![];
+        while o.draw(&lines(w), &t, now + time).unwrap() {
+            let again = &o.renderer.stats().again;
+            assert!(again.iter().all(|a| matches!(a, Again::Waits(_))), "{again:?}");
+            left.push(again.len());
+            assert!(left.len() < 5, "{left:?}");
+        }
+        assert!(o.renderer.stats().again.is_empty() && left.is_sorted_by(|a, b| a > b), "{left:?}");
+    }
+    let mut now = 30.0;
+    rest(&mut o, &scene(vec![sign("a", 20.0, 20.0, 22.0)]), &t, &mut now);
+    assert!(o.draw(&scene(vec![sign("a", 20.0, 20.0, 40.0)]), &t, now).unwrap());
+    assert_eq!(o.renderer.stats().again, [Again::Scaled("a".into())]);
 }

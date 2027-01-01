@@ -37,8 +37,13 @@ impl Context {
         let context = e
             .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::CONTEXT_MINOR_VERSION, 0, egl::NONE])
             .map_err(|x| fail("context", x))?;
-        e.make_current(display, None, None, Some(context)).map_err(|x| fail("make current", x))?;
-        Ok(Context { display, context })
+        let c = Context { display, context };
+        c.make_current()?;
+        Ok(c)
+    }
+
+    fn make_current(&self) -> Result<(), String> {
+        egl::API.make_current(self.display, None, None, Some(self.context)).map_err(|e| format!("EGL: make current: {e}"))
     }
 
     /// For [`Renderer::new`].
@@ -55,13 +60,21 @@ impl Drop for Context {
     }
 }
 
-/// A renderer and a framebuffer of any size, without a window.
+/// A renderer and a framebuffer of any size, without a window. There can be several in a thread; who calls the `renderer` itself
+/// has to do so with the one made or used last.
 pub struct Offscreen {
     // dropped before its context
     pub renderer: Renderer,
     px: (u32, u32),
     fbo: u32,
-    _context: Context,
+    context: Context,
+}
+
+impl Drop for Offscreen {
+    fn drop(&mut self) {
+        // the renderer frees its textures: not those of another one that was used last
+        let _ = self.context.make_current();
+    }
 }
 
 impl Offscreen {
@@ -69,7 +82,7 @@ impl Offscreen {
         let context = Context::new()?;
         let renderer = Renderer::new(Context::load)?;
         let fbo = framebuffer(px)?;
-        Ok(Offscreen { renderer, px, fbo, _context: context })
+        Ok(Offscreen { renderer, px, fbo, context })
     }
 
     pub fn px(&self) -> (u32, u32) {
@@ -78,6 +91,7 @@ impl Offscreen {
 
     /// As [`Renderer::draw`].
     pub fn draw(&mut self, scene: &Scene, theme: &Theme, now: f64) -> Result<bool, String> {
+        self.context.make_current()?;
         self.renderer.draw(scene, theme, self.fbo, self.px, now)
     }
 
@@ -85,6 +99,7 @@ impl Offscreen {
     pub fn pixels(&mut self) -> Vec<u8> {
         let (w, h) = (self.px.0 as usize, self.px.1 as usize);
         let mut up = vec![0u8; w * h * 4];
+        self.context.make_current().expect("its own context");
         unsafe {
             gl::<extern "C" fn(u32, u32)>("glBindFramebuffer")(FRAMEBUFFER, self.fbo);
             gl::<extern "C" fn(u32, i32)>("glPixelStorei")(0x0D05, 1);
