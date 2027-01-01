@@ -1,6 +1,6 @@
 # The image `cargo xtask` runs in: checks the workspace, and cross-compiles it for the phone (aarch64) to try a program out
-# (mship-dev try). The arm64 -dev packages give the shell and the presenter their libraries (GTK 4, libadwaita, libdrm,
-# GBM); what goes on a phone is built with ./build.
+# (mship-dev try). The arm64 -dev packages give the shell, the presenter and the home screen their libraries (GTK 4,
+# libadwaita, libdrm, GBM, EGL), the others let the home screen's tests link; what goes on a phone is built with ./build.
 FROM ubuntu:26.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN dpkg --add-architecture arm64 \
@@ -10,6 +10,8 @@ RUN dpkg --add-architecture arm64 \
 	ca-certificates curl git pkg-config build-essential clang \
 	gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
 	libgtk-4-dev:arm64 libadwaita-1-dev:arm64 libdrm-dev:arm64 libwayland-dev:arm64 libudev-dev:arm64 libgbm-dev:arm64 \
+	libegl-dev:arm64 libgles-dev:arm64 libxkbcommon-dev:arm64 libfontconfig-dev:arm64 \
+	libegl-dev libgles-dev libwayland-dev libxkbcommon-dev libfontconfig-dev xkb-data \
 	libdbus-1-dev:arm64 libgdk-pixbuf-2.0-dev:arm64 e2fsprogs python3 device-tree-compiler busybox \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
