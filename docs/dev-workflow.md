@@ -74,15 +74,21 @@ no test result counts then. A program linked with the PC's newer libraries doesn
 whole session.
 
 ## The home screen, on a PC
+From the repository's folder, in a terminal of a Wayland desktop; it needs a GPU:
 
 ```
-cargo run -p mship-home -- --sim                                            # a phone-shaped window, simulated VMs
-cargo run -p mship-home -- --sim=states --theme crates/mship-liquid/theme.toml --inset 24
+cargo run -p mship-home -- --sim --theme crates/mship-liquid/theme.toml
 ```
 
-Saving the theme's file changes the window at once. The mouse is the finger; `--help` says what else there is. It needs Wayland
-and a GPU. With `MSHIP_LOG=debug` it tells how many pictures it drew before each rest: at rest none. On the phone the same look
-is changed in `/var/lib/mothership/config/theme.toml`.
+A phone-shaped window with simulated VMs; the mouse is the finger. `--sim=states --inset 24` shows every state of a VM and a
+camera's cutout; `--help` says what else there is. With `MSHIP_LOG=debug` it tells how many pictures it drew before each rest: at
+rest none.
+
+The look is the theme file, and saving it changes the window at once:
+- on the PC the one `--theme` names: `crates/mship-liquid/theme.toml` is the built-in look with every value explained (a change to
+  it is in the next build), or a copy of it anywhere. Without `--theme` it is the built-in look
+- on the phone `/var/lib/mothership/config/theme.toml`, only the values that are to differ; it isn't there at first and is kept
+  over updates
 
 ## VMs
 mothershipOS builds no VM. Each VM repository has its own build; the phone installs it with
