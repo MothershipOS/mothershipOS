@@ -13,6 +13,7 @@ pub const HELP: &str = "mship-home [--sim[=<scene>]] [--theme <file>] [--size <w
   --theme <file>    the look (crates/mship-liquid/theme.toml says what there is); followed while it runs
   --size <w>x<h>    the window on a PC (432x864)
   --inset <px>      hidden at the top, a camera cutout (on a phone: its device.json)
+  --start           for sway.conf: have systemd run it (mship-home.service), again after a crash
 
 MSHIP_LOG=debug tells what it does, and how often it draws.";
 
@@ -24,6 +25,8 @@ pub struct Args {
     pub inset: Option<u32>,
     /// the panel itself, without a compositor (only in a build with the feature `drm`)
     pub drm: bool,
+    /// only have the service started (sway.conf)
+    pub start: bool,
     pub help: bool,
 }
 
@@ -49,6 +52,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 a.inset = Some(v.parse().ok().filter(|n| *n <= 1000).ok_or(format!("{v} is no number of pixels"))?);
             }
             "--drm" if cfg!(feature = "drm") => a.drm = true,
+            "--start" => a.start = true,
             "--help" | "-h" => a.help = true,
             _ => return Err(format!("{name} is unknown (mship-home --help)")),
         }

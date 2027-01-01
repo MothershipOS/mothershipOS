@@ -1,0 +1,19 @@
+[Unit]
+Description=mothershipOS home screen (mship-home), started again after a crash
+# no After=mship-sway.service: that is "started" only once this is on the screen (splash-in waits for it).
+# The file goes with sway; the next sway writes it again and mship-home.path starts this
+ConditionPathExists=/run/mship-wayland/home.env
+# never given up: the phone has no other screen
+StartLimitIntervalSec=0
+
+[Service]
+User=mship
+WorkingDirectory=~
+Environment=XDG_RUNTIME_DIR=/run/mship-wayland
+EnvironmentFile=/run/mship-wayland/home.env
+ExecStart=/usr/local/bin/mship-home
+Restart=always
+RestartSec=2
+# a crash, or the kernel OOM-killing one of them, doesn't end what was started from here: the GTK shell's pages
+KillMode=process
+OOMPolicy=continue

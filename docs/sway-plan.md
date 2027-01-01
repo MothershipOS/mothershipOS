@@ -86,7 +86,8 @@ Each step is useful alone, runs on both phones before the next, and leaves sway 
 - The read-only images of the last release stay the last resort (`docs/dev-workflow.md`).
 
 ## Where it stands
-- Step 1 is built and runs on a PC; not on a phone yet. For it the home key goes back from the workspace `page` as from `terminal`
+- Step 1 is built and runs on a PC; not on a phone yet. A crash: `mship-home.service` starts it again, a GPU reset: it begins anew
+  itself. For it the home key goes back from the workspace `page` as from `terminal`
   (`homekey.rs`), and the fade-in after the boot logo waits for either home screen's window by its exact name (`splash.rs`). With `mship-shell`
   as the shell nothing changes.
 - A prototype of step 5's first part, `crates/mship-home/src/backend/drm.rs`: picture and touch, `cargo build -p mship-home --features drm`,

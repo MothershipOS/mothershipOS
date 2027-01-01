@@ -32,6 +32,15 @@ fn main() -> ExitCode {
             println!("{}", args::HELP);
             return ExitCode::SUCCESS;
         }
+        Ok(a) if a.start => {
+            return mship_home::service::start().map_or_else(
+                |e| {
+                    eprintln!("mship-home: {e}");
+                    ExitCode::FAILURE
+                },
+                |()| ExitCode::SUCCESS,
+            );
+        }
         Ok(a) => a,
         Err(e) => {
             eprintln!("mship-home: {e}");

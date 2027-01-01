@@ -1,0 +1,9 @@
+[Unit]
+Description=mothershipOS: start the new home screen when sway.conf asks for it
+# `mship-home --start` (the switch in sway.conf) writes the file; without that this waits for nothing
+
+[Path]
+PathExists=/run/mship-wayland/home.env
+
+[Install]
+WantedBy=paths.target
