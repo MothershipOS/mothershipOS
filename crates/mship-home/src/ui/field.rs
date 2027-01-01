@@ -1,6 +1,6 @@
 //! A line that can be typed in.
 
-use mship_liquid::font::{caret, clean, dot_px, measure};
+use mship_liquid::font::{caret, clean, dot_px, measure, place};
 use mship_liquid::geom::{Rect, rect, vec2};
 use mship_liquid::scene::Face;
 
@@ -10,19 +10,21 @@ use crate::input::{Input, Key};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
-    text: Vec<char>,
+    /// each letter with a number of its own: it keeps its drops whatever is typed around it
+    text: Vec<(char, u32)>,
+    next: u32,
     caret: usize,
     max: usize,
 }
 
 impl Field {
     pub fn new(text: &str, max: usize) -> Field {
-        let text: Vec<char> = clean(text).chars().take(max).collect();
-        Field { caret: text.len(), text, max }
+        let text: Vec<(char, u32)> = clean(text).chars().take(max).zip(0..).collect();
+        Field { caret: text.len(), next: text.len() as u32, text, max }
     }
 
     pub fn text(&self) -> String {
-        self.text.iter().collect()
+        self.text.iter().map(|l| l.0).collect()
     }
 
     /// Typed text and the keys that change it or move in it; false: not for a field.
@@ -31,7 +33,8 @@ impl Field {
             Input::Text(s) => {
                 for c in clean(s).chars().filter(|c| !c.is_control()) {
                     if self.text.len() < self.max {
-                        self.text.insert(self.caret, c);
+                        self.text.insert(self.caret, (c, self.next));
+                        self.next += 1;
                         self.caret += 1;
                     }
                 }
@@ -59,7 +62,7 @@ impl Field {
     pub fn draw(&self, cx: &Cx, out: &mut Out, r: Rect, name: &str, hint: &str, focused: bool, act: Act) {
         let t = cx.theme;
         let (face, dot) = (Face::Regular, t.text.name_dot);
-        let wide = |t: &[char]| measure(&t.iter().collect::<String>(), face, dot, cx.m.scale).x;
+        let wide = |t: &[(char, u32)]| measure(&t.iter().map(|l| l.0).collect::<String>(), face, dot, cx.m.scale).x;
         let room = r.w - 4.0;
         // the caret stays in sight: as much before it as fits, then what follows
         let mut from = 0;
@@ -67,15 +70,22 @@ impl Field {
             from += 1;
         }
         let to = (from..=self.text.len()).rev().find(|e| wide(&self.text[from..*e]) <= room).unwrap_or(from);
-        let shown: String = self.text[from..to].iter().collect();
+        let shown: String = self.text[from..to].iter().map(|l| l.0).collect();
         let y = r.center().y - height(&cx.m, face, dot) / 2.0;
         if self.text.is_empty() {
             let l = super::layout::lines(&cx.m, hint, vec2(r.x + 2.0, r.center().y - height(&cx.m, face, t.text.body_dot) / 2.0), face, t.text.body_dot, r.w, 1);
             out.lines("field-hint", name, &l, mship_liquid::scene::Ink { color: t.text.dim, glow: 0.0, wet: 0.5 });
         }
-        out.line("field", name, &Line::new(&cx.m, &shown, vec2(r.x, y), face, dot), cx.ink(t.text.bright));
+        // a line by itself for each letter: as one line, each key would start the flow again, and who types fast would see
+        // nothing until the end
+        let px = dot_px(dot, cx.m.scale) / cx.m.scale;
+        for ((c, x), (_, id)) in place(&shown, face).0.into_iter().zip(&self.text[from..to]).filter(|((c, _), _)| *c != ' ') {
+            let c = c.to_string();
+            let own = place(&c, face).0[0].1;
+            out.line("field", &format!("{name}/{id}"), &Line::new(&cx.m, &c, vec2(r.x + (x - own) as f32 * px, y), face, dot), cx.ink(t.text.bright));
+        }
         if focused {
-            let x = r.x + caret(&shown, face, self.caret - from) as f32 * dot_px(dot, cx.m.scale) / cx.m.scale;
+            let x = r.x + caret(&shown, face, self.caret - from) as f32 * px;
             out.solid(rect(x - 1.0, r.center().y - 13.0, 2.5, 26.0), 1.25, t.text.bright);
         }
         out.hit(rect(r.x, r.center().y - r.h.max(t.layout.touch_min) / 2.0, r.w, r.h.max(t.layout.touch_min)), false, act);

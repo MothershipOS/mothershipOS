@@ -1,8 +1,8 @@
 //! A sheet of glass over the blurred home screen: it grows out of what opened it, holds a page, scrolls it, and goes back.
 
 use mship_liquid::anim::Spring;
-use mship_liquid::geom::{Color, Rect, rect, vec2};
-use mship_liquid::scene::{self, Item, Layer, Material, Next};
+use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
+use mship_liquid::scene::{self, Item, Layer, Material, Next, Text};
 use serde_json::Value;
 
 use super::kit::{Act, CLEAR, Cx, Fx, Out, mix, mix_rect, smooth};
@@ -80,7 +80,7 @@ impl Sheet {
 
     /// How much of its pill is taken by the sheet.
     pub fn lift(&self) -> f32 {
-        smooth(self.open.value * 4.0)
+        smooth(self.open.value * 10.0)
     }
 
     /// `from`: where it grows from, and that thing's glass; `pill`: its parts, if it is one: what the page shows too travels.
@@ -124,7 +124,11 @@ impl Sheet {
                 out.hits.truncate(hits);
             }
             let travels = match (&self.origin, pill) {
-                (Origin::Pill(id), Some(p)) if k != 1.0 => travel(&mut out.items, items, id, &p, k),
+                (Origin::Pill(id), Some(p)) if k != 1.0 => {
+                    // `at` moves with the sheet: from where it will be, they are as far on their way as the glass
+                    let rest = vec2(full.x + (full.w - wide) / 2.0 - at.x, full.y + pull - r.y);
+                    travel(&mut out.items, items, id, &p, k, rest, self.closing)
+                }
                 _ => vec![],
             };
             out.pop();
@@ -141,22 +145,26 @@ impl Sheet {
 }
 
 /// Take the VM's icon, name and state out of the page's items (from `start` on), and put them where they are on their way.
-fn travel(items: &mut Vec<Item>, start: usize, id: &str, pill: &layout::Pill, k: f32) -> Vec<Item> {
+/// `rest`: how far the page is from its place. `back`: the lines break as on the pill, from the start of the way.
+fn travel(items: &mut Vec<Item>, start: usize, id: &str, pill: &layout::Pill, k: f32, rest: Vec2, back: bool) -> Vec<Item> {
     let texts = [("name", &pill.name), ("state", &pill.state)];
-    let from: Vec<_> = texts.iter().flat_map(|(role, ls)| ls.iter().enumerate().map(move |(i, l)| (scene::id(&[role, &format!("{id}/{i}")]), l.pos))).collect();
-    let mut icon = false;
+    let lines: Vec<_> = texts.iter().flat_map(|(role, ls)| ls.iter().enumerate().map(move |(i, l)| (scene::id(&[role, &format!("{id}/{i}")]), l))).collect();
+    let top = pill.name.first().map_or(Vec2::default(), |l| l.pos);
+    let (mut icon, mut head) = (false, None);
     let mut out = vec![];
     let page = items.split_off(start);
     for mut i in page {
         let goes = match &mut i {
             Item::Picture(p) if p.tint.is_none() && !icon => {
                 icon = true;
-                p.rect = mix_rect(pill.icon, p.rect, k);
+                p.rect = mix_rect(pill.icon, p.rect.moved(rest), k);
                 true
             }
-            Item::Text(t) => match from.iter().find(|(id, _)| *id == t.id) {
-                Some((_, pos)) => {
-                    t.pos = *pos + (t.pos - *pos) * k;
+            Item::Text(t) => match lines.iter().find(|(id, _)| *id == t.id) {
+                Some((_, l)) => {
+                    let end = t.pos + rest;
+                    head.get_or_insert((end, t.clone()));
+                    t.pos = l.pos + (end - l.pos) * k;
                     true
                 }
                 None => false,
@@ -164,6 +172,16 @@ fn travel(items: &mut Vec<Item>, start: usize, id: &str, pill: &layout::Pill, k:
             _ => false,
         };
         if goes { out.push(i) } else { items.push(i) }
+    }
+    let Some((end, first)) = head.filter(|_| back && pill.name.len() > 1) else { return out };
+    // a name of more lines than on the page: its lines and the state keep the pill's distances, soon after they left
+    let apart = smooth((1.0 - k) * 4.0);
+    for (id, l) in &lines {
+        let pos = l.pos + (end - top) * k;
+        match out.iter_mut().find_map(|i| if let Item::Text(t) = i && t.id == *id { Some(t) } else { None }) {
+            Some(t) => (t.pos, t.text, t.dot) = (t.pos + (pos - t.pos) * apart, l.text.clone(), l.dot),
+            None => out.push(Item::Text(Text { id: *id, text: l.text.clone(), pos, dot: l.dot, ..first.clone() })),
+        }
     }
     out
 }
