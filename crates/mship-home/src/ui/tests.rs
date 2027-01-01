@@ -62,16 +62,16 @@ impl Run {
     }
 
     fn says(&mut self, s: &str) -> bool {
-        self.frame().scene.items.iter().any(|i| matches!(i, Item::Text(t) if t.text.contains(s)))
+        self.frame().scene.unwrap_or_default().items.iter().any(|i| matches!(i, Item::Text(t) if t.text.contains(s)))
     }
 }
 
 #[test]
-fn at_rest_no_frame_is_due_before_the_next_minute() {
+fn at_rest_a_frame_is_due_only_for_the_clock() {
     for scene in ["0", "1", "3", "8", "long"] {
         let mut r = Run::new(scene);
         let f = r.pass(3.0);
-        assert!(matches!(f.next, Next::At(t) if (t - 60.0).abs() < 0.2), "{scene}: {:?}", f.next);
+        assert!(matches!(f.next, Next::At(t) if t - r.now > 9.0), "{scene}: {:?}", f.next);
         assert!(r.frame().scene == r.frame().scene);
     }
 }
@@ -81,7 +81,8 @@ fn launch_starts_a_vm_that_is_off_and_the_pill_says_so_at_once() {
     let mut r = Run::new("3");
     r.tap(Act::Start("sailfish".into()));
     assert!(r.says("starting"));
-    assert_eq!(r.frame().next, Next::Now, "its liquid moves");
+    let f = r.pass(2.0);
+    assert!(matches!(f.next, Next::At(t) if (0.03..0.04).contains(&(t - r.now))), "its liquid moves, in every other frame: {:?}", f.next);
     r.pass(6.0);
     assert!(!r.says("starting"));
     r.at(&Act::Show("sailfish".into()));
@@ -143,22 +144,25 @@ fn the_power_key_held_opens_its_menu() {
 }
 
 #[test]
-fn a_refused_start_is_told_and_stays_on_the_pill() {
+fn a_refused_start_is_short_on_the_pill_and_in_full_on_its_page() {
     let mut r = Run::with(Sim::new("8"), Screen { px: (1080, 4000), top_inset_px: 0 });
     r.tap(Act::Start("lab".into()));
     r.pass(5.0);
+    assert!(r.app.toast.is_none() && r.says("didn't start") && !r.says("its disk"));
+    r.tap(Act::Edit("lab".into()));
+    r.pass(1.0);
     assert!(r.says("its disk"));
-    r.pass(12.0);
-    assert!(r.app.toast.is_none() && r.says("can't start"));
 }
 
 #[test]
 fn behind_a_vm_nothing_is_drawn() {
     let mut r = Run::new("3");
     r.tap(Act::Show("pixelos".into()));
-    let f = r.pass(0.5);
-    assert!(f.scene.items.is_empty() && f.next == Next::Idle);
+    let f = r.pass(3.0);
+    assert!(f.scene.is_none() && f.next == Next::Idle);
+    r.app.say("later".into(), false);
     r.pass(5.0);
+    assert!(r.says("later"), "a message waits for who reads it");
     assert!(r.says("PixelOS"), "and it is back with the screen");
 }
 
@@ -173,4 +177,51 @@ fn a_flick_scrolls_to_the_last_pill_clear_of_the_buttons() {
     let (last, add) = (r.app.home.pills.last().unwrap().id.clone(), r.at(&Act::Add));
     let pill = r.app.hits().iter().find(|h| h.act == Act::Edit(last.clone())).unwrap().rect;
     assert!(pill.bottom() < add.y - 20.0, "{last} {pill:?} {add:?}");
+}
+
+#[test]
+fn the_first_show_says_how_to_come_back_and_waits_until_it_is_read() {
+    let mut r = Run::new("3");
+    let Some(way) = crate::model::way_back() else { return };
+    r.tap(Act::Show("pixelos".into()));
+    assert!(r.pass(1.0).scene.is_some() && r.app.toast.is_some());
+    assert!(r.pass(1.5).scene.is_none());
+    r.pass(5.0);
+    assert!(!r.app.toast.as_ref().is_some_and(|t| !t.over(r.now)), "not again when back");
+    r.tap(Act::Show("pixelos".into()));
+    assert!(r.pass(0.5).scene.is_none(), "{way}");
+}
+
+#[test]
+fn a_page_and_what_is_typed_outlive_mothershipd() {
+    let mut r = Run::new("3");
+    r.tap(Act::Edit("pixelos".into()));
+    r.pass(1.0);
+    r.tap(Act::Page("name"));
+    r.app.input(Input::Text("x".into()), r.now);
+    r.app.feed.connected(false);
+    r.app.dirty = true;
+    r.pass(0.5);
+    r.app.feed.connected(true);
+    r.app.dirty = true;
+    r.pass(0.5);
+    assert!(r.app.sheet.as_ref().is_some_and(|s| !s.closing) && r.says("x") && !r.says("no VMs yet"));
+}
+
+#[test]
+fn liquid_below_a_sheet_asks_for_no_frames() {
+    let mut r = Run::new("3");
+    r.tap(Act::Start("sailfish".into()));
+    r.pass(0.5);
+    r.tap(Act::Status);
+    let f = r.pass(2.5);
+    assert!(matches!(f.next, Next::At(t) if t - r.now > 1.0), "{:?}", f.next);
+}
+
+#[test]
+fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
+    let mut r = Run::new("3");
+    r.app.asks.clear();
+    r.app.page_closed();
+    assert!(r.app.asks.values().any(|a| matches!(a, super::Ask::Region)));
 }

@@ -78,6 +78,11 @@ impl Sheet {
         self.closing && self.open.value < 0.01
     }
 
+    /// It is all there: what is below it is blurred, and may rest.
+    pub fn covers(&self) -> bool {
+        !self.closing && self.open.resting()
+    }
+
     /// How much of its pill is taken by the sheet.
     pub fn lift(&self) -> f32 {
         smooth(self.open.value * 10.0)

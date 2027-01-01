@@ -145,8 +145,10 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
     let left = icon.right() + GAP;
     let wide = name_width(t);
-    // all names in one size; a long one takes two lines
-    let name = lines(m, name, vec2(left, 0.0), Face::Bold, x.name_dot, wide, 2);
+    // all names in one size; one that two lines can't hold gets a smaller one, so that it can be told from its likes
+    let at = vec2(left, 0.0);
+    let (dot, max) = if lines(m, name, at, Face::Bold, x.name_dot, wide, 9).len() <= 2 { (x.name_dot, 2) } else { (x.body_dot, 3) };
+    let name = lines(m, name, at, Face::Bold, dot, wide, max);
     let state = {
         let wide = wide - mark;
         let one = |face, dot| measure(state, face, dot, m.scale).x <= wide;
@@ -214,10 +216,10 @@ mod tests {
                     let r = home(&m, &t, 1).pills[0];
                     let p = pill(&m, &t, r, name, (state, mark), 1.0);
                     let text: Vec<Rect> = p.name.iter().chain(&p.state).map(Line::rect).collect();
-                    assert!(!p.name.is_empty() && p.name.len() <= 2 && p.state.len() <= 2);
+                    assert!(!p.name.is_empty() && p.name.len() <= 3 && p.state.len() <= 2);
                     for (i, a) in text.iter().enumerate() {
                         assert!(inside(*a, r) && !a.overlaps(p.icon) && clear(*a, p.launch) && clear(*a, p.edit_touch), "{s:?} {name} {state} {a:?} {p:?}");
-                        assert!(text[i + 1..].iter().all(|b| !a.overlaps(*b)), "{s:?} {name} {state}");
+                        assert!(text[i + 1..].iter().all(|b| !a.grown(-0.01).overlaps(*b)), "{s:?} {name} {state}");
                     }
                     assert!(apart(p.launch, p.edit_touch), "{p:?}");
                     assert!(p.launch.w >= t.layout.touch_min && p.edit_touch.w >= t.layout.touch_min);

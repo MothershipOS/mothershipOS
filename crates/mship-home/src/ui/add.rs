@@ -57,7 +57,7 @@ impl Add {
         let (words, color) = match job {
             Some(i) if i.failed => (if i.detail.is_empty() { "it didn't work".into() } else { i.detail.clone() }, t.text.error),
             Some(i) => (i.progress.map_or(i.detail.clone(), |p| format!("{} {:.0} %", i.detail, p * 100.0)), t.text.dim),
-            None if !o.missing.is_empty() => (format!("The phone lacks {}.", o.missing.join(", ")), t.text.warn),
+            None if !o.missing.is_empty() => (format!("needs {}, which this phone doesn't have", o.missing.join(", ")), t.text.warn),
             None => ([o.summary.as_str(), &size_text(o.size)].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", "), t.text.dim),
         };
         let place = out.items.len();
@@ -94,7 +94,7 @@ impl Add {
     fn install(&mut self, cx: &Cx, out: &mut Out, i: &Install, at: Rect) -> f32 {
         let t = cx.theme;
         let color = if i.failed { t.text.error } else { t.text.bright };
-        let (x, w) = (at.x + 16.0, at.w - 32.0);
+        let (x, w) = (at.x + 16.0, at.w - 32.0 - if i.failed { 88.0 } else { 0.0 });
         let mut y = at.y + 14.0;
         if let Some(p) = i.progress.filter(|_| !i.failed) {
             let l = Line::new(&cx.m, &format!("{:.0}%", p * 100.0), vec2(0.0, y), Face::Bold, t.text.body_dot);
@@ -102,7 +102,7 @@ impl Add {
             out.line("install-percent", &i.id, &l, cx.ink(t.text.normal));
         }
         // the name keeps clear of the number at the right
-        y += paragraph(cx, out, &format!("install/{}", i.id), &i.name, rect(x, y, w - 52.0, 0.0), Face::Bold, t.text.body_dot, color, 2);
+        y += paragraph(cx, out, &format!("install/{}", i.id), &i.name, rect(x, y, if i.failed { w } else { w - 52.0 }, 0.0), Face::Bold, t.text.body_dot, color, 2);
         let detail = match (i.failed, i.detail.as_str()) {
             (true, "") => "it didn't work",
             (_, d) => d,
@@ -116,7 +116,10 @@ impl Add {
             y += 10.0;
             y += self.bar(cx, out, &i.id, i.progress, rect(x, y, w, 8.0));
         }
-        (y + 14.0 - at.y).max(56.0)
+        if i.failed {
+            button(cx, out, rect(at.right() - 12.0 - 84.0, at.y + 12.0, 84.0, 44.0), "", "Retry", Tone::Main, Act::Of("install", i.id.clone()));
+        }
+        (y + 14.0 - at.y).max(if i.failed { 68.0 } else { 56.0 })
     }
 }
 
@@ -152,11 +155,15 @@ impl Page for Add {
         y += row(cx, out, rect(at.x, y, at.w, 0.0), "store", "VM store", &sub, t.text.bright, Some(Act::Page("store")));
 
         self.bars.retain(|id, _| cx.model.installs.iter().any(|i| i.id == *id && !i.failed));
-        let others: Vec<&Install> = cx.model.installs.iter().filter(|i| !offers.iter().any(|o| o.id == i.id)).collect();
-        if !others.is_empty() {
+        // what isn't among the offers: updates, and VMs further down in the store
+        let others = |failed: bool| cx.model.installs.iter().filter(move |i| i.failed == failed).filter(|i| !offers.iter().any(|o| o.id == i.id));
+        for (title, failed) in [("Installing", false), ("Not installed", true)] {
+            if others(failed).next().is_none() {
+                continue;
+            }
             y += 24.0;
-            y += paragraph(cx, out, "add-installing", "Installing", rect(at.x + 4.0, y, at.w, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 1) + 8.0;
-            for i in others {
+            y += paragraph(cx, out, title, title, rect(at.x + 4.0, y, at.w, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 1) + 8.0;
+            for i in others(failed) {
                 let place = out.items.len();
                 let h = self.install(cx, out, i, rect(at.x, y, at.w, 0.0));
                 let back = if i.failed { t.text.error.alpha(0.10) } else { t.text.bright.alpha(0.05) };
@@ -268,7 +275,7 @@ mod tests {
         r.tap(Act::Add);
         r.pass(1.5);
         assert!(r.says("Debian") && !r.says("PixelOS 2"), "{:?}", r.texts());
-        assert!(!r.has(Act::Of("install", "postmarket".into())) && r.says("lacks qemu-img"), "{:?}", r.texts());
+        assert!(!r.has(Act::Of("install", "postmarket".into())) && r.says("needs qemu-img"), "{:?}", r.texts());
         r.tap(Act::Of("install", "debian".into()));
         assert!(r.sent().contains(&Op::StoreInstall { vm: "debian".into() }));
         r.pass(4.0);

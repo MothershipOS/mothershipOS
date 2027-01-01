@@ -52,8 +52,9 @@ impl Look {
             state: x.off,
             glow: 0.0,
             wet: 0.0,
-            lit: 0.15,
-            drop: i.symbol_off.alpha(0.12),
+            // it can be started: a little green
+            lit: 0.35,
+            drop: x.normal.alpha(0.10),
             symbol: i.symbol_off,
             fill: x.off.alpha(0.0),
         };
@@ -115,7 +116,10 @@ pub fn words(v: &Vm) -> String {
         State::Asleep => "asleep".into(),
         State::Stopping => "stopping…".into(),
         State::Busy(b) => format!("{b}…"),
-        State::Failed(why) => why.clone(),
+        // why is on its page
+        State::Failed(_) if v.running => "didn't stop".into(),
+        State::Failed(why) if why.contains("hung") => "it hung".into(),
+        State::Failed(_) => "didn't start".into(),
     }
 }
 
@@ -129,6 +133,9 @@ pub fn launch(v: &Vm) -> Option<(&'static str, Act)> {
         _ => Some(("play", Act::Start(id))),
     }
 }
+
+/// the liquid's waves are slow: half the frames do
+const WAVES_S: f64 = 1.0 / 30.0;
 
 /// room for the moon before "asleep"
 const MOON: f32 = 22.0;
@@ -160,6 +167,8 @@ pub struct Pill {
     drop: Spring,
     level: f32,
     phase: f32,
+    /// when the liquid last moved: not in every frame
+    waved: f64,
 }
 
 impl Pill {
@@ -181,6 +190,7 @@ impl Pill {
             drop: Spring::at(if launch(v).is_some() { 1.0 } else { 0.0 }),
             level: if flows(&v.state) { 0.5 } else { 0.0 },
             phase: 0.0,
+            waved: now,
         }
     }
 
@@ -222,13 +232,19 @@ impl Pill {
             State::Running | State::Asleep => 1.08,
             _ => 0.0,
         };
+        let dt = (cx.now - std::mem::replace(&mut self.waved, cx.now)).clamp(0.0, 0.1) as f32;
         if color.a < 0.004 {
             self.level = want;
             return None;
         }
-        self.level += (want - self.level) * (1.0 - (-cx.dt * 5.0).exp());
-        self.phase = (self.phase + cx.dt * cx.theme.motion.wave_speed) % std::f32::consts::TAU;
+        self.level += (want - self.level) * (1.0 - (-dt * 5.0).exp());
+        self.phase = (self.phase + dt * cx.theme.motion.wave_speed) % std::f32::consts::TAU;
         Some(Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
+    }
+
+    /// The liquid as it stood.
+    fn rest(&self, cx: &Cx, color: Color) -> Option<Fill> {
+        (color.a >= 0.004).then(|| Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
     }
 
     /// Where its parts are.
@@ -237,23 +253,24 @@ impl Pill {
         layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), self.drop.value.clamp(0.0, 1.0))
     }
 
-    /// `lift`: how much of it is gone because its page grows out of it.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, lift: f32) {
+    /// `lift`: how much of it is gone because its page grows out of it. `still`: nobody sees its liquid move.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, lift: f32, still: bool) {
         let t = cx.theme;
         if self.t < 1.0 {
             self.t = (self.t + cx.dt / t.motion.state_time.max(0.01)).min(1.0);
             out.due(Next::Now);
         }
-        if flows(&self.state) {
-            out.due(Next::Now);
+        let hidden = r.bottom() < -20.0 || r.y > cx.m.size.y + 20.0;
+        if flows(&self.state) && !hidden && !still {
+            out.due(Next::At(cx.now + WAVES_S));
         }
         let k = self.now();
         let drop = out.spring(cx, &mut self.drop, t.motion.spring_time, t.motion.spring_damping * 0.8);
         let there = out.spring(cx, &mut self.there, t.motion.spring_time, t.motion.spring_damping);
-        let fill = self.liquid(cx, k.fill);
-        if r.bottom() < -20.0 || r.y > cx.m.size.y + 20.0 {
+        if hidden {
             return;
         }
+        let fill = if still { self.rest(cx, k.fill) } else { self.liquid(cx, k.fill) };
 
         let open = Act::Edit(v.id.clone());
         let p = self.parts(cx, v, r);

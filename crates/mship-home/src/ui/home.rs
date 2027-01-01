@@ -28,6 +28,7 @@ fn summary(m: &Model) -> String {
     let on = m.vms.iter().filter(|v| v.running).count() - asleep;
     let mut s = match (n, on, asleep) {
         _ if !m.connected => return "mothershipd isn't running".into(),
+        _ if !m.known => return "one moment…".into(),
         (0, ..) => return "no VMs yet".into(),
         (1, 1, _) => "1 VM, running".into(),
         (1, _, 1) => "1 VM, asleep".into(),
@@ -60,7 +61,7 @@ impl Home {
                 None => self.pills.push(Pill::new(v, cx.theme, y, self.filled, cx.now)),
             }
         }
-        self.filled |= cx.model.connected;
+        self.filled |= cx.model.known;
         self.scroll.max = l.scroll;
     }
 
@@ -75,8 +76,8 @@ impl Home {
         Some(p.parts(cx, cx.model.vm(id)?, self.place(cx, id)?))
     }
 
-    /// `lifted`: the VM whose page grows out of its pill, and how far.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, lifted: Option<(&str, f32)>) {
+    /// `lifted`: the VM whose page grows out of its pill, and how far. `still`: a sheet hides it all.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, lifted: Option<(&str, f32)>, still: bool) {
         let (t, m) = (cx.theme, &cx.m);
         let l = layout::home(m, t, cx.model.vms.len());
         self.scroll.step(cx.dt, t.motion.scroll_friction);
@@ -111,9 +112,9 @@ impl Home {
                 out.pop();
                 out.push(layer(-fade, low, fade));
             }
-            p.draw(cx, out, v, r, lift);
+            p.draw(cx, out, v, r, lift, still);
         }
-        if cx.model.vms.is_empty() && cx.model.connected {
+        if cx.model.vms.is_empty() && cx.model.connected && cx.model.known {
             let r = rect(l.empty.x, l.empty.y, l.empty.w, 84.0);
             button(cx, out, r.moved(up), "plus", "Add your first VM", super::kit::Tone::Main, Act::Add);
         }

@@ -40,7 +40,7 @@ impl Page for Power {
         let first = match running.len() {
             0 => "No VM is running.".to_string(),
             1 => format!("{} is shut down first.", running[0]),
-            _ => format!("Shut down first: {}.", running.join(", ")),
+            n => format!("{} and {} are shut down first.", running[..n - 1].join(", "), running[n - 1]),
         };
         let w = (at.w - 12.0) / 2.0;
         button(cx, out, rect(at.x, y, w, TALL), "restart", "Restart", Tone::Plain, Act::Page("reboot"));
@@ -110,6 +110,6 @@ mod tests {
         let mut r = Run::new("8", NIO);
         r.power();
         let all = r.texts().join(" ");
-        assert!(all.contains("Shut down first") && all.contains("PixelOS") && all.contains("Debian") && !all.contains("Sailfish OS."), "{all}");
+        assert!(all.contains("are shut down first.") && all.contains("PixelOS") && all.contains("Debian") && !all.contains("Sailfish OS."), "{all}");
     }
 }

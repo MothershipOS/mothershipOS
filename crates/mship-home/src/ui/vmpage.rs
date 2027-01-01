@@ -2,7 +2,7 @@
 //! sheets' pages share.
 
 use mship_core::api::{Op, VmSize};
-use mship_core::pool::GUEST_MIN_MB;
+use mship_core::pool::{self, GUEST_MIN_MB};
 use mship_core::status::Resources;
 use mship_core::vmconf::{NAME_MAX, check_name};
 use mship_core::vmdata::size_text;
@@ -18,15 +18,11 @@ use super::layout::{self, Line};
 use super::pill;
 use super::sheet::Page;
 use crate::input::{Input, Key};
-use crate::model::{State, Vm};
+use crate::model::{self, State, Vm};
 
-/// the most of the memory limit; above it there is none
-const LIMIT_MAX: u64 = 16384;
 const STEP: u64 = 512;
 /// the counters are asked this often (s)
 const EVERY: f64 = 2.0;
-/// what the vessel of memory is full with when there is no limit (MB)
-const NO_LIMIT_MB: f32 = 8192.0;
 
 // ------------------------------------------------ pieces
 
@@ -126,6 +122,12 @@ pub struct VmPage {
     renamed: Option<String>,
     /// the memory limit asked for, until the model has it
     limit: Option<Option<u64>>,
+    /// the limit is the user's, not its package's
+    own: bool,
+    /// it was changed here: a VM that runs has the old one
+    changed: bool,
+    /// what a VM without a limit gets (MB)
+    most: u64,
     /// "Remove?" is what the page shows
     asking: bool,
     size: Option<u64>,
@@ -161,18 +163,18 @@ fn gigabytes(mb: u64) -> String {
 }
 
 /// One step down or up; None: no limit.
-fn stepped(now: Option<u64>, up: bool) -> Option<u64> {
+fn stepped(now: Option<u64>, up: bool, most: u64) -> Option<u64> {
     match (now, up) {
         (None, true) => None,
-        (None, false) => Some(LIMIT_MAX),
-        (Some(mb), true) => Some((mb / STEP + 1) * STEP).filter(|&m| m <= LIMIT_MAX),
-        (Some(mb), false) => Some((mb.saturating_sub(1) / STEP * STEP).clamp(GUEST_MIN_MB, LIMIT_MAX)),
+        (None, false) => Some((most.saturating_sub(1) / STEP * STEP).max(GUEST_MIN_MB)),
+        (Some(mb), true) => Some((mb / STEP + 1) * STEP).filter(|&m| m < most),
+        (Some(mb), false) => Some((mb.saturating_sub(1) / STEP * STEP).max(GUEST_MIN_MB)),
     }
 }
 
 impl VmPage {
     pub fn new(id: &str) -> VmPage {
-        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, asking: false, size: None, usage: Usage::default() }
+        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, own: pool::memory_limit(id).is_some(), changed: false, most: pool::vm_size_mb(pool::host_total_mb(), None), asking: false, size: None, usage: Usage::default() }
     }
 
     fn name<'a>(&'a self, v: &'a Vm) -> &'a str {
@@ -234,8 +236,7 @@ impl VmPage {
         let large = layout::lines(&cx.m, &name, vec2(x, 0.0), Face::Bold, t.text.name_dot, wide, 9);
         let (dot, max) = if large.len() <= 2 { (t.text.name_dot, 2) } else { (t.text.body_dot, 4) };
         let ls = layout::lines(&cx.m, &name, vec2(x, 0.0), Face::Bold, dot, wide, max);
-        // a long reason stands below, in full
-        let words = if matches!(v.state, State::Failed(_)) && v.intact { "failed".into() } else { pill::words(v) };
+        let words = pill::words(v);
         let state = layout::lines(&cx.m, &words, vec2(x, 0.0), Face::Regular, t.text.state_dot, wide, 2);
         let tall_name: f32 = ls.iter().map(|l| l.size.y).sum();
         let tall = tall_name + 6.0 + state.iter().map(|l| l.size.y).sum::<f32>();
@@ -303,7 +304,12 @@ impl VmPage {
         for (i, (symbol, word, tone, act)) in all.into_iter().enumerate() {
             button(cx, out, rect(at.x + i as f32 * (w + gap), at.y, w, 56.0), symbol, word, tone, act);
         }
-        56.0
+        let mut h = 56.0;
+        if let Some(way) = model::way_back().filter(|_| v.running && v.state != State::Asleep) {
+            h += 8.0;
+            h += paragraph(cx, out, "way-back", way, rect(at.x + 8.0, at.y + h, at.w - 16.0, 0.0), Face::Small, t.text.small_dot, t.text.dim, 2);
+        }
+        h
     }
 
     /// What is wrong, in full.
@@ -311,7 +317,8 @@ impl VmPage {
         let t = cx.theme;
         let mut all: Vec<(String, Color)> = vec![];
         if let State::Failed(why) = &v.state {
-            all.push((why.clone(), t.text.error));
+            let why = if why == model::NO_REASON { "It ended while it started, and didn't say why." } else { why };
+            all.push((why.into(), t.text.error));
         }
         all.extend(v.troubles.iter().map(|(what, why)| (format!("{what}: {why}"), t.text.warn)));
         let mut y = at.y;
@@ -330,7 +337,7 @@ impl VmPage {
     /// CPU, memory and GPU: three vessels.
     fn tiles(&mut self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
         let t = cx.theme;
-        let full = self.memory(v).map_or(NO_LIMIT_MB, |m| m as f32);
+        let full = self.memory(v).unwrap_or(self.most) as f32;
         let u = &mut self.usage;
         let percent = |p: Option<f32>| p.map_or("–".to_string(), |p| format!("{p:.0}%"));
         let tiles = [
@@ -367,16 +374,17 @@ impl VmPage {
         let t = cx.theme;
         let mb = self.memory(v);
         let sub = match mb {
-            _ if v.running => "at next start",
+            _ if v.running && self.changed => "at next start",
             None => "shares all there is",
-            Some(_) => "the most it gets",
+            Some(_) if self.own => "set by you",
+            Some(_) => "set by its package",
         };
         // two steps at the right, the limit between them
         let plus = rect(at.right() - 8.0 - 48.0, 0.0, 48.0, 48.0);
         let minus = rect(plus.x - 68.0 - 48.0, 0.0, 48.0, 48.0);
         let x = at.x + 46.0;
         let wide = minus.x - 6.0 - x;
-        let title = layout::lines(&cx.m, "Memory", vec2(x, 0.0), Face::Bold, t.text.body_dot, wide, 1);
+        let title = layout::lines(&cx.m, "Memory limit", vec2(x, 0.0), Face::Bold, t.text.body_dot, wide, 1);
         let sub = layout::lines(&cx.m, sub, vec2(x, 0.0), Face::Small, t.text.small_dot, wide, 3);
         let tall: f32 = title.iter().chain(&sub).map(|l| l.size.y).sum::<f32>() + 2.0;
         let h = (tall + 24.0).max(72.0);
@@ -481,13 +489,14 @@ impl Page for VmPage {
         }
 
         if let Some(i) = cx.model.installs.iter().find(|i| i.id == self.id) {
-            let title = if i.failed { "Update failed" } else { "Updating…" };
+            let title = if i.failed { "Retry the update" } else { "Updating…" };
+            let act = (i.failed && is_off(v)).then_some(Act::Page("update"));
             let color = if i.failed { t.text.error } else { t.text.bright };
             let sub = match i.progress {
                 Some(p) if !i.failed => format!("{} {:.0}%", i.detail, p * 100.0),
                 _ => i.detail.clone(),
             };
-            y += row(cx, out, r(y), "update", title, &sub, color, None) + 8.0;
+            y += row(cx, out, r(y), "update", title, &sub, color, act) + 8.0;
         } else if let Some(version) = &v.update {
             let version = if version.is_empty() { "a new version".to_string() } else { format!("version {version}") };
             let (sub, act) = if is_off(v) { (version, Some(Act::Page("update"))) } else { (format!("{version}: stop it first"), None) };
@@ -526,8 +535,8 @@ impl Page for VmPage {
                 fx.say(format!("Updating {}…", self.name(v)));
             }
             Act::Page(step @ ("less" | "more")) => {
-                let mb = stepped(self.memory(v), *step == "more");
-                self.limit = Some(mb);
+                let mb = stepped(self.memory(v), *step == "more", self.most);
+                (self.limit, self.own, self.changed) = (Some(mb), mb.is_some(), true);
                 fx.ask(Op::VmMemory { vm: vm(), mb }, "memory");
             }
             Act::Page("repair") if is_off(v) => {
@@ -585,8 +594,10 @@ impl Page for VmPage {
                 self.renamed = None;
                 fx.error(e);
             }
+            // without a limit of the user's, its package's may be what is left
+            ("memory", Ok(_)) if self.limit == Some(None) => self.limit = None,
             ("memory", Err(e)) => {
-                self.limit = None;
+                (self.limit, self.own) = (None, pool::memory_limit(&self.id).is_some());
                 fx.error(e);
             }
             ("size", Ok(v)) => self.size = serde_json::from_value::<VmSize>(v).ok().map(|s| s.bytes),
@@ -732,7 +743,7 @@ pub(super) mod tests {
 
         pub fn texts(&mut self) -> Vec<String> {
             let text = |i: &Item| if let Item::Text(t) = i { Some(t.text.clone()) } else { None };
-            self.frame().scene.items.iter().filter_map(text).collect()
+            self.frame().scene.unwrap_or_default().items.iter().filter_map(text).collect()
         }
 
         pub fn says(&mut self, s: &str) -> bool {
@@ -901,9 +912,9 @@ pub(super) mod tests {
 
     #[test]
     fn memory_goes_in_steps_up_to_no_limit() {
-        assert_eq!((stepped(Some(4096), true), stepped(Some(4096), false)), (Some(4608), Some(3584)));
-        assert_eq!((stepped(Some(GUEST_MIN_MB), false), stepped(Some(LIMIT_MAX), true)), (Some(GUEST_MIN_MB), None));
-        assert_eq!((stepped(None, false), stepped(None, true), stepped(Some(3000), true)), (Some(LIMIT_MAX), None, Some(3072)));
+        assert_eq!((stepped(Some(4096), true, 7168), stepped(Some(4096), false, 7168)), (Some(4608), Some(3584)));
+        assert_eq!((stepped(Some(GUEST_MIN_MB), false, 7168), stepped(Some(6656), true, 7168)), (Some(GUEST_MIN_MB), None));
+        assert_eq!((stepped(None, false, 7168), stepped(None, true, 7168), stepped(Some(3000), true, 7168)), (Some(6656), None, Some(3072)));
         let mut r = Run::open("3", "sailfish");
         r.tap(Act::Page("more"));
         r.tap(Act::Page("more"));

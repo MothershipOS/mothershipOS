@@ -10,21 +10,27 @@ use super::layout::{self, Line};
 pub struct Toast {
     text: String,
     error: bool,
-    until: f64,
+    /// how long it is to be read, and until when: that begins when it is first seen
+    time: f64,
+    until: Option<f64>,
     s: Spring,
 }
 
 impl Toast {
-    pub fn show(was: Option<Toast>, text: String, error: bool, now: f64, time: f32) -> Toast {
+    pub fn show(was: Option<Toast>, text: String, error: bool, time: f32) -> Toast {
         let mut s = was.map_or(Spring::at(0.0), |t| t.s);
         s.target = 1.0;
         // a long one takes longer to read
-        let until = now + time as f64 + text.len() as f64 * 0.025;
-        Toast { text, error, until, s }
+        let time = time as f64 + text.len() as f64 * 0.025;
+        Toast { text, error, time, until: None, s }
     }
 
     pub fn leave(&mut self) {
-        self.until = 0.0;
+        self.until = Some(0.0);
+    }
+
+    pub fn over(&self, now: f64) -> bool {
+        self.until.is_some_and(|t| now >= t)
     }
 
     pub fn gone(&self) -> bool {
@@ -33,10 +39,11 @@ impl Toast {
 
     pub fn draw(&mut self, cx: &Cx, out: &mut Out) {
         let t = cx.theme;
-        if cx.now >= self.until {
+        let until = *self.until.get_or_insert(cx.now + self.time);
+        if cx.now >= until {
             self.s.target = 0.0;
         } else {
-            out.due(Next::At(self.until));
+            out.due(Next::At(until));
         }
         let leaving = self.s.target == 0.0;
         let k = out.spring(cx, &mut self.s, t.motion.spring_time, if leaving { 1.0 } else { t.motion.spring_damping });

@@ -163,16 +163,16 @@ fn run(a: &Args, sim: Sim, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(
         // the clock's minute turns in the third second
         let s = 57.5 + now;
         let wall = Wall { hour: 9, minute: 40 + (s / 60.0) as u8, left_s: 60.0 - s % 60.0 };
-        each(&app.frame(screen, now, wall).scene, now)?;
+        each(&app.frame(screen, now, wall).scene.unwrap_or_default(), now)?;
     }
     Ok(())
 }
 
-fn shot(a: &Args, name: &str, out: &Path) -> Result<(), String> {
-    // one for each: the clock starts again, and text would flow over from the last scene
-    let gpu = &mut Offscreen::new(a.px)?;
+/// `clock`: the renderer's time goes on from scene to scene.
+fn shot(a: &Args, name: &str, out: &Path, gpu: &mut Offscreen, clock: &mut f64) -> Result<(), String> {
     let (sim, plan, end) = scene(name).ok_or(format!("no scene {name}: {}", SCENES.join(" ")))?;
-    let mut last = (Scene::default(), 0.0);
+    let begin = *clock;
+    let mut last = Scene::default();
     let sim = match name {
         "battery-charging" => Sim::new(sim).battery(48, true),
         "battery-low" => Sim::new(sim).battery(12, false),
@@ -180,21 +180,28 @@ fn shot(a: &Args, name: &str, out: &Path) -> Result<(), String> {
         _ => Sim::new(sim),
     };
     run(a, sim, plan, end, |s, now| {
-        last = (s.clone(), now);
+        last = s.clone();
+        *clock = begin + now;
         // the letters only flow in frames that are drawn: the last second is enough
-        if now < end - 1.0 { Ok(()) } else { gpu.draw(s, &Theme::default(), now).map(|_| ()) }
+        if now < end - 1.0 { Ok(()) } else { gpu.draw(s, &Theme::default(), *clock).map(|_| ()) }
     })?;
-    settle(gpu, &last.0, &mut last.1)?;
+    settle(gpu, &last, clock).map_err(|e| format!("{name}: {e}"))?;
     gpu.save(out)?;
-    let bad = contrast(a, name, gpu, last.0, last.1)?;
+    let bad = contrast(a, name, gpu, last, clock)?;
     if bad == 0 { Ok(()) } else { Err(format!("{name}: {bad} lines below {LEGIBLE}:1")) }
 }
 
+/// a scene that stands still is drawn for good after this many frames
+const REST: u32 = 180;
+
 fn settle(gpu: &mut Offscreen, s: &Scene, now: &mut f64) -> Result<(), String> {
-    while gpu.draw(s, &Theme::default(), *now)? {
+    for _ in 0..REST {
+        if !gpu.draw(s, &Theme::default(), *now)? {
+            return Ok(());
+        }
         *now += 1.0 / 60.0;
     }
-    Ok(())
+    Err(format!("still moving after {REST} frames"))
 }
 
 /// The least contrast of text with what is around it (WCAG AA).
@@ -202,7 +209,7 @@ const LEGIBLE: f32 = 4.5;
 
 /// How many lines of the picture are hard to read: the strokes' colour against the same place without text, as drawn. Lines
 /// that are blurred below a sheet, or fading at a list's edge, don't count.
-fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, mut now: f64) -> Result<usize, String> {
+fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, now: &mut f64) -> Result<usize, String> {
     let with = gpu.pixels();
     let from = s.items.iter().rposition(|i| matches!(i, Item::Backdrop { .. })).unwrap_or(0);
     let mut layers: Vec<Layer> = vec![];
@@ -225,7 +232,7 @@ fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, mut now: f64) -
         }
     }
     let bare = Scene { items: s.items.iter().filter(|i| !matches!(i, Item::Text(_))).cloned().collect(), ..s };
-    settle(gpu, &bare, &mut now)?;
+    settle(gpu, &bare, now)?;
     let without = gpu.pixels();
     let k = a.px.0 as f32 / bare.size.x;
     let light = |p: &[u8], at: usize| {
@@ -271,16 +278,17 @@ fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
 
 fn main() -> Result<(), String> {
     let a = args()?;
+    let (mut gpu, mut clock) = (Offscreen::new(a.px)?, 0.0);
     if let Some(m) = &a.record {
-        return record(&a, m, &mut Offscreen::new(a.px)?);
+        return record(&a, m, &mut gpu);
     }
     match a.scene.as_deref() {
         Some("all") => {
             std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
-            let bad: Vec<String> = SCENES.iter().filter_map(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png"))).err()).collect();
+            let bad: Vec<String> = SCENES.iter().filter_map(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png")), &mut gpu, &mut clock).err()).collect();
             if bad.is_empty() { Ok(()) } else { Err(bad.join("\n")) }
         }
-        Some(s) => shot(&a, s, Path::new(&a.out)),
+        Some(s) => shot(&a, s, Path::new(&a.out), &mut gpu, &mut clock),
         None => Err("--scene <name> or --record <motion>".into()),
     }
 }

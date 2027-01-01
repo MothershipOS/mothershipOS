@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::input::{Input, Key};
-use crate::model::{Feed, Model, State};
+use crate::model::{Feed, Model, State, blocked, way_back};
 use home::Home;
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
@@ -66,14 +66,15 @@ pub struct Wall {
 }
 
 pub struct Frame {
-    pub scene: Scene,
+    /// None: nobody sees the screen, there is nothing to draw
+    pub scene: Option<Scene>,
     pub next: Next,
 }
 
 /// Who waits for an answer.
 enum Ask {
     /// a VM's start, stop, ...: a refused start is shown on its pill
-    Vm(String),
+    Vm { id: String, start: bool },
     Show,
     /// only an error is shown
     Quiet,
@@ -112,6 +113,10 @@ struct Finger {
 /// this far (dp) and a tap is a scroll
 const SLOP: f32 = 9.0;
 const LONG_PRESS_S: f64 = 0.5;
+/// how late a changed time may be noticed
+const CLOCK_S: f64 = 10.0;
+/// to read how to come back
+const READ_S: f64 = 1.8;
 
 impl Finger {
     fn track(&mut self, p: Vec2, now: f64) {
@@ -154,6 +159,9 @@ pub struct App {
     minute: Option<u8>,
     /// when the store is asked again while it installs
     store_at: Option<f64>,
+    /// it was said how to come back from a VM; the first Show waits until that can be read
+    told: bool,
+    show_at: Option<(f64, String)>,
 }
 
 /// The pieces of `App` a screen sees; a macro, so that the rest stays free to change.
@@ -186,6 +194,8 @@ impl App {
             moving: false,
             minute: None,
             store_at: None,
+            told: false,
+            show_at: None,
         }
     }
 
@@ -200,6 +210,12 @@ impl App {
     /// since the last call
     pub fn wishes(&mut self) -> Vec<Wish> {
         std::mem::take(&mut self.wishes)
+    }
+
+    /// A page of the GTK shell has ended: what was set there may be different now.
+    pub fn page_closed(&mut self) {
+        self.request(Op::RegionStatus, Ask::Region);
+        self.request(Op::StoreStatus, Ask::Store);
     }
 
     /// What can be touched, as of the last frame (tests, recordings).
@@ -342,16 +358,17 @@ impl App {
         self.asks.insert(t, who);
     }
 
-    fn say(&mut self, text: String, error: bool, now: f64) {
-        self.toast = Some(Toast::show(self.toast.take(), text, error, now, self.theme.motion.toast_time));
+    fn say(&mut self, text: String, error: bool) {
+        self.toast = Some(Toast::show(self.toast.take(), text, error, self.theme.motion.toast_time));
     }
 
     fn vm_op(&mut self, id: String, op: Op, then: Option<State>) {
+        let start = then == Some(State::Starting);
         if let Some(s) = then {
             self.feed.ask(&id, s);
             self.dirty = true;
         }
-        self.request(op, Ask::Vm(id));
+        self.request(op, Ask::Vm { id, start });
     }
 
     fn act(&mut self, a: Act, now: f64) {
@@ -367,7 +384,16 @@ impl App {
             Act::Stop(vm) => self.vm_op(vm.clone(), Op::VmStop { vm }, Some(State::Stopping)),
             Act::Wake(vm) => self.vm_op(vm.clone(), Op::VmWake { vm, reason: Default::default() }, None),
             Act::Sleep(vm) => self.vm_op(vm.clone(), Op::VmSleep { vm, by_guest: false, alarm_ms: None }, None),
-            Act::Show(vm) => self.request(Op::VmShow { vm }, Ask::Show),
+            Act::Show(vm) => match way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
+                Some(way) => {
+                    self.say(way.into(), false);
+                    self.show_at = Some((now + READ_S, vm));
+                }
+                None => {
+                    self.show_at = None;
+                    self.request(Op::VmShow { vm }, Ask::Show);
+                }
+            },
             Act::Edit(id) => {
                 if self.model.vm(&id).is_some() {
                     self.open(Box::new(vmpage::VmPage::new(&id)), Origin::Pill(id));
@@ -407,7 +433,7 @@ impl App {
         }
         self.wishes.extend(fx.wishes);
         if let Some((s, error)) = fx.toast {
-            self.say(s, error, now);
+            self.say(s, error);
         }
         if fx.close {
             self.close_sheet();
@@ -447,24 +473,28 @@ impl App {
             serde_json::from_value(r.ok()?).ok()
         }
         match who {
-            Ask::Vm(id) => {
-                if let Err(e) = r {
-                    self.feed.answered(&id, Some(e.clone()));
-                    self.say(e, true, now);
+            Ask::Vm { id, start } => {
+                let Err(e) = r else { return };
+                self.feed.refused(&id, start.then_some(e.as_str()));
+                // a start's reason is on its page
+                if !start {
+                    self.say(e, true);
+                } else if blocked(&e) {
+                    self.request(Op::StoreStatus, Ask::Store);
                 }
             }
             Ask::Show => match r {
                 Ok(v) => {
                     if let Some(m) = serde_json::from_value::<ShowResult>(v).ok().and_then(|s| s.message) {
-                        self.say(m, false, now);
+                        self.say(m, false);
                     }
                 }
-                Err(e) => self.say(e, true, now),
+                Err(e) => self.say(e, true),
             },
-            Ask::Quiet | Ask::Tell(_) if r.is_err() => self.say(r.unwrap_err(), true, now),
+            Ask::Quiet | Ask::Tell(_) if r.is_err() => self.say(r.unwrap_err(), true),
             Ask::Quiet => {}
-            Ask::Tell(s) => self.say(s, false, now),
-            Ask::Install if r.is_err() => self.say(r.unwrap_err(), true, now),
+            Ask::Tell(s) => self.say(s, false),
+            Ask::Install if r.is_err() => self.say(r.unwrap_err(), true),
             Ask::Store | Ask::Install => match r {
                 Ok(v) => {
                     if let Ok(s) = serde_json::from_value::<StoreStatus>(v) {
@@ -494,13 +524,17 @@ impl App {
         }
     }
 
-    fn learn(&mut self) {
+    fn learn(&mut self, now: f64) {
         if std::mem::take(&mut self.dirty) {
             let seen = self.model.seen;
             self.model = self.feed.model();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;
+                if !seen {
+                    self.request(Op::RegionStatus, Ask::Region);
+                    self.toast.take_if(|t| t.over(now));
+                }
             }
         }
     }
@@ -513,20 +547,30 @@ impl App {
         self.last = now;
         self.metrics = Metrics::new(screen, &self.theme);
         self.incoming(now);
-        self.learn();
+        self.dirty |= crate::icons::collect();
+        self.learn(now);
         if !self.model.seen {
             (self.finger, self.moving) = (None, false);
             self.presses.clear();
             self.hits.clear();
-            return Frame { scene: Scene { size: self.metrics.size, ..Scene::default() }, next: Next::Idle };
+            return Frame { scene: None, next: Next::Idle };
         }
 
         let mut out = Out::default();
-        out.due(Next::At(now + wall.left_s.max(0.05)));
+        // not only at the minute: the time may have been set
+        out.due(Next::At(now + wall.left_s.clamp(0.05, CLOCK_S)));
         self.ask_store(now, wall, &mut out);
         self.long_press(now, &mut out);
         self.tick(now, &mut out);
-        self.learn();
+        match self.show_at.take_if(|(t, _)| now >= *t) {
+            Some((_, vm)) => self.act(Act::Show(vm), now),
+            None => self.show_at.iter().for_each(|(t, _)| out.due(Next::At(*t))),
+        }
+        self.learn(now);
+        // a picture is being drawn elsewhere
+        if crate::icons::waiting() {
+            out.due(Next::At(now + 0.1));
+        }
 
         let press = self.theme.motion.press_time;
         for p in &mut self.presses {
@@ -543,7 +587,7 @@ impl App {
             Origin::Pill(id) => Some((id.clone(), s.lift())),
             _ => None,
         });
-        self.home.draw(&cx, &mut out, lifted.as_ref().map(|(i, k)| (i.as_str(), *k)));
+        self.home.draw(&cx, &mut out, lifted.as_ref().map(|(i, k)| (i.as_str(), *k)), self.sheet.as_ref().is_some_and(|s| s.covers()));
         if let Some(s) = &mut self.sheet {
             let l = layout::home(&self.metrics, &self.theme, 0);
             let (from, glass) = match &s.origin {
@@ -572,7 +616,8 @@ impl App {
         let next = out.next.unwrap_or(Next::Idle);
         self.moving = next == Next::Now;
         self.hits = out.hits;
-        Frame { scene: Scene { size: self.metrics.size, parallax: self.home.scroll.pos, tilt: Vec2::default(), items: out.items }, next }
+        let parallax = -self.home.scroll.pos * self.theme.background.parallax;
+        Frame { scene: Some(Scene { size: self.metrics.size, parallax, tilt: Vec2::default(), items: out.items }), next }
     }
 
     /// The store's state: with each new minute of the clock, and every 2 s while something installs.
@@ -606,6 +651,7 @@ impl App {
         let Some(s) = self.sheet.as_mut().filter(|s| !s.closing) else { return };
         // its VM is gone (removed, here or elsewhere)
         if let Origin::Pill(id) = &s.origin
+            && self.model.known
             && self.model.vm(id).is_none()
         {
             return self.close_sheet();

@@ -159,7 +159,7 @@ off_opacity = 0.45
 asleep_saturation = 0.6
 asleep_opacity = 0.75
 symbol_on = "#d8ffe8"
-symbol_off = "#9aa5a0"
+symbol_off = "#86c3a0"
 
 [motion]
 press_scale = 0.97      # a pill under the finger

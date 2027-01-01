@@ -1,6 +1,7 @@
 //! What the UI knows, from mothershipd's topics ([`Feed`] puts it together).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::LazyLock;
 
 use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
 use mship_core::status::{HostStatus, WifiStatus};
@@ -15,6 +16,8 @@ pub const VMS: &str = "/var/lib/mothership/vms";
 pub struct Model {
     /// false: mothershipd isn't there, nothing can be started
     pub connected: bool,
+    /// false: the list of VMs hasn't been here yet: an empty one means nothing
+    pub known: bool,
     /// always in the same order: a pill stays where the user knows it
     pub vms: Vec<Vm>,
     pub status: Status,
@@ -110,6 +113,8 @@ pub struct Offer {
 #[derive(Default)]
 pub struct Feed {
     connected: bool,
+    /// the first list was here
+    known: bool,
     power: PowerState,
     vms: Vec<VmInfo>,
     handover: HandoverState,
@@ -125,6 +130,21 @@ pub struct Feed {
     failed: HashMap<String, String>,
     /// asked for a moment ago, until mothershipd says so itself: a pill answers the finger at once
     asked: HashMap<String, State>,
+}
+
+/// it ended before it ran, and that is all that is known
+pub const NO_REASON: &str = "it didn't start";
+
+/// Refused because the store is at work on it: over when that is.
+pub fn blocked(why: &str) -> bool {
+    why.contains("is being installed")
+}
+
+/// How to come back from a VM's screen, if this phone has a key for it.
+pub fn way_back() -> Option<&'static str> {
+    use mship_core::device;
+    static WAY: LazyLock<Option<String>> = LazyLock::new(|| device::home_key_name().map(|k| format!("Hold the {k} for {} s to come back.", device::home_hold_s())));
+    WAY.as_deref()
 }
 
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
@@ -160,23 +180,27 @@ impl Feed {
             if v.running || v.busy.is_some() {
                 self.failed.remove(&v.vm);
             } else if started {
-                self.failed.entry(v.vm.clone()).or_insert_with(|| "it didn't start".into());
+                self.failed.entry(v.vm.clone()).or_insert_with(|| NO_REASON.into());
             }
         }
         self.failed.retain(|id, _| new.iter().any(|v| v.vm == *id));
         self.asked.clear();
         new.sort_by_key(|v| (!v.manifest, v.vm.clone()));
         self.vms = new;
+        self.known = true;
     }
 
     pub fn connected(&mut self, on: bool) {
-        // everything is unknown again; what the store said stays true
-        let (store, shop) = (std::mem::take(&mut self.store), std::mem::take(&mut self.shop));
-        *self = Feed { connected: on, store, shop, clock12: self.clock12, ..Default::default() };
+        // everything stays as it was last known until the new lists come; the key's count starts again, questions are lost
+        self.connected = on;
+        self.menus = None;
+        self.asked.clear();
     }
 
     pub fn store(&mut self, s: StoreStatus) {
         self.store = s;
+        let jobs = &self.store.jobs;
+        self.failed.retain(|id, why| !blocked(why) || jobs.get(id).is_some_and(|j| j.phase != "failed"));
     }
 
     pub fn shop(&mut self, l: mship_core::api::StoreList) {
@@ -192,13 +216,11 @@ impl Feed {
         self.asked.insert(vm.into(), s);
     }
 
-    /// The request was refused (`why`), or answered without anything having changed.
-    pub fn answered(&mut self, vm: &str, why: Option<String>) {
-        let was = self.asked.remove(vm);
-        if let Some(why) = why
-            && was != Some(State::Stopping)
-        {
-            self.failed.insert(vm.into(), why);
+    /// The request was refused. `start`: it was to start, and that is why it didn't.
+    pub fn refused(&mut self, vm: &str, start: Option<&str>) {
+        self.asked.remove(vm);
+        if let Some(why) = start {
+            self.failed.insert(vm.into(), why.into());
         }
     }
 
@@ -260,6 +282,7 @@ impl Feed {
         let screen_off = self.power.participants.get("mothershipOS").is_some_and(|v| v.state == VoteState::ScreenOff);
         Model {
             connected: self.connected,
+            known: self.known,
             vms: vms.collect(),
             status: Status {
                 battery: battery.and_then(|b| b.capacity).map(|c| c.clamp(0, 100) as u32),
@@ -270,7 +293,7 @@ impl Feed {
                 clock24: !self.clock12,
             },
             installs: installs.collect(),
-            offers: self.shop.iter().filter(|s| !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
+            offers: self.shop.iter().filter(|s| self.known && !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
             updates: self.store.updates.len(),
             seen: !screen_off && self.handover.holders.get("display").is_none_or(|h| h == "host"),
         }
@@ -354,11 +377,38 @@ mod tests {
         let mut f = Feed::default();
         f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None), vm("b", true, None, None)]}));
         f.ask("a", State::Starting);
-        f.answered("a", Some("no memory".into()));
+        f.refused("a", Some("no memory"));
         assert_eq!(state(&f), State::Failed("no memory".into()));
         f.ask("b", State::Stopping);
-        f.answered("b", Some("no".into()));
+        f.refused("b", None);
         assert_eq!(f.model().vms[1].state, State::Running);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None), vm("b", false, None, Some("clean"))]}));
+        assert_eq!(f.model().vms[1].state, State::Off, "and it stops as any other");
+    }
+
+    #[test]
+    fn a_start_refused_because_of_an_install_is_forgotten_when_that_is_done() {
+        let mut f = Feed::default();
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None)]}));
+        f.refused("a", Some("a is being installed, updated, repaired or removed: try again when that is done"));
+        let status = |jobs: Value| serde_json::from_value::<StoreStatus>(json!({"jobs": jobs})).unwrap();
+        f.store(status(json!({"a": {"phase": "downloading", "done": 1, "total": 2, "detail": ""}})));
+        assert!(matches!(state(&f), State::Failed(_)));
+        f.store(status(json!({})));
+        assert_eq!(state(&f), State::Off);
+    }
+
+    #[test]
+    fn a_new_mothershipd_empties_nothing_before_its_list_is_here() {
+        let mut f = Feed::default();
+        f.connected(true);
+        assert!(!f.model().known);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None)]}));
+        f.connected(false);
+        f.connected(true);
+        assert!(f.model().known && f.model().vms.len() == 1);
+        f.topic(Topic::Vms, json!({"vms": []}));
+        assert!(f.model().known && f.model().vms.is_empty());
     }
 
     #[test]
