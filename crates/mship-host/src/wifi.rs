@@ -41,13 +41,15 @@ pub fn owners() -> BTreeMap<String, String> {
     o
 }
 
-/// "host" | the VM's name from its vm.json
+/// "host" | the VM's name as the user sees it
 pub fn owner_name(owner: &str) -> String {
     match owner.strip_prefix("vm:") {
         None => owner.to_string(),
-        Some(d) => load_value(Path::new(d).join("vm.json"))
-            .and_then(|v| v["name"].as_str().map(String::from))
-            .unwrap_or_else(|| Path::new(d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+        Some(d) => {
+            let conf = load_value(Path::new(d).join("vm.json")).unwrap_or_default();
+            let id = Path::new(d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            mship_core::vmconf::shown_name(Path::new("/"), &id, conf["name"].as_str())
+        }
     }
 }
 

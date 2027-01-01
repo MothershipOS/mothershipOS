@@ -248,7 +248,8 @@ pub fn audio_slot(vm: &Vm) -> Res<Vec<String>> {
     let sock = vm.dir.join("sound.sock");
     let _ = std::fs::remove_file(&sock);
     let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
-    let title = vm.conf["name"].as_str().unwrap_or(&vm.name).replace('"', "");
+    // what the phone's audio shows it as; quotes and backslashes would end the string it goes into
+    let title = mship_core::vmconf::shown_name(Path::new("/"), &vm.name, vm.conf["name"].as_str()).replace(['"', '\\'], "");
     let log = log_file(&vm.dir, "sound")?;
     for (dir, suffix, what) in AUDIO_STREAMS {
         let node = format!("{base}.{suffix}");

@@ -90,9 +90,9 @@ pub fn collect() -> Resources {
                     })
                 })
                 .sum();
-            let name = load_value(d.join("vm.json"))
-                .and_then(|c| c["name"].as_str().map(String::from))
-                .unwrap_or_else(|| d.file_name().unwrap().to_string_lossy().into_owned());
+            let conf = load_value(d.join("vm.json")).unwrap_or_default();
+            let id = d.file_name().unwrap().to_string_lossy();
+            let name = mship_core::vmconf::shown_name(std::path::Path::new("/"), &id, conf["name"].as_str());
             Some(VmResources {
                 dir: d.to_string_lossy().into_owned(),
                 name,

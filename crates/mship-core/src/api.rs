@@ -615,6 +615,18 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_from_another_version() {
+        let old = r#"{"vm":"a","name":"A","manifest":true,"running":false,"busy":null,"display_mode":null,"output":"","workspace":2,"memory_mb":null}"#;
+        let mut v: VmInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(v.package_name, None);
+        assert!(!serde_json::to_string(&v).unwrap().contains("package_name"));
+        v.package_name = Some("B".into());
+        assert_eq!(serde_json::from_value::<VmInfo>(serde_json::to_value(&v).unwrap()).unwrap(), v);
+        let r: Request = serde_json::from_str(r#"{"id": 1, "op": "vm.rename", "vm": "a", "name": "Work"}"#).unwrap();
+        assert_eq!(r.op, Op::VmRename { vm: "a".into(), name: "Work".into() });
+    }
+
+    #[test]
     fn wire_format() {
         let r: Request = serde_json::from_str(r#"{"id": 3, "op": "vm.start", "vm": "pixelos"}"#).unwrap();
         assert_eq!(r, Request { id: 3, op: Op::VmStart { vm: "pixelos".into() } });

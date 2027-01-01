@@ -76,6 +76,8 @@ enum VmCmd {
     /// freeze it (it wakes on a key, a click or `mship vm wake`)
     Sleep { vm: String },
     Wake { vm: String },
+    /// give it a name of your own ("" for its package's again); its id stays
+    Rename { vm: String, name: String },
     /// delete a stopped VM for good, with all its data (apps, files, accounts)
     Remove {
         vm: String,
@@ -172,6 +174,7 @@ fn run(cmd: Cmd) -> Result<Value, String> {
             VmCmd::Show { vm } => Op::VmShow { vm },
             VmCmd::Sleep { vm } => Op::VmSleep { vm, by_guest: false, alarm_ms: None },
             VmCmd::Wake { vm } => Op::VmWake { vm, reason: Default::default() },
+            VmCmd::Rename { vm, name } => Op::VmRename { vm, name },
             VmCmd::Remove { vm, yes } => return remove_vm(vm, yes),
         },
         Cmd::Handles { json } => {

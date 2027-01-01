@@ -29,7 +29,7 @@ Running it again with a newer repository or package updates the installed VM; th
 [Disks](#disks)). `--sha256` refuses an archive with another checksum; the store page passes the one the store tells.
 
 `--from <id>`: the same VM, installed until now under another id. It becomes this package's VM, with its data, its
-hardware and its memory limit, and is updated:
+hardware, its name and its memory limit, and is updated:
 
 ```
 mship-system vm-install <store>/pixelos-17/package.tar.xz --from pixelos
@@ -37,13 +37,18 @@ mship-system vm-install <store>/pixelos-17/package.tar.xz --from pixelos
 
 Only for the same VM: another system's data (PixelOS 16's for 17) isn't checked for.
 
+## The user's name and memory limit
+Both are settings of the user's, not the package's: `/var/lib/mothership/config/vms/<id>.json`. An update keeps them. The
+name is set with `mship vm rename <id> <name>` (`vm.rename` of mothershipd; `""`: the package's again), 40 characters at
+most and no other VM's. It is only what is shown: the id and the folder stay.
+
 ## Removing a VM
 On the VM's page, at its end: **Remove…**, or `mship vm remove <id>` (it asks for the VM's name; `--yes` doesn't ask). Both
 say how much space comes free: what its files take on the disk, not the size its disks could grow to. The VM must be
 stopped. A broken one (no `vm.json`, no record) can be removed too.
 
 It is deleted for good: its folder with its disks (apps, files, accounts), and everything the phone keeps for it
-elsewhere: its record, its memory limit, its fingerprints, its test results, a download from the store that was cut off.
+elsewhere: its record, its name and memory limit, its fingerprints, its test results, a download from the store that was cut off.
 Hardware assigned to it is mothershipOS's again. Other VMs and the phone's settings stay, the store shows the VM as not
 installed, and one installed later under the same id starts clean. What is kept per VM is listed in
 `crates/mship-core/src/vmdata.rs`; mship-check's guard test fails for a new place that is neither there nor known to be no VM's.

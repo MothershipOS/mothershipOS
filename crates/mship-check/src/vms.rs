@@ -1,7 +1,7 @@
 //! Checks of each installed VM: its own vm.json says what it needs.
 
 use mship_core::check::{Item, State};
-use mship_core::{contracts, manifest};
+use mship_core::{contracts, manifest, vmconf};
 
 use crate::ctx::{USER, Vm};
 use crate::{Ctx, Found};
@@ -11,7 +11,7 @@ pub fn items(c: &Ctx) -> Vec<Item> {
 }
 
 fn of(c: &Ctx, v: &Vm) -> Vec<Item> {
-    let name = v.manifest.as_ref().map_or(v.id.as_str(), |m| m.name()).to_string();
+    let name = vmconf::shown_name(c.root(), &v.id, v.manifest.as_ref().ok().map(|m| m.name()));
     let dir = c.shown(&v.path);
     let it = |what: &str, title: &str, stops: String, need: String, f: Found, blocks: bool, fix: String| Item {
         id: format!("vm.{}.{what}", v.id),

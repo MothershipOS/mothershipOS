@@ -28,7 +28,7 @@ use mship_core::installed::{self, Record};
 use mship_core::manifest::{self, Manifest, inside};
 use mship_core::package::{self, Package};
 use mship_core::vmdata::{self, HARDWARE, VMS};
-use mship_core::{contracts, programs};
+use mship_core::{contracts, programs, vmconf};
 
 use crate::{Res, run};
 
@@ -342,7 +342,7 @@ fn vm_dir(id: &str) -> Res<PathBuf> {
     Ok(to)
 }
 
-/// The VM `from` under the id `to`: its directory, its record, its memory limit and the hardware assigned to it. A run
+/// The VM `from` under the id `to`: its directory, its record, the user's settings (name, memory limit) and the hardware assigned to it. A run
 /// that was cut off is finished by the next one: the directory goes last, and a VM that is `to` already stays.
 fn rename(from: &str, to: &str) -> Res<()> {
     let (old, new) = (vm_dir(from)?, vm_dir(to)?);
@@ -358,9 +358,7 @@ fn rename(from: &str, to: &str) -> Res<()> {
     if let Some(r) = installed::load(from) {
         installed::save(&Record { id: to.into(), ..r })?;
     }
-    if let Some(mb) = mship_core::pool::memory_limit(from) {
-        mship_core::pool::set_memory_limit(to, Some(mb)).map_err(|e| format!("its memory limit: {e}"))?;
-    }
+    vmconf::copy(Path::new("/"), from, to).map_err(|e| format!("its settings: {e}"))?;
     let hardware = Path::new(HARDWARE);
     if hardware.exists() {
         vmdata::change(hardware, None, |a: &mut BTreeMap<String, String>| a.values_mut().filter(|v| *v == from).for_each(|v| *v = to.into()))
@@ -368,7 +366,7 @@ fn rename(from: &str, to: &str) -> Res<()> {
     }
     std::fs::rename(&old, &new).map_err(|e| format!("{}: {e}", new.display()))?;
     installed::forget(Path::new(installed::RECORDS), from);
-    let _ = std::fs::remove_file(mship_core::pool::settings(from));
+    let _ = std::fs::remove_file(vmconf::file(Path::new("/"), from));
     println!("{from} is {to} now");
     Ok(())
 }

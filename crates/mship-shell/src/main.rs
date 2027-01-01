@@ -6,8 +6,12 @@
 //! Bluetooth, SSH, battery, display, region & time, who owns which hardware, terminal, about, power off). Everything
 //! goes through mothershipd ([`broker`]); the on-screen keyboard (wvkbd) shows while a text field or the terminal
 //! ([`terminal`]) has focus.
+//!
+//! `mship-shell --page <phone|store|store:<search>|vm:<id>|terminal>` shows only that part, for the home screen
+//! mship-home, which has everything else itself ([`only`]).
 
 mod broker;
+mod only;
 mod selfcheck;
 mod settings;
 mod store;
@@ -57,15 +61,7 @@ pub fn vm_conf(d: &str) -> Value {
 }
 
 pub fn vm_name(d: &str) -> String {
-    vm_conf(d)["name"].as_str().map(String::from).unwrap_or_else(|| {
-        match d {
-            "ubuntu-touch-2004" => "Ubuntu Touch 20.04",
-            "ubuntu-touch-2404" => "Ubuntu Touch 24.04",
-            "ubuntu-touch" => "Ubuntu Touch 26.04 (dev)",
-            d => d,
-        }
-        .into()
-    })
+    mship_core::vmconf::shown_name(std::path::Path::new("/"), d, vm_conf(d)["name"].as_str())
 }
 
 fn base(path: &str) -> &str {
@@ -93,6 +89,8 @@ pub struct Shell {
     home: RefCell<Option<Home>>,
     /// the power menu is open
     menu: Cell<bool>,
+    /// `--page`: its window is closed, the process only waits for the terminals
+    hidden: Cell<bool>,
 }
 
 pub type S = Rc<Shell>;
@@ -316,14 +314,15 @@ impl Shell {
     /// Whether anybody sees the shell: mothershipOS has the display and the panel is lit.
     fn seen(&self) -> bool {
         let power: PowerState = self.broker.state_as(Topic::Power);
-        self.handover().holders.get("display").is_none_or(|h| h == "host")
+        !self.hidden.get()
+            && self.handover().holders.get("display").is_none_or(|h| h == "host")
             && power.participants.get("mothershipOS").is_none_or(|v| v.state != VoteState::ScreenOff)
     }
 
     /// The display or the screen changed: hold everything while the shell isn't seen, catch up when it is again.
     fn look(self: &Rc<Self>) {
         let seen = self.seen();
-        if self.broker.hold(!seen) && seen {
+        if self.broker.hold(!seen) && seen && self.home.borrow().is_some() {
             self.tick_store();
             self.clock();
         }
@@ -364,6 +363,11 @@ impl Shell {
     }
 
     fn on_status(&self, s: HostStatus) {
+        // no home screen (`--page`): the pages still read the status
+        if self.home.borrow().is_none() {
+            *self.status.borrow_mut() = Some(s);
+            return;
+        }
         {
             let h = self.home.borrow();
             let Some(h) = h.as_ref() else { return };
@@ -510,11 +514,9 @@ fn now_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn activate(app: &adw::Application) {
-    if let Some(w) = app.windows().first() {
-        w.present();
-        return;
-    }
+/// The window and what every page needs: the theme, mothershipd with these topics, the keyboard for text fields, and
+/// holding still while nobody sees it. The window isn't shown yet.
+fn new_shell(app: &adw::Application, topics: &[Topic]) -> S {
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
     let prov = gtk::CssProvider::new();
     prov.load_from_string(CSS);
@@ -530,13 +532,14 @@ fn activate(app: &adw::Application) {
         win: win.clone(),
         nav,
         toasts,
-        broker: Broker::new(&[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Handles, Topic::Keys]),
+        broker: Broker::new(topics),
         status: RefCell::default(),
         clock24: Cell::new(true),
         batt_short: RefCell::default(),
         clock_run: Cell::new(0),
         home: RefCell::default(),
         menu: Cell::new(false),
+        hidden: Cell::new(false),
     });
     let me = Rc::downgrade(&sh);
     win.connect_focus_widget_notify(move |_| {
@@ -551,6 +554,29 @@ fn activate(app: &adw::Application) {
             s.on_focus();
         }
     });
+    let me = Rc::downgrade(&sh);
+    std::mem::forget(sh.broker.listen(Topic::Host, move |v| {
+        if let (Some(s), Some(st)) = (me.upgrade(), v.and_then(|v| serde_json::from_value::<HostStatus>(v.clone()).ok())) {
+            s.on_status(st);
+            s.tick_clock(); // the battery is on the home screen's line
+        }
+    }));
+    let me = Rc::downgrade(&sh);
+    sh.broker.always(move |t| {
+        if let Some(s) = me.upgrade().filter(|_| matches!(t, Topic::Handover | Topic::Power)) {
+            s.look();
+        }
+    });
+    sh
+}
+
+fn activate(app: &adw::Application) {
+    if let Some(w) = app.windows().first() {
+        w.present();
+        return;
+    }
+    let sh = new_shell(app, &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Handles, Topic::Keys]);
+    let win = sh.win.clone();
     terminal::watch(OSK);
     // a VM started / stopped / asleep / got the screen: at once
     for t in [Topic::Power, Topic::Vms, Topic::Handover] {
@@ -561,13 +587,6 @@ fn activate(app: &adw::Application) {
             }
         }));
     }
-    let me = Rc::downgrade(&sh);
-    std::mem::forget(sh.broker.listen(Topic::Host, move |v| {
-        if let (Some(s), Some(st)) = (me.upgrade(), v.and_then(|v| serde_json::from_value::<HostStatus>(v.clone()).ok())) {
-            s.on_status(st);
-            s.tick_clock(); // the battery is on its line
-        }
-    }));
     // the power key held; the first value is only where the count stands
     let me = Rc::downgrade(&sh);
     let last: Cell<Option<u64>> = Cell::new(None);
@@ -579,12 +598,6 @@ fn activate(app: &adw::Application) {
             s.power_menu();
         }
     }));
-    let me = Rc::downgrade(&sh);
-    sh.broker.always(move |t| {
-        if let Some(s) = me.upgrade().filter(|_| matches!(t, Topic::Handover | Topic::Power)) {
-            s.look();
-        }
-    });
     let home = sh.home_page();
     sh.nav.add(&home);
     win.present();
@@ -638,6 +651,14 @@ fn activate(app: &adw::Application) {
 fn main() -> glib::ExitCode {
     // icons/ (build.rs), where GTK looks for this application's icons by itself: <its id>/icons
     gtk::gio::resources_register_include!("icons.gresource").expect("the icons compiled in");
+    match only::args(std::env::args().skip(1)) {
+        Ok(Some(page)) => return only::run(page),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("mship-shell: {e}");
+            return glib::ExitCode::from(2);
+        }
+    }
     let app = adw::Application::builder().application_id("os.mothership.Shell").build();
     app.connect_activate(activate);
     app.run()
