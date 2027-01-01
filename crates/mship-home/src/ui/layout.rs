@@ -88,8 +88,8 @@ pub fn home(m: &Metrics, t: &Theme, n: usize) -> Home {
     let l = &t.layout;
     let status = rect(l.margin, m.inset + 6.0, m.size.x - 2.0 * l.margin - 4.0, l.status_height);
     let title = vec2(l.margin + 6.0, status.bottom() + 20.0);
-    let subtitle = vec2(title.x + 2.0, title.y + height(m, Face::Bold, t.text.title_dot) - 2.0);
-    let top = subtitle.y + height(m, Face::Regular, t.text.body_dot) + 20.0;
+    let subtitle = vec2(title.x, title.y + height(m, Face::Bold, t.text.title_dot) - 2.0);
+    let top = subtitle.y + height(m, Face::Regular, t.text.state_dot) + 18.0;
     let pill = |i: usize| rect(l.margin, top + i as f32 * (l.pill_height + l.pill_gap), m.size.x - 2.0 * l.margin, l.pill_height);
     let pills: Vec<Rect> = (0..n).map(pill).collect();
     let d = l.round_button;
@@ -108,6 +108,16 @@ pub fn home(m: &Metrics, t: &Theme, n: usize) -> Home {
     }
 }
 
+/// between icon and name
+const GAP: f32 = 11.0;
+
+/// What a pill has for its name: between the icon and the edit drop's target.
+fn name_width(t: &Theme) -> f32 {
+    let l = &t.layout;
+    let left = (l.pill_height + l.icon_size) / 2.0 + GAP;
+    l.width_dp - 2.0 * l.margin - l.launch_size - l.touch_min - 2.0 - left
+}
+
 /// A pill: its body, and the two drops that hang on it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pill {
@@ -121,35 +131,28 @@ pub struct Pill {
     pub state: Vec<Line>,
 }
 
-pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, state: &str) -> Pill {
+/// `mark`: room for a small symbol before the state. `out`: 1: the launch drop hangs on it, 0: it is one with the body.
+pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f32), out: f32) -> Pill {
     let (l, x) = (&t.layout, &t.text);
     let d = l.launch_size;
     let launch = rect(r.right() - d, r.center().y - d / 2.0, d, d);
     let body = rect(r.x, r.y, r.w - d * 0.86, r.h);
-    let edit = Rect::round(vec2(launch.x - 13.0, r.bottom() - l.edit_size / 2.0 - 3.0), l.edit_size);
+    // in line with the launch drop, their targets just apart; while that one is part of the pill, alone at the end
+    let beside = vec2(launch.center().x - (d + l.touch_min) / 2.0 - 1.0, r.center().y);
+    let alone = vec2(r.right() - r.h / 2.0 + 14.0, r.center().y);
+    let edit = Rect::round(alone + (beside - alone) * out, l.edit_size);
     let pad = (r.h - l.icon_size) / 2.0;
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
-    let left = icon.right() + 12.0;
-    let wide = launch.x - 6.0 - left;
-    // the largest letters the name fits in; a long one takes two lines
-    let name = {
-        let name = clean(name);
-        let one = |dot: f32| measure(&name, Face::Bold, dot, m.scale).x <= wide;
-        let (small, mid) = (x.body_dot, (x.name_dot + x.body_dot) / 2.0);
-        if let Some(dot) = [x.name_dot, mid].into_iter().find(|d| one(*d)) {
-            lines(m, &name, vec2(left, 0.0), Face::Bold, dot, wide, 1)
-        } else {
-            lines(m, &name, vec2(left, 0.0), Face::Bold, small, wide, if one(small) { 1 } else { 2 })
-        }
-    };
-    // the state keeps clear of the edit drop
-    let room = edit.center().x - l.touch_min / 2.0 - 1.0 - left;
+    let left = icon.right() + GAP;
+    let wide = name_width(t);
+    // all names in one size; a long one takes two lines
+    let name = lines(m, name, vec2(left, 0.0), Face::Bold, x.name_dot, wide, 2);
     let state = {
-        let one = measure(state, Face::Regular, x.body_dot, m.scale).x <= room;
-        if one {
-            lines(m, state, vec2(left, 0.0), Face::Regular, x.body_dot, room, 1)
-        } else {
-            lines(m, state, vec2(left, 0.0), Face::Small, x.small_dot, room, 2)
+        let wide = wide - mark;
+        let one = |face, dot| measure(state, face, dot, m.scale).x <= wide;
+        match [(Face::Regular, x.state_dot), (Face::Regular, x.body_dot)].into_iter().find(|(f, d)| one(*f, *d)) {
+            Some((f, d)) => lines(m, state, vec2(left + mark, 0.0), f, d, wide, 1),
+            None => lines(m, state, vec2(left + mark, 0.0), Face::Small, x.small_dot, wide, 2),
         }
     };
     let tall = |v: &[Line]| v.iter().map(|l| l.size.y).sum::<f32>();
@@ -207,9 +210,9 @@ mod tests {
         for s in SCREENS {
             let m = Metrics::new(s, &t);
             for name in NAMES {
-                for state in ["off", "has the screen", "the image is damaged: repair it, then try again please"] {
+                for (state, mark) in [("off", 0.0), ("asleep", 20.0), ("on the screen", 0.0), ("the image is damaged: repair it, then try again please", 0.0)] {
                     let r = home(&m, &t, 1).pills[0];
-                    let p = pill(&m, &t, r, name, state);
+                    let p = pill(&m, &t, r, name, (state, mark), 1.0);
                     let text: Vec<Rect> = p.name.iter().chain(&p.state).map(Line::rect).collect();
                     assert!(!p.name.is_empty() && p.name.len() <= 2 && p.state.len() <= 2);
                     for (i, a) in text.iter().enumerate() {

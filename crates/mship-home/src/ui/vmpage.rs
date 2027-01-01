@@ -243,14 +243,15 @@ impl VmPage {
         let ls = layout::lines(&cx.m, &name, vec2(x, 0.0), Face::Bold, dot, wide, max);
         // a long reason stands below, in full
         let words = if matches!(v.state, State::Failed(_)) && v.intact { "failed".into() } else { pill::words(v) };
-        let state = layout::lines(&cx.m, &words, vec2(x, 0.0), Face::Regular, t.text.body_dot, wide, 2);
+        let state = layout::lines(&cx.m, &words, vec2(x, 0.0), Face::Regular, t.text.state_dot, wide, 2);
         let tall_name: f32 = ls.iter().map(|l| l.size.y).sum();
         let tall = tall_name + 6.0 + state.iter().map(|l| l.size.y).sum::<f32>();
         let h = tall.max(64.0);
         let top = at.y + (h - tall) / 2.0;
         let bright = if off && !editing { t.text.off } else { t.text.bright };
-        out.lines("page-name", &self.id, &moved_down(ls, top), cx.ink(bright));
-        out.lines("page-state", &self.id, &moved_down(state, top + tall_name + 6.0), soft(cx, state_color(v, cx)));
+        // named as on the pill: there is one name, and it travels
+        out.lines("name", &self.id, &moved_down(ls, top), cx.ink(bright));
+        out.lines("state", &self.id, &moved_down(state, top + tall_name + 6.0), soft(cx, state_color(v, cx)));
 
         let side = rect(at.right() - 44.0, at.y + h / 2.0 - 22.0, 44.0, 44.0);
         if !editing {

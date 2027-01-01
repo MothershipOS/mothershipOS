@@ -75,6 +75,7 @@ pub struct TextStyle {
     pub glow: f32,
     pub title_dot: f32,
     pub name_dot: f32,
+    pub state_dot: f32,
     pub body_dot: f32,
     pub small_dot: f32,
 }
@@ -295,7 +296,7 @@ section!(Layout {
 section!(Light { x: -1.0..1.0, y: -1.0..1.0, height: 0.1..2.0, strength: 0.0..3.0, color });
 section!(Background { top, bottom, light_a, light_b, light_c, light_strength: 0.0..1.0, grain: 0.0..0.2, parallax: 0.0..1.0 });
 section!(TextStyle {
-    bright, normal, dim, off, warn, error, glow: 0.0..1.0, title_dot: 0.5..12.0, name_dot: 0.5..8.0, body_dot: 0.5..8.0, small_dot: 0.5..8.0,
+    bright, normal, dim, off, warn, error, glow: 0.0..1.0, title_dot: 0.5..12.0, name_dot: 0.5..8.0, state_dot: 0.5..8.0, body_dot: 0.5..8.0, small_dot: 0.5..8.0,
 });
 section!(Liquid {
     drop: 0.3..1.5, melt: 0.0..1.5, edge: 0.1..4.0, highlight: 0.0..1.0, depth: 0.0..1.0, flow_time: 0.05..5.0, flow_bounce: 0.0..1.0,

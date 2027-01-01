@@ -8,7 +8,7 @@ use super::kit::{Act, Cx, Out, button, round_button};
 use super::layout::{self, Line};
 use super::pill::Pill;
 use super::scroll::Scroll;
-use crate::model::Model;
+use crate::model::{Model, State};
 
 #[derive(Default)]
 pub struct Home {
@@ -24,12 +24,18 @@ pub fn clock(w: Wall, h24: bool) -> String {
 
 fn summary(m: &Model) -> String {
     let n = m.vms.len();
-    let on = m.vms.iter().filter(|v| v.running).count();
-    let mut s = match n {
+    let asleep = m.vms.iter().filter(|v| v.state == State::Asleep).count();
+    let on = m.vms.iter().filter(|v| v.running).count() - asleep;
+    let mut s = match (n, on, asleep) {
         _ if !m.connected => return "mothershipd isn't running".into(),
-        0 => return "no VMs yet".into(),
-        1 => format!("1 VM, {}", if on == 1 { "running" } else { "off" }),
-        _ => format!("{n} VMs, {}", if on == 0 { "all off".into() } else { format!("{on} running") }),
+        (0, ..) => return "no VMs yet".into(),
+        (1, 1, _) => "1 VM, running".into(),
+        (1, _, 1) => "1 VM, asleep".into(),
+        (1, ..) => "1 VM, off".into(),
+        (_, 0, 0) => format!("{n} VMs, all off"),
+        (_, _, 0) => format!("{n} VMs, {on} running"),
+        (_, 0, _) => format!("{n} VMs, {asleep} asleep"),
+        _ => format!("{on} running, {asleep} asleep"),
     };
     match m.updates {
         0 => {}
@@ -64,6 +70,11 @@ impl Home {
         Some(rect(l.margin, p.y.value - self.scroll.pos, cx.m.size.x - 2.0 * l.margin, l.pill_height))
     }
 
+    pub fn parts(&self, cx: &Cx, id: &str) -> Option<layout::Pill> {
+        let p = self.pills.iter().find(|p| p.id == id)?;
+        Some(p.parts(cx, cx.model.vm(id)?, self.place(cx, id)?))
+    }
+
     /// `lifted`: the VM whose page grows out of its pill, and how far.
     pub fn draw(&mut self, cx: &Cx, out: &mut Out, wall: Wall, lifted: Option<(&str, f32)>) {
         let (t, m) = (cx.theme, &cx.m);
@@ -74,17 +85,17 @@ impl Home {
         }
         let up = vec2(0.0, -self.scroll.pos);
 
-        // what scrolls fades out below the status line, and before it gets under the round buttons. A layer has one length for
+        // what scrolls fades out below the status line, and before it gets to the round buttons, whose strip stays free. A layer has one length for
         // both edges: each pill goes into the one whose edge it is near
         let scrolls = l.scroll > 0.0 || self.scroll.pos != 0.0;
-        let (low, fade) = (l.add.y + 30.0, 90.0);
+        let (low, fade) = (l.add.y - 2.0, 44.0);
         let layer = |top: f32, bottom: f32, feather: f32| Layer { clip: Some(rect(0.0, top, m.size.x, bottom - top)), feather, ..Layer::default() };
         if scrolls {
-            out.push(layer(l.status.y + 16.0, m.size.y + 100.0, 34.0));
+            out.push(layer(l.status.bottom(), m.size.y + 100.0, 18.0));
         }
         let title = Line::new(m, "mothershipOS", l.title + up, Face::Bold, t.text.title_dot);
         out.line("title", "", &title, cx.ink(t.text.bright));
-        let sub = Line::new(m, &summary(cx.model), l.subtitle + up, Face::Regular, t.text.body_dot);
+        let sub = Line::new(m, &summary(cx.model), l.subtitle + up, Face::Regular, t.text.state_dot);
         out.line("subtitle", "", &sub, Ink { color: t.text.dim, glow: 0.0, wet: 0.6 });
 
         // from top to bottom, whatever order they came in

@@ -1,6 +1,6 @@
 //! A line that can be typed in.
 
-use mship_liquid::font::{clean, measure};
+use mship_liquid::font::{caret, clean, dot_px, measure};
 use mship_liquid::geom::{Rect, rect, vec2};
 use mship_liquid::scene::Face;
 
@@ -59,10 +59,15 @@ impl Field {
     pub fn draw(&self, cx: &Cx, out: &mut Out, r: Rect, name: &str, hint: &str, focused: bool, act: Act) {
         let t = cx.theme;
         let (face, dot) = (Face::Regular, t.text.name_dot);
-        let cell = measure("x", face, dot, cx.m.scale).x;
-        let fits = ((r.w - 4.0) / cell).floor().max(1.0) as usize;
-        let from = if focused { self.caret.saturating_sub(fits.saturating_sub(1)) } else { 0 };
-        let shown: String = self.text.iter().skip(from).take(fits).collect();
+        let wide = |t: &[char]| measure(&t.iter().collect::<String>(), face, dot, cx.m.scale).x;
+        let room = r.w - 4.0;
+        // the caret stays in sight: as much before it as fits, then what follows
+        let mut from = 0;
+        while focused && wide(&self.text[from..self.caret]) > room {
+            from += 1;
+        }
+        let to = (from..=self.text.len()).rev().find(|e| wide(&self.text[from..*e]) <= room).unwrap_or(from);
+        let shown: String = self.text[from..to].iter().collect();
         let y = r.center().y - height(&cx.m, face, dot) / 2.0;
         if self.text.is_empty() {
             let l = super::layout::lines(&cx.m, hint, vec2(r.x + 2.0, r.center().y - height(&cx.m, face, t.text.body_dot) / 2.0), face, t.text.body_dot, r.w, 1);
@@ -70,7 +75,7 @@ impl Field {
         }
         out.line("field", name, &Line::new(&cx.m, &shown, vec2(r.x, y), face, dot), cx.ink(t.text.bright));
         if focused {
-            let x = r.x + (self.caret - from) as f32 * cell;
+            let x = r.x + caret(&shown, face, self.caret - from) as f32 * dot_px(dot, cx.m.scale) / cx.m.scale;
             out.solid(rect(x - 1.0, r.center().y - 13.0, 2.5, 26.0), 1.25, t.text.bright);
         }
         out.hit(rect(r.x, r.center().y - r.h.max(t.layout.touch_min) / 2.0, r.w, r.h.max(t.layout.touch_min)), false, act);

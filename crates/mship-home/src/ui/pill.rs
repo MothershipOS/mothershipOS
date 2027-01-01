@@ -49,7 +49,7 @@ impl Look {
             icon_saturation: i.off_saturation,
             icon_opacity: i.off_opacity,
             name: x.off,
-            state: x.off.alpha(0.8),
+            state: x.off,
             glow: 0.0,
             wet: 0.0,
             lit: 0.15,
@@ -76,7 +76,7 @@ impl Look {
             State::Running => on,
             State::Asleep => asleep,
             State::Off => off,
-            State::Starting => Look { fill: x.normal.alpha(0.42), name: x.normal, icon_saturation: 0.7, icon_opacity: 0.8, ..on },
+            State::Starting => Look { fill: x.normal.alpha(0.28), state: x.bright, icon_saturation: 0.7, icon_opacity: 0.8, ..on },
             State::Stopping => Look { fill: x.off.alpha(0.35), state: x.off, icon_opacity: 0.7, ..asleep },
             State::Busy(_) => Look { fill: x.warn.alpha(0.25), state: x.warn, ..asleep },
             State::Failed(_) => {
@@ -109,8 +109,8 @@ pub fn words(v: &Vm) -> String {
         _ if !v.intact => "damaged".into(),
         State::Off => "off".into(),
         State::Starting => "starting…".into(),
-        State::Running if !v.troubles.is_empty() => format!("{}: trouble", v.troubles[0].0),
-        State::Running if v.shown => "has the screen".into(),
+        State::Running if !v.troubles.is_empty() => format!("{} trouble", v.troubles[0].0),
+        State::Running if v.shown => "on the screen".into(),
         State::Running => "running".into(),
         State::Asleep => "asleep".into(),
         State::Stopping => "stopping…".into(),
@@ -125,10 +125,16 @@ pub fn launch(v: &Vm) -> Option<(&'static str, Act)> {
     match &v.state {
         _ if !v.intact => None,
         State::Starting | State::Stopping | State::Busy(_) => None,
-        State::Asleep => Some(("wake", Act::Wake(id))),
         _ if v.running => Some(("show", Act::Show(id))),
         _ => Some(("play", Act::Start(id))),
     }
+}
+
+/// room for the moon before "asleep"
+const MOON: f32 = 22.0;
+
+fn moon(v: &Vm) -> bool {
+    v.state == State::Asleep && v.intact
 }
 
 fn flows(s: &State) -> bool {
@@ -225,6 +231,12 @@ impl Pill {
         Some(Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
     }
 
+    /// Where its parts are.
+    pub fn parts(&self, cx: &Cx, v: &Vm, r: Rect) -> layout::Pill {
+        let mark = if moon(v) { MOON } else { 0.0 };
+        layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), self.drop.value.clamp(0.0, 1.0))
+    }
+
     /// `lift`: how much of it is gone because its page grows out of it.
     pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, lift: f32) {
         let t = cx.theme;
@@ -244,7 +256,7 @@ impl Pill {
         }
 
         let open = Act::Edit(v.id.clone());
-        let p = layout::pill(&cx.m, t, r, &v.name, &words(v));
+        let p = self.parts(cx, v, r);
         let size = cx.give(&open) * mix(0.85, 1.0, there);
         let alpha = (there * (1.0 - lift)).clamp(0.0, 1.0);
         let moved = size != 1.0 || alpha != 1.0;
@@ -270,7 +282,6 @@ impl Pill {
             shapes: vec![
                 shape(body, t.layout.pill_radius.min(r.h / 2.0), super::kit::CLEAR),
                 shape(round, round.w / 2.0, clear),
-                shape(p.edit, p.edit.w / 2.0, k.drop.alpha(0.5)),
             ],
             melt: t.motion.melt_distance * 0.5,
             material: k.glass,
@@ -288,14 +299,21 @@ impl Pill {
             }
         }
 
-        if let Some(image) = &v.image {
+        // its page has them while it is open
+        let here = lift == 0.0;
+        if let Some(image) = v.image.as_ref().filter(|_| here) {
             out.items.push(Item::Picture(Picture { image: image.clone(), rect: p.icon, opacity: k.icon_opacity, saturation: k.icon_saturation, tint: None }));
         }
         let ink = |color: Color| Ink { color, glow: k.glow, wet: k.wet };
-        out.lines("name", &v.id, &p.name, ink(k.name));
-        out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state) });
+        if here {
+            out.lines("name", &v.id, &p.name, ink(k.name));
+            out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state) });
+        }
 
         let s = smooth(self.t);
+        if let (true, Some(l)) = (moon(v), p.state.first()) {
+            out.symbol("sleep", Rect::round(vec2(l.pos.x - MOON + 8.0, l.rect().center().y), 17.0), k.state, s);
+        }
         let at: Vec2 = round.center();
         let side = p.launch.w * 0.40 * squeeze;
         if self.old_symbol != self.symbol {

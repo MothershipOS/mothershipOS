@@ -2,7 +2,7 @@
 
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, rect, vec2};
-use mship_liquid::scene::{Item, Layer, Material, Next};
+use mship_liquid::scene::{self, Item, Layer, Material, Next};
 use serde_json::Value;
 
 use super::kit::{Act, CLEAR, Cx, Fx, Out, mix, mix_rect, smooth};
@@ -82,8 +82,8 @@ impl Sheet {
         smooth(self.open.value * 4.0)
     }
 
-    /// `from`: where it grows from, and that thing's glass.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, from: Rect, glass: Material) {
+    /// `from`: where it grows from, and that thing's glass; `pill`: its parts, if it is one: what the page shows too travels.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, from: Rect, glass: Material, pill: Option<layout::Pill>) {
         let t = cx.theme;
         let response = t.motion.spring_time * if self.closing { 0.8 } else { 1.0 };
         let k = out.spring(cx, &mut self.open, response, if self.closing { 1.0 } else { t.motion.spring_damping });
@@ -114,15 +114,20 @@ impl Sheet {
         out.glass(r, radius, CLEAR, glass.mix(t.glass.sheet, smooth(seen * 2.0)), None);
 
         let show = smooth((seen - 0.3) / 0.7);
-        if show > 0.0 {
+        if k > 0.0 {
             out.push(Layer { clip: Some(Rect { y: r.y + 2.0, h: (r.h - 4.0).max(0.0), ..r }), feather: 20.0, opacity: show, ..Layer::default() });
             let at = rect(r.x + (r.w - wide) / 2.0, r.y + HEAD - self.scroll.pos, wide, 0.0);
-            let hits = out.hits.len();
+            let (hits, items) = (out.hits.len(), out.items.len());
             let h = self.page.draw(cx, out, at);
             if self.closing {
                 out.hits.truncate(hits);
             }
+            let travels = match (&self.origin, pill) {
+                (Origin::Pill(id), Some(p)) if k != 1.0 => travel(&mut out.items, items, id, &p, k),
+                _ => vec![],
+            };
             out.pop();
+            out.items.extend(travels);
             if let Some(s) = &mut self.height
                 && s.target != h
             {
@@ -132,4 +137,32 @@ impl Sheet {
             out.solid(rect(r.center().x - 18.0, r.y + 9.0, 36.0, 4.0), 2.0, t.text.dim.alpha(0.7 * show));
         }
     }
+}
+
+/// Take the VM's icon, name and state out of the page's items (from `start` on), and put them where they are on their way.
+fn travel(items: &mut Vec<Item>, start: usize, id: &str, pill: &layout::Pill, k: f32) -> Vec<Item> {
+    let texts = [("name", &pill.name), ("state", &pill.state)];
+    let from: Vec<_> = texts.iter().flat_map(|(role, ls)| ls.iter().enumerate().map(move |(i, l)| (scene::id(&[role, &format!("{id}/{i}")]), l.pos))).collect();
+    let mut icon = false;
+    let mut out = vec![];
+    let page = items.split_off(start);
+    for mut i in page {
+        let goes = match &mut i {
+            Item::Picture(p) if p.tint.is_none() && !icon => {
+                icon = true;
+                p.rect = mix_rect(pill.icon, p.rect, k);
+                true
+            }
+            Item::Text(t) => match from.iter().find(|(id, _)| *id == t.id) {
+                Some((_, pos)) => {
+                    t.pos = *pos + (t.pos - *pos) * k;
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        };
+        if goes { out.push(i) } else { items.push(i) }
+    }
+    out
 }

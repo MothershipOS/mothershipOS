@@ -550,7 +550,11 @@ impl App {
                 Origin::Settings => (l.settings, self.theme.glass.button),
                 Origin::Add => (l.add, self.theme.glass.button),
             };
-            s.draw(&cx, &mut out, from, glass);
+            let pill = match &s.origin {
+                Origin::Pill(id) => self.home.parts(&cx, id),
+                _ => None,
+            };
+            s.draw(&cx, &mut out, from, glass, pill);
         }
         self.sheet.take_if(|s| s.gone());
         if let Some(t) = &mut self.toast {
