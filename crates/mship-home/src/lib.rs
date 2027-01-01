@@ -1,0 +1,16 @@
+//! mship-home: mothershipOS's home screen and the VMs' pages, drawn by mship-liquid.
+//!
+//! - [`model`]: what the UI knows: VMs and their states, battery, time
+//! - [`daemon`]: where it comes from and where requests go: mothershipd ([`broker`]) or a simulation ([`sim`])
+//! - [`input`]: fingers and keys
+//! - [`ui`]: the screens: model and input in, a [`mship_liquid::scene::Scene`] out; knows neither GL nor Wayland
+//! - [`backend`]: who owns the surface and the event loop
+
+pub mod backend;
+pub mod broker;
+pub mod daemon;
+pub mod icons;
+pub mod input;
+pub mod model;
+pub mod sim;
+pub mod ui;

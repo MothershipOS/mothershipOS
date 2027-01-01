@@ -1,0 +1,38 @@
+//! mothershipd as the UI sees it: requests go out without waiting, answers and the state of topics come back as
+//! [`Incoming`], read once per turn of the event loop.
+
+use std::os::fd::BorrowedFd;
+
+use mship_core::api::{Op, Topic};
+use serde_json::Value;
+
+/// Which request an answer belongs to.
+pub type Ticket = u64;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    /// a topic's state: on every change, and once after connecting
+    Topic(Topic, Value),
+    /// the answer to a request
+    Answer(Ticket, Result<Value, String>),
+    Connected,
+    /// mothershipd went away: every topic is unknown again, open requests have been answered with an error
+    Lost,
+}
+
+pub trait Daemon {
+    fn request(&mut self, op: Op) -> Ticket;
+
+    /// What came since the last call. `now`: the program's clock (seconds).
+    fn poll(&mut self, now: f64) -> Vec<Incoming>;
+
+    /// Readable when [`Daemon::poll`] has something.
+    fn fd(&self) -> Option<BorrowedFd<'_>>;
+
+    /// When to poll although the fd says nothing (the simulation's next event).
+    fn due(&self) -> Option<f64>;
+
+    /// Nobody sees the screen (a VM has it, or it is off), or somebody does again: the topics mothershipd has to read
+    /// again and again for us are only subscribed while someone looks.
+    fn seen(&mut self, seen: bool);
+}

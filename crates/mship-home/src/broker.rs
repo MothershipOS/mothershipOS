@@ -1,0 +1,1 @@
+//! mothershipd over its socket.

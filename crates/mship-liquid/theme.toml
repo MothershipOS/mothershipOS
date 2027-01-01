@@ -1,0 +1,159 @@
+# The look of mothershipOS's home screen. Change a value and save: the screen follows at once.
+#
+# Every value may be left out: it is then the built-in one (this file). A value that makes no sense is ignored, with a
+# line in the log that says why. Colours are "#rrggbb" or "#rrggbbaa". Lengths are in dp: the screen is `width_dp` wide,
+# whatever its pixels. Times are in seconds.
+
+[layout]
+width_dp = 393          # smaller: everything larger
+margin = 16             # left and right of everything
+pill_height = 116       # a VM's pill
+pill_radius = 58        # half its height: round ends
+pill_gap = 14
+icon_size = 76
+launch_size = 64        # the launch button in a pill
+edit_size = 36          # the edit button's drop (it can be touched in a wider circle)
+touch_min = 48          # nothing is harder to hit than this
+round_button = 64       # settings and +
+status_height = 30      # the line with time and battery
+sheet_radius = 36
+
+[light]                 # where the light comes from: highlights and shadows follow it
+x = -0.45               # -1 left .. 1 right
+y = -0.75               # -1 top .. 1 bottom
+height = 0.8            # how high above the glass, 0.1 (grazing) .. 2 (from the front)
+strength = 1.0
+color = "#eafff2"
+
+[background]
+top = "#06110c"
+bottom = "#020504"
+# soft lights behind the glass: it needs something to bend
+light_a = "#0f6b45"
+light_b = "#0a3d52"
+light_c = "#2c6b1e"
+light_strength = 0.55   # 0 .. 1
+grain = 0.02            # 0 .. 0.2: fine noise against banding
+parallax = 0.15         # how much it moves with the list, 0 .. 1
+
+[text]
+bright = "#7dffb0"      # names, the clock
+normal = "#3fdc86"
+dim = "#3c8f63"
+off = "#7b8580"         # a VM that is off
+warn = "#ffb454"
+error = "#ff6b5e"
+glow = 0.55             # light around it, 0 .. 1
+title_dot = 3.0         # one font pixel of the large title
+name_dot = 1.45         # ... of a VM's name
+body_dot = 1.1          # ... of everything else
+small_dot = 1.1
+
+[liquid]                # the drops the letters are made of
+drop = 0.62             # a drop's radius, in font pixels; 0.5: just touching
+melt = 0.75             # how far neighbours flow together, 0 (round dots) .. 1.5 (one stroke)
+edge = 0.9              # the edge's softness in device pixels
+highlight = 0.7         # the light on a drop, 0 .. 1
+depth = 0.5             # how round it looks, 0 (flat) .. 1
+flow_time = 0.55        # how long the drops take to another letter
+flow_bounce = 0.25      # 0: they stop, 1: they swing
+flow_spread = 0.35      # they don't leave all at once: this part of the time apart
+flow_swell = 0.35       # drops on their way swell and join, 0 .. 1
+
+[glass.on]              # a running VM's pill
+tint = "#1d5a3c55"
+thickness = 10          # how thick the glass is: how deep it looks and how far it bends what is behind it
+bevel = 16              # how wide its curved edge is
+frost = 0.55            # 0 clear .. 1 frosted
+dispersion = 0.35       # colours splitting at the edge, 0 .. 1
+rim = 0.9               # the bright edge, 0 .. 1
+gloss = 0.8             # highlights of the light on the curved edge, 0 .. 1
+saturation = 1.35       # colour of what is behind: 0 grey, 1 as it is
+glow = "#2bff8a40"
+glow_size = 18
+shadow = 0.5
+
+[glass.asleep]
+tint = "#12352a66"
+thickness = 8
+bevel = 14
+frost = 0.7
+dispersion = 0.2
+rim = 0.55
+gloss = 0.45
+saturation = 0.9
+glow = "#2bd0ff18"
+glow_size = 10
+shadow = 0.45
+
+[glass.off]             # clearly off: grey and matt
+tint = "#2a2d2c80"
+thickness = 3
+bevel = 8
+frost = 1.0
+dispersion = 0.0
+rim = 0.22
+gloss = 0.08
+saturation = 0.0
+glow = "#00000000"
+glow_size = 0
+shadow = 0.25
+
+[glass.failed]
+tint = "#5a231d66"
+thickness = 7
+bevel = 14
+frost = 0.8
+dispersion = 0.1
+rim = 0.7
+gloss = 0.5
+saturation = 0.6
+glow = "#ff5a4a30"
+glow_size = 12
+shadow = 0.45
+
+[glass.button]          # settings, +, edit, a pill's launch button
+tint = "#2f7a5544"
+thickness = 12
+bevel = 18
+frost = 0.4
+dispersion = 0.4
+rim = 1.0
+gloss = 1.0
+saturation = 1.4
+glow = "#2bff8a28"
+glow_size = 10
+shadow = 0.5
+
+[glass.sheet]           # pages and questions over the home screen
+tint = "#0b1f17b0"
+thickness = 14
+bevel = 20
+frost = 1.0
+dispersion = 0.25
+rim = 0.7
+gloss = 0.6
+saturation = 1.2
+glow = "#00000000"
+glow_size = 0
+shadow = 0.7
+
+[icon]
+off_saturation = 0.0    # a VM that is off: 0 grey, 1 its colours
+off_opacity = 0.45
+asleep_saturation = 0.6
+asleep_opacity = 0.75
+symbol_on = "#d8ffe8"
+symbol_off = "#9aa5a0"
+
+[motion]
+press_scale = 0.97      # a pill under the finger
+press_time = 0.18
+spring_time = 0.45      # pages, pills that appear, drops that join
+spring_damping = 0.8    # 1: no overshoot, less: bouncier
+state_time = 0.6        # off to running
+melt_distance = 26      # how close two bodies of glass come before they flow together
+wave_height = 3.5       # the liquid in a pill that starts
+wave_speed = 2.4
+scroll_friction = 2.2   # the list after a flick: more stops sooner
+toast_time = 4.0
