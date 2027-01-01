@@ -34,28 +34,39 @@ pub fn front() {
 
 /// The GTK shell's pages that are open: `mship-shell --page`, one process for all of them.
 #[derive(Default)]
-pub struct Pages(Vec<(Child, OwnedFd)>);
+pub struct Pages(Vec<(Child, Option<OwnedFd>)>);
 
 impl Pages {
     pub fn open(&mut self, page: &str) {
         let shell = shell();
-        let r = Command::new(&shell).args(["--page", page]).stdin(Stdio::null()).spawn().and_then(|c| {
-            // readable when it ends: no thread and no signal handler for that
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.id(), 0) };
-            if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok((c, unsafe { OwnedFd::from_raw_fd(fd as i32) })) }
-        });
-        match r {
-            Ok(p) => self.0.push(p),
+        match Command::new(&shell).args(["--page", page]).stdin(Stdio::null()).spawn() {
+            Ok(c) => self.add(c),
             Err(e) => log::error!("the page {page} doesn't open: {}", mship_core::programs::failed(&shell.to_string_lossy(), &e)),
         }
     }
 
-    pub fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
-        self.0.iter().map(|(_, fd)| fd.as_fd())
+    fn add(&mut self, c: Child) {
+        // readable when it ends: no thread and no signal handler for that
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, c.id(), 0) };
+        if fd < 0 {
+            log::warn!("a page's end is noticed late: pidfd_open: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor that nobody else has
+        self.0.push((c, (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })));
     }
 
-    /// Collect those that ended.
-    pub fn reap(&mut self) {
+    pub fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.0.iter().filter_map(|(_, fd)| fd.as_ref().map(AsFd::as_fd))
+    }
+
+    /// One of them has no descriptor that tells its end.
+    pub fn unwatched(&self) -> bool {
+        self.0.iter().any(|(_, fd)| fd.is_none())
+    }
+
+    /// Collect those that ended: how many.
+    pub fn reap(&mut self) -> usize {
+        let before = self.0.len();
         self.0.retain_mut(|(c, _)| match c.try_wait() {
             Ok(None) => true,
             Ok(Some(s)) => {
@@ -68,6 +79,7 @@ impl Pages {
             }
             Err(_) => false,
         });
+        before - self.0.len()
     }
 }
 
@@ -75,4 +87,25 @@ impl Pages {
 fn shell() -> PathBuf {
     let beside = std::env::current_exe().ok().map(|p| p.with_file_name("mship-shell")).filter(|p| p.is_file());
     beside.unwrap_or_else(|| SHELL.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_collected_with_and_without_a_descriptor() {
+        let mut p = Pages::default();
+        p.add(Command::new("true").spawn().unwrap());
+        assert_eq!(p.fds().count(), 1);
+        p.0.push((Command::new("true").spawn().unwrap(), None));
+        assert!(p.unwatched());
+        let t = std::time::Instant::now();
+        let mut ended = 0;
+        while ended < 2 && t.elapsed().as_secs() < 10 {
+            ended += p.reap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ended == 2 && !p.unwatched() && p.fds().count() == 0);
+    }
 }

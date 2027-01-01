@@ -55,6 +55,14 @@ impl Pace {
         }
     }
 
+    /// The UI was asked and nobody sees the screen: nothing is drawn, whatever was owed. The next scene is a new one.
+    pub fn unseen(&mut self, next: Next) -> Do {
+        (self.woken, self.owed, self.flowing) = (false, false, false);
+        // without a picture there is no refresh to wait for
+        self.next = if next == Next::Now { Next::Idle } else { next };
+        Do::Nothing
+    }
+
     /// `flowing`: what the renderer said.
     pub fn drawn(&mut self, flowing: bool) {
         (self.owed, self.flowing) = (false, flowing);
@@ -124,6 +132,20 @@ mod tests {
         assert_eq!((p.due(false, 2.0), p.sleep(false, 2.0)), (false, None));
         assert!(p.due(true, 3.0));
         assert_eq!(p.asked(true, false, Next::Idle, 3.0), Do::Draw);
+    }
+
+    #[test]
+    fn nobody_sees_the_screen() {
+        let mut p = Pace::new();
+        p.asked(true, true, Next::Now, 0.0);
+        p.drawn(true);
+        // another size on top: owed, but not now
+        p.spoil();
+        assert_eq!(p.unseen(Next::Idle), Do::Nothing);
+        assert_eq!((p.due(true, 1.0), p.sleep(true, 1.0)), (false, None));
+        // back again: the backend calls the first scene changed
+        p.wake();
+        assert_eq!(p.asked(true, true, Next::Idle, 2.0), Do::Draw);
     }
 
     #[test]

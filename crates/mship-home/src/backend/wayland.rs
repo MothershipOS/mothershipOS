@@ -5,18 +5,19 @@
 //! frame callback came; a window nobody sees gets none, and sleeps.
 
 use std::os::fd::AsFd;
+use std::time::Duration;
 
 use mship_liquid::geom::{Vec2, vec2};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface, wl_touch};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1 as shape, wp_cursor_shape_manager_v1::WpCursorShapeManagerV1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, wp_fractional_scale_v1 as fractional};
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-use super::egl::Gpu;
+use super::egl::{Gpu, Losses, Lost};
 use super::finger::{Finger, Who};
 use super::keys::Keyboard;
 use super::pace::Do;
@@ -116,33 +117,40 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
         mouse: Vec2::default(),
         closed: false,
     };
-    // SAFETY: the connection lives until this function ends, and so does everything made from it
-    let gpu = unsafe { Gpu::new(PLATFORM_WAYLAND, conn.backend().display_ptr().cast(), None) }?;
     while !w.ready {
         queue.blocking_dispatch(&mut w).map_err(|e| gone(&conn, &e.to_string()))?;
     }
-    let px = w.size.px();
-    let native = WlEglSurface::new(surface.id(), px.0 as i32, px.1 as i32).map_err(|e| format!("no window to draw in: {e}"))?;
-    // SAFETY: `native` is declared before the surface's last use and dropped at the end
-    let target = unsafe { gpu.surface(native.ptr() as *mut _) }?;
-    w.stage.prepare(|n| gpu.proc(n), px)?;
+    let mut glass = Some(Glass::new(&conn, &mut w)?);
+    let end = rounds(&conn, &mut queue, &mut w, &mut glass);
+    // what was drawn with it goes first, while its context is there
+    w.stage.forget();
+    end
+}
 
+/// The event loop. `glass` is None only after an error.
+fn rounds(conn: &Connection, queue: &mut EventQueue<Window>, w: &mut Window, glass: &mut Option<Glass>) -> Result<(), String> {
+    let mut losses = Losses::default();
     while !w.closed {
-        queue.dispatch_pending(&mut w).map_err(|e| gone(&conn, &e.to_string()))?;
+        queue.dispatch_pending(w).map_err(|e| gone(conn, &e.to_string()))?;
         let now = w.stage.now();
         if let Some(i) = w.keys.repeated(now) {
             w.stage.input(i, now);
         }
         match w.stage.turn(!w.waiting) {
             Do::Draw => {
-                let px = w.stage.screen.px;
-                if native.get_size() != (px.0 as i32, px.1 as i32) {
-                    native.resize(px.0 as i32, px.1 as i32, 0, 0);
+                let Some(g) = glass.as_ref() else { return Err("nothing to draw with".into()) };
+                let mut lost = w.picture(g).err();
+                while let Some(l) = lost.take() {
+                    std::thread::sleep(Duration::from_secs_f64(losses.again(l, w.stage.now())?));
+                    w.stage.forget();
+                    *glass = None;
+                    // the swap that failed brings no frame callback
+                    w.waiting = false;
+                    match Glass::new(conn, w) {
+                        Ok(g) => *glass = Some(g),
+                        Err(e) => lost = Some(Lost::ours(e)),
+                    }
                 }
-                w.stage.draw()?;
-                w.fit();
-                w.beat();
-                gpu.swap(target)?;
             }
             Do::Beat => {
                 w.beat();
@@ -156,18 +164,46 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
         match conn.flush() {
             Ok(()) => {}
             Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => events |= libc::POLLOUT,
-            Err(e) => return Err(gone(&conn, &e.to_string())),
+            Err(e) => return Err(gone(conn, &e.to_string())),
         }
         let fd = conn.as_fd();
         if w.stage.sleep(!w.waiting, w.keys.due(), &[(fd, events)])?[0] {
             match read.read() {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(gone(&conn, &e.to_string())),
+                Err(e) => return Err(gone(conn, &e.to_string())),
             }
         }
     }
     Ok(())
+}
+
+/// What is drawn into: made anew when the GPU was reset.
+struct Glass {
+    gpu: Gpu,
+    target: khronos_egl::Surface,
+    native: WlEglSurface,
+}
+
+impl Glass {
+    /// With a renderer that is ready, and the next picture due.
+    fn new(conn: &Connection, w: &mut Window) -> Result<Glass, String> {
+        let px = w.size.px();
+        // SAFETY: the connection is `run`'s, which outlives every one of these
+        let gpu = unsafe { Gpu::new(PLATFORM_WAYLAND, conn.backend().display_ptr().cast(), None) }?;
+        let native = WlEglSurface::new(w.surface.id(), px.0 as i32, px.1 as i32).map_err(|e| format!("no window to draw in: {e}"))?;
+        // SAFETY: `native` goes after the surface (Drop)
+        let target = unsafe { gpu.surface(native.ptr() as *mut _) }?;
+        let g = Glass { gpu, target, native };
+        w.stage.prepare(|n| g.gpu.proc(n), px)?;
+        Ok(g)
+    }
+}
+
+impl Drop for Glass {
+    fn drop(&mut self) {
+        self.gpu.close(self.target);
+    }
 }
 
 fn gone(conn: &Connection, e: &str) -> String {
@@ -178,6 +214,18 @@ fn gone(conn: &Connection, e: &str) -> String {
 }
 
 impl Window {
+    /// The stage's scene on the screen.
+    fn picture(&mut self, g: &Glass) -> Result<(), Lost> {
+        let px = self.stage.screen.px;
+        if g.native.get_size() != (px.0 as i32, px.1 as i32) {
+            g.native.resize(px.0 as i32, px.1 as i32, 0, 0);
+        }
+        self.stage.draw().map_err(Lost::ours)?;
+        self.fit();
+        self.beat();
+        g.gpu.swap(g.target)
+    }
+
     /// Tell the compositor what the picture that comes now is: its size, its scale, and that nothing shines through.
     fn fit(&self) {
         let (w, h) = self.size.logical;

@@ -103,8 +103,14 @@ impl Stage {
         let mut r = Renderer::new(gl)?;
         r.warm_up(&self.theme, px)?;
         self.renderer = Some(r);
+        self.pace.spoil();
         log::debug!("renderer ready in {} ms", t.elapsed().as_millis());
         Ok(())
+    }
+
+    /// The renderer's end, its context still current.
+    fn forget(&mut self) {
+        self.renderer = None;
     }
 
     fn resize(&mut self, px: (u32, u32)) {
@@ -134,10 +140,9 @@ impl Stage {
         self.told = self.told.max(now);
         self.count.asked += 1;
         let f = self.app.frame(self.screen, self.told, wall());
-        let changed = self.scene.as_ref() != Some(&f.scene);
-        if changed {
-            self.scene = Some(f.scene);
-        }
+        let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
+        // None while nobody sees the screen: what comes after it is new, so the first picture on the way back is the right one
+        self.scene = f.scene;
         for w in self.app.wishes() {
             match w {
                 Wish::Keyboard(show) => {
@@ -147,7 +152,7 @@ impl Stage {
                 Wish::Page(p) => self.pages.open(&p),
             }
         }
-        self.pace.asked(can, changed, f.next, now)
+        if seen { self.pace.asked(can, changed, f.next, now) } else { self.pace.unseen(f.next) }
     }
 
     /// The last scene into the current surface.
@@ -192,8 +197,12 @@ impl Stage {
             self.theme = theme;
             self.pace.spoil();
         }
-        if own[2..].iter().any(ready) {
-            self.pages.reap();
+        // one that has no descriptor is looked after whenever we are awake
+        if own[2..].iter().any(ready) || self.pages.unwatched() {
+            for _ in 0..self.pages.reap() {
+                self.app.page_closed();
+                self.pace.wake();
+            }
         }
         Ok(given.iter().map(ready).collect())
     }

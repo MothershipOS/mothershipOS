@@ -125,7 +125,7 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
         match stage.turn(next.is_none() && !beat) {
             Do::Draw => {
                 stage.draw()?;
-                gpu.swap(target)?;
+                gpu.swap(target).map_err(|l| l.why)?;
                 let (bo, fb) = t.front()?;
                 if shown.is_none() {
                     t.gbm.set_crtc(pipe, Some(fb), (0, 0), &[connector], Some(mode)).map_err(|e| format!("the panel doesn't light up: {e}"))?;
