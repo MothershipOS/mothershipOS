@@ -10,7 +10,11 @@ libc.workspace = true
 log.workspace = true
 serde.workspace = true
 khronos-egl = { version = "6", features = ["static"] }
-# the prebuilt Skia of its releases on a PC; the images build it from pinned source (yocto/, docs)
-skia-safe = { version = "=0.159.0", default-features = false, features = ["gl", "binary-cache", "pdf", "jpeg", "embed-icudtl"] }
+# the images build Skia from pinned source with exactly these features (docs/skia.md); binary-cache unpacks the result
+skia-safe = { version = "=0.159.0", default-features = false, features = ["gl", "binary-cache"] }
 resvg = { version = "0.51", default-features = false }
 toml = "1"
+
+# on a PC the crate downloads its release's Skia; there is one only with pdf and jpeg, which nothing here uses
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+skia-safe = { version = "=0.159.0", default-features = false, features = ["pdf"] }

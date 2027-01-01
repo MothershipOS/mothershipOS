@@ -1,0 +1,15 @@
+# Built by the recipe skia-binaries: compiles Skia from source with the features the images use, and links one program
+# against it, so that a library that doesn't link stops there.
+[package]
+name = "skia-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+khronos-egl = { version = "6", features = ["static"] }
+# the same version and features as crates/mship-liquid has on the phone, without binary-cache
+skia-safe = { version = "=0.159.0", default-features = false, features = ["gl"] }
+
+[workspace]
