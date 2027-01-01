@@ -46,6 +46,7 @@ const NAMED_ELSEWHERE: &[(&str, &str, &[&str], &str)] = &[
     ("mship-system/src/vminstall.rs", "prog", &[], "a VM package's own step; what it runs is its host_programs"),
     ("mothershipd/src/vms.rs", "launcher", &["/usr/local/bin/mship-launch"], "vm.json's launcher comes with the VM's package"),
     ("mship-devices/src/bin/usb.rs", "args", &["/opt/mship-gpu/bin/crosvm"], "timeout 10 crosvm"),
+    ("mship-home/src/backend/outside.rs", "shell", &["/usr/local/bin/mship-shell"], "on a PC the one built next to it"),
     ("mship-host/src/bt.rs", "args", &["bluetoothctl"], "timeout's first arguments"),
 ];
 
@@ -108,6 +109,7 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/var/lib/mothership/gnss/", "a cache mship-gnss makes itself"),
     ("/var/lib/mothership/fingerprint-loading", "a mark, there only while the reader's driver loads (devices/nio mship-fingerprint-module.service)"),
     ("/var/lib/mothership/rtc-offset", "written by mship-system rtc, with its folder"),
+    ("/var/lib/mothership/config/theme.toml", "optional: the user's look of the home screen, the built-in one without it"),
     ("/var/lib/mothership/handle-tests.json", "optional: the hardware tests' result"),
     ("/var/lib/mothership/vm-tests.json", "optional: the hardware tests' result with the user's VMs"),
     ("/var/lib/mship-boot/", "written by mship-system boot-ok, with its folder"),
@@ -504,6 +506,7 @@ const NOT_A_VMS: &[(&str, &str)] = &[
     ("/var/lib/mothership/removing", "where it is moved, and deleted"),
     ("/var/lib/mothership/build", "builds under way, removed by themselves; a VM's cut-off download is in PLACES"),
     ("/var/lib/mothership/config", "the folder of the settings, those of a VM are in PLACES and MAPS"),
+    ("/var/lib/mothership/config/theme.toml", "the home screen's look"),
     ("/var/lib/mothership/gnss/", "the satellites' data, for every VM"),
     ("/var/lib/mothership/fingerprint-loading", "about the phone's reader: its driver was loading when the phone stopped"),
     ("/var/lib/mothership/modem/", "the modem's own files"),
