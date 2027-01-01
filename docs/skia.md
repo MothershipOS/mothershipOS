@@ -18,6 +18,11 @@ pinned source; nothing is downloaded while compiling.
 - It is a recipe of its own so that a change of mothershipOS doesn't compile Skia again. It needs clang: rust-skia passes
   `--target=` to the compiler, which gcc doesn't take, and Skia's fast paths need clang too.
 
+## One program on the phone
+`mothershipos` in the images: `./build <target> mothershipos`. The short loop of [dev-workflow.md](dev-workflow.md) (Ubuntu's
+cross compiler) has no Skia for the phone's features; add `--features mship-liquid/release-skia` to its `cargo build`, and
+the crate downloads the release's `aarch64` archive. That links; a program built so has not run on a phone.
+
 ## On and off
 On: Ganesh on GLES (`gl`), runtime effects, FreeType and fontconfig, PNG. No feature `egl`: the program hands Skia
 `eglGetProcAddress` (`Interface::new_load_with`; `Interface::new_native` finds nothing).
@@ -27,7 +32,7 @@ Skia's `DEPS` is not used: PNG, zlib and expat are the system's.
 
 ## Cost
 - Build: 7 min for Skia on the farm (12 jobs), 2 min for `gn` once; both are then in sstate. A program with it: 30 s.
-- Size (aarch64): a program that only draws with Skia is 4.4 MB stripped, nearly all of it Skia.
+- Size (aarch64, stripped): a program that only draws with Skia is 4.4 MB, nearly all of it Skia; `mship-home` is 8.0 MB.
 - It needs `libstdc++`, `libEGL`, `libfreetype`, `libfontconfig`, `libpng16`, `libexpat`. The archive is not in any image.
 
 ## Licences

@@ -9,6 +9,10 @@ license.workspace = true
 name = "mship-liquid-bench"
 path = "src/bin/bench.rs"
 
+[features]
+# for a cross build outside the images (docs/skia.md): take the release's Skia, as a PC does
+release-skia = ["skia-safe/pdf"]
+
 [dependencies]
 libc.workspace = true
 log.workspace = true
