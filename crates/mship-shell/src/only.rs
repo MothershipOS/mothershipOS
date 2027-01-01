@@ -158,8 +158,8 @@ fn pages(dir: &Path, page: Page) -> io::Result<glib::ExitCode> {
     let Some(listener) = claim(&dir.join(SOCKET), &page)? else { return Ok(glib::ExitCode::SUCCESS) };
     // GTK's app_id on Wayland is the program's name
     glib::set_prgname(Some(APP_ID));
-    // the application id stays: the icons are found by it
-    let app = adw::Application::builder().application_id("os.mothership.Shell").flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    // without an application id (GTK would take that one as app_id), so the icons' place has to be said
+    let app = adw::Application::builder().resource_base_path("/os/mothership/Shell").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     let first = RefCell::new(Some((listener, page)));
     app.connect_activate(move |app| {
         if let Some((listener, page)) = first.take() {
