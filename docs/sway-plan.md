@@ -86,6 +86,9 @@ Each step is useful alone, runs on both phones before the next, and leaves sway 
 - The read-only images of the last release stay the last resort (`docs/dev-workflow.md`).
 
 ## Where it stands
-Step 1 is built and runs on a PC; not on a phone yet. For it the home key goes back from the workspace `page` as from `terminal`
-(`homekey.rs`), and the fade-in after the boot logo waits for either home screen's window by its exact name (`splash.rs`); with `mship-shell`
-as the shell nothing changes.
+- Step 1 is built and runs on a PC; not on a phone yet. For it the home key goes back from the workspace `page` as from `terminal`
+  (`homekey.rs`), and the fade-in after the boot logo waits for either home screen's window by its exact name (`splash.rs`). With `mship-shell`
+  as the shell nothing changes.
+- A prototype of step 5's first part, `crates/mship-home/src/backend/drm.rs`: picture and touch, `cargo build -p mship-home --features drm`,
+  `mship-home --drm`. In no image. Tested: pictures drawn into GBM buffers on a PC's render node, and the touchscreen's events from a list.
+  Never tested: a modeset, a page flip, a real touchscreen, any phone. It uses the old mode-setting calls; leases and screen off need atomic ones.

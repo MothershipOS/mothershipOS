@@ -73,6 +73,17 @@ no test result counts then. A program linked with the PC's newer libraries doesn
 `xtask/docker/Dockerfile`, or as the images do (`./build <target> mothershipos`). Restarting `mship-sway` restarts the
 whole session.
 
+## The home screen, on a PC
+
+```
+cargo run -p mship-home -- --sim                                            # a phone-shaped window, simulated VMs
+cargo run -p mship-home -- --sim=states --theme crates/mship-liquid/theme.toml --inset 24
+```
+
+Saving the theme's file changes the window at once. The mouse is the finger; `--help` says what else there is. It needs Wayland
+and a GPU. With `MSHIP_LOG=debug` it tells how many pictures it drew before each rest: at rest none. On the phone the same look
+is changed in `/var/lib/mothership/config/theme.toml`.
+
 ## VMs
 mothershipOS builds no VM. Each VM repository has its own build; the phone installs it with
 `mship-system vm-install` ([vm-packages.md](vm-packages.md)). PixelOS is built on a build machine with the PixelOS
