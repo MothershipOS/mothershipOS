@@ -7,6 +7,7 @@ use std::os::fd::BorrowedFd;
 use mship_core::api::*;
 use mship_core::handle::{GroupState, Lend, Progress, Report};
 use mship_core::status::*;
+use mship_core::vmconf::check_name;
 use mship_core::vmdata::VMS;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -333,6 +334,7 @@ impl Sim {
                 }
                 Err(e) => Err(e),
             },
+            Op::VmRename { vm, name } => self.rename(&vm, &name).and_then(|()| done()),
             Op::VmStop { vm } => self.live(&vm).map(|v| v.busy = Some("stopping")).and_then(|()| {
                 self.plan(now + STOP_S, Do::Stopped(vm));
                 done()
@@ -402,6 +404,17 @@ impl Sim {
             _ => Err("the simulation doesn't know this request".into()),
         };
         self.answer(t, r);
+    }
+
+    /// As mothershipd does it, by the same rules.
+    fn rename(&mut self, id: &str, typed: &str) -> Result<(), String> {
+        let others: Vec<String> = self.vms.iter().filter(|v| v.id != id).map(|v| v.name().into()).collect();
+        let v = self.vm(id)?;
+        if v.busy == Some("removing") {
+            return Err(format!("{id} is removing"));
+        }
+        v.name = check_name(typed, &v.package, &others)?;
+        Ok(())
     }
 
     fn install(&mut self, id: &str) -> Result<(), String> {
@@ -504,20 +517,20 @@ impl Sim {
         }
     }
 
-    fn vm_info(&self, v: &Vm) -> Value {
-        json!({
-            "vm": v.id,
-            "name": v.name(),
-            "package_name": v.package,
-            "manifest": true,
-            "running": v.running,
-            "busy": v.busy,
-            "last_stop": v.last_stop,
-            "display_mode": null,
-            "output": if self.screen == v.id { "DSI-1" } else { "" },
-            "workspace": 2,
-            "memory_mb": v.memory_mb,
-        })
+    fn vm_info(&self, v: &Vm) -> VmInfo {
+        VmInfo {
+            vm: v.id.clone(),
+            name: v.name().into(),
+            package_name: v.name.is_some().then(|| v.package.clone()),
+            manifest: true,
+            running: v.running,
+            busy: v.busy.map(String::from),
+            last_stop: v.last_stop.map(String::from),
+            display_mode: None,
+            output: if self.screen == v.id { "DSI-1".into() } else { String::new() },
+            workspace: 2,
+            memory_mb: v.memory_mb,
+        }
     }
 
     fn handover(&self) -> HandoverState {
@@ -538,7 +551,7 @@ impl Sim {
 
     fn topic(&self, t: Topic) -> Value {
         match t {
-            Topic::Vms => json!({"vms": self.vms.iter().map(|v| self.vm_info(v)).collect::<Vec<_>>()}),
+            Topic::Vms => json!(VmList { vms: self.vms.iter().map(|v| self.vm_info(v)).collect() }),
             Topic::Handover => json!(self.handover()),
             Topic::Host => json!(self.host()),
             Topic::Keys => json!({"power_menu": self.menus}),
@@ -758,6 +771,21 @@ mod tests {
         let v = vm(&s, "ubuntu").unwrap();
         assert!(!v.running && v.last_stop.as_deref() == Some("clean"));
         assert!(ask(&mut s, 10.0, Op::VmStop { vm: "ubuntu".into() }).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_rename_follows_the_rules_of_the_phone() {
+        let mut s = Sim::new("3");
+        s.poll(0.0);
+        let rename = |s: &mut Sim, name: &str| ask(s, 1.0, Op::VmRename { vm: "pixelos".into(), name: name.into() }).unwrap();
+        assert!(rename(&mut s, "  Work   phone ").is_ok());
+        let v = vm(&s, "pixelos").unwrap();
+        assert_eq!((v.name.as_str(), v.package_name.as_deref()), ("Work phone", Some("PixelOS")));
+        assert!(rename(&mut s, "ubuntu").unwrap_err().contains("Another VM"));
+        assert!(rename(&mut s, &"a".repeat(41)).is_err());
+        assert!(rename(&mut s, "").is_ok());
+        let v = vm(&s, "pixelos").unwrap();
+        assert_eq!((v.name.as_str(), v.package_name), ("PixelOS", None));
     }
 
     #[test]
