@@ -37,7 +37,12 @@ half4 main(float2 p) {
     half3 lights = light_a * half(light(uv, float2(0.18, 0.16), float2(0.62, 0.26)))
                  + light_b * half(light(uv, float2(0.95, 0.50), float2(0.60, 0.24)))
                  + light_c * half(light(uv, float2(0.10, 0.82), float2(0.55, 0.20)));
-    half3 c = base + lights * strength * half(0.35 + 0.9 * ridge);
+    // light as water gathers it, broad and soft: glass needs something to bend. Least where the title stands
+    float a = 1.0 - abs(sin(fold * 1.5 + bend * 1.2 + uv.x * 2.0));
+    float b = 1.0 - abs(sin(fine * 0.5 - bend * 1.6 + y));
+    float calm = smoothstep(0.20, 0.50, uv.y) * smoothstep(1.0, 0.88, uv.y);
+    float line = (pow(a, 5.0) * 0.45 + pow(b, 6.0) * 0.25) * (0.15 + 0.85 * calm);
+    half3 c = base + lights * strength * half(0.35 + 0.9 * ridge + line);
     // noise instead of bands: half a step of 8 bits at least
     half n = half(hash(p) + hash(p + 17.0) - 1.0);
     c += n * (0.5 / 255.0 + grain * 0.06);

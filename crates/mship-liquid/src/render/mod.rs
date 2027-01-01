@@ -59,7 +59,6 @@ pub(crate) struct Gpu {
     fine: ColorType,
     /// for sums of drops
     field: ColorType,
-    half_float: bool,
     timing: bool,
     passes: Vec<Pass>,
 }
@@ -132,6 +131,8 @@ struct Placed<'a> {
     depth: usize,
     /// the colour of the glass it lies on, alpha: how much of it
     under: Color,
+    /// ... and how frosted that one is: nobody sees clearer through a second glass
+    frost: f32,
     text: u64,
 }
 
@@ -181,18 +182,18 @@ impl Renderer {
         options.avoid_stencil_buffers = true;
         let mut skia = gpu::direct_contexts::make_gl(interface, &options).ok_or_else(|| format!("Skia doesn't run on {} ({})", info.renderer, info.version))?;
         skia.set_resource_cache_limit(96 << 20);
-        let half_float = skia.color_type_supported_as_surface(ColorType::R16G16Float);
-        if !half_float {
+        let first = |skia: &DirectContext, of: &[ColorType]| of.iter().copied().find(|c| skia.color_type_supported_as_surface(*c)).unwrap_or(ColorType::RGBA8888);
+        let field = first(&skia, &[ColorType::R16G16Float, ColorType::RGBAF16]);
+        if field == ColorType::RGBA8888 {
             log::warn!("{}: no half float targets, text and blur are less smooth", info.renderer);
         }
-        let fine = if skia.color_type_supported_as_surface(ColorType::RGBAF16) { ColorType::RGBAF16 } else { ColorType::RGBA8888 };
+        let fine = first(&skia, &[ColorType::RGBAF16, ColorType::RGBA1010102]);
         let gpu = Gpu {
             skia,
             gl: info,
             plain: ColorType::RGBA8888,
             fine,
-            field: if half_float { ColorType::R16G16Float } else { ColorType::RGBA8888 },
-            half_float,
+            field,
             timing: false,
             passes: vec![],
         };
@@ -416,16 +417,17 @@ impl Renderer {
                 Item::Backdrop { .. } => depth += 1,
                 _ if now.opacity <= 0.002 || now.scale <= 0.0 || now.clip.w <= 0.0 || now.clip.h <= 0.0 => {}
                 _ => {
-                    let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), text: 0 };
+                    let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), frost: 0.0, text: 0 };
                     let Some(r) = bounds(&p).filter(|r| r.overlaps(now.clip)) else { continue };
                     if let Item::Glass(_) = item {
                         // glass on glass: what it sees is the one below
                         let c = r.center();
                         let on = out.iter().rev().filter(|o| o.depth == depth).find_map(|o| match o.item {
-                            Item::Glass(g) => g.shapes.iter().find(|s| o.rect(s.rect).contains(c)).map(|s| (g, *s, o.under)),
+                            Item::Glass(g) => g.shapes.iter().find(|s| o.rect(s.rect).contains(c)).map(|s| (g, *s, o.under, o.frost)),
                             _ => None,
                         });
-                        if let Some((g, s, under)) = on {
+                        if let Some((g, s, under, frost)) = on {
+                            p.frost = frost.max(g.material.frost);
                             p.under = over(under, over(g.material.tint, s.tint));
                         }
                     }
@@ -537,7 +539,7 @@ impl Look<'_> {
                 shadow: 0.0,
             };
             let g = Glass { shapes: vec![crate::scene::Shape { rect: all.grown(64.0), radius: 0.0, tint: Color::hex(0) }], melt: 0.0, material: flat, press: None, fill: None };
-            let p = Placed { item: &Item::Pop, scale: 1.0, offset: vec2(0.0, 0.0), opacity, clip: all, fade: [0.0; 3], depth, under: Color::hex(0), text: 0 };
+            let p = Placed { item: &Item::Pop, scale: 1.0, offset: vec2(0.0, 0.0), opacity, clip: all, fade: [0.0; 3], depth, under: Color::hex(0), frost: 0.0, text: 0 };
             self.glass(c, &p, &g, all, dim)?;
         }
         if opacity < 1.0 && dim.a > 0.0 {
@@ -587,7 +589,9 @@ impl Look<'_> {
                 let (liquid, ink) = (&self.theme.liquid, &t.ink);
                 let mut u = Uniforms::default();
                 u.put(&[r.x - d.at.0 as f32 * k, r.y - d.at.1 as f32 * k, 1.0 / k]).rgb(ink.color);
-                u.put(&[p.opacity * ink.color.a, ink.glow, ink.wet, liquid.highlight, liquid.depth]).put(&l).rgb(self.light_color()).put(&p.fade);
+                // in small letters highlights are specks that make them hard to read
+                let large = ((font::dot_px(t.dot, self.scale) - 2.0) / 5.0).clamp(0.0, 1.0);
+                u.put(&[p.opacity * ink.color.a, ink.glow, ink.wet, liquid.highlight * (0.2 + 0.8 * large), liquid.depth * (0.3 + 0.7 * large)]).put(&l).rgb(self.light_color()).put(&p.fade);
                 let tex = d.image.to_shader(None, linear(), None).ok_or("text: no shader")?;
                 fill(c, r, p.clip, self.sh.ink.shader(&u, &[tex.into()])?);
                 Ok(())
@@ -633,7 +637,7 @@ impl Look<'_> {
         let bevel = (m.bevel * s).min(thin).max(1.0);
         let (shadow, glow) = around(m, s);
         u.put(&[(g.melt * 2.0 * s).max(0.01)]).rgba(m.tint).rgba(p.under);
-        u.put(&[m.thickness * s, bevel, (bevel * 3.5).min(thin).max(1.0), (m.frost * 3.0).clamp(0.0, 3.0), m.dispersion, m.rim, m.gloss, m.saturation]);
+        u.put(&[m.thickness * s, bevel, (bevel * 3.5).min(thin).max(1.0), 0.08 + 0.5 * (bevel / thin).powi(2), (m.frost.max(p.frost) * 3.0).clamp(0.0, 3.0), m.dispersion, m.rim, m.gloss, m.saturation]);
         u.rgba(m.glow).put(&[glow, m.shadow, shadow.max(1.0)]).put(&self.light()).rgb(self.light_color()).rgba(dim).put(&[p.opacity]).put(&p.fade);
         match g.press {
             Some((at, k)) => u.put(&[p.point(at).x, p.point(at).y, k, 30.0 * s]),

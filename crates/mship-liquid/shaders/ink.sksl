@@ -17,9 +17,14 @@ half4 main(float2 p) {
     half3 n = half3(lean, sqrt(max(1.0 - dot(lean, lean), 0.0)));
     half3 h = half3(normalize(light + float3(0.0, 0.0, 1.0)));
     half side = dot(lean, half2(light.xy));
-    half3 c = color * (1.0 + depth * wet * side * 0.9);
-    half spec = pow(max(dot(n, h), 0.0), 26.0);
-    c += light_color * spec * highlight * wet * 0.55;
+    // clear liquid: deep in colour where it is steep, lit through on the side away from the light
+    half steep = 1.0 - n.z;
+    half3 deep = color * (0.30 + 0.35 * color);
+    half k = depth * wet;
+    half3 c = mix(color, deep, saturate(k * (1.5 * steep + 0.35 * saturate(side))));
+    c += color * k * 0.9 * saturate(-side) * (1.0 - steep);
+    half spec = pow(max(dot(n, h), 0.0), 36.0) * smoothstep(0.08, 0.35, length(lean));
+    c += light_color * spec * highlight * wet * 0.9;
     half g = m.g * glow;
     half a = m.r;
     half4 around = half4(color * g, g * 0.35);

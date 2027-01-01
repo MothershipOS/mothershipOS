@@ -1,17 +1,35 @@
-// What a drop adds: x the field whose level is the liquid's surface, y its own dome; or its light around it.
-uniform float4 drop;    // one over (reach, dome's reach, light's reach), 1: light
-uniform half2 amount;   // scales both, for targets that hold less than a half float
+// What a drop adds (alpha 0: a sum, see text.rs): x the field whose level is the liquid's surface, y the height, smoother; or
+// its light around it.
+//
+// The shape of a drop is a spline whose copies, one font pixel apart, add up to exactly the same everywhere. So a row of
+// drops is one body with straight edges, not a string of beads: a drop shows only at ends, where strokes meet, and on its way.
+uniform float2 drop;    // how far it reaches for its neighbours (0 .. 1.5), 1: light
+uniform float light;    // the light's reach, font pixels
+uniform half2 amount;   // scales both: sums over 1 don't fit every target
+
+// the splines of degree 1, 2 and 3, for both axes
+float2 near1(float2 d) { return max(1.0 - d, 0.0); }
+float2 near2(float2 d) {
+    float2 e = max(1.5 - d, 0.0);
+    return mix(0.5 * e * e, 0.75 - d * d, step(d, float2(0.5)));
+}
+float2 near3(float2 d) {
+    float2 e = max(2.0 - d, 0.0);
+    return mix(e * e * e / 6.0, (4.0 - 6.0 * d * d + 3.0 * d * d * d) / 6.0, step(d, float2(1.0)));
+}
 
 float2 main(const Varyings v, out half4 color) {
-    float r = dot(v.q, v.q) / max(v.size * v.size, 1e-4);
-    if (drop.w > 0.0) {
-        half l = half(saturate(1.0 - r * drop.z * drop.z));
-        half near = l * l * l;
-        color = half4(l * l * amount.x + near * near * near * amount.y, 0.0, 0.0, 1.0);
+    // a small one is also lower: it swells a neighbour and is no speck of its own
+    half full = half(saturate(v.much.x * 1.1) * v.much.y);
+    float2 q = abs(v.q) / max(v.much.x, 1e-2);
+    if (drop.y > 0.0) {
+        half l = half(saturate(1.0 - dot(q, q) / (light * light)));
+        half core = l * l * l;
+        color = half4(l * l * amount.x + core * core * core * amount.y, 0.0, 0.0, 0.0) * full * full;
     } else {
-        half f = half(saturate(1.0 - r * drop.x * drop.x));
-        half d = half(saturate(1.0 - r * drop.y * drop.y));
-        color = half4(f * f * amount.x, d * d * amount.y, 0.0, 1.0);
+        float2 smooth_ = near3(q);
+        float2 f = drop.x < 1.0 ? mix(near1(q), near2(q), drop.x) : mix(near2(q), smooth_, drop.x - 1.0);
+        color = half4(half(f.x * f.y) * amount.x, half(smooth_.x * smooth_.y) * amount.y, 0.0, 0.0) * full;
     }
     return v.position;
 }

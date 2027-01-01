@@ -17,6 +17,10 @@ use crate::theme::{Liquid, Theme};
 
 /// how far a drop's light reaches, in font pixels
 const LIGHT: f32 = 6.0;
+/// how far a drop's spline reaches, in font pixels
+const REACH: f32 = 2.0;
+/// how much of a drop lies between two that touch only at a corner: without it a diagonal is thinner than a straight stroke
+const BRIDGE: f32 = 0.3;
 /// the light is made at this part of the resolution
 const LIGHT_DIV: i32 = 4;
 /// drops in one line: more would not fit one draw with 16 bit indices
@@ -35,9 +39,14 @@ struct Drop {
     from: Vec2,
     to: Vec2,
     grow: (f32, f32),
+    /// how much of a drop it is, there and there: a whole one or a [`BRIDGE`]
+    much: (f32, f32),
     delay: f32,
     aside: f32,
 }
+
+/// where a drop is, how much of one it is
+type Dot = (Vec2, f32);
 
 struct Line {
     text: String,
@@ -87,23 +96,26 @@ fn margin(dot: i32) -> i32 {
     ((LIGHT + 1.0) * dot as f32 / LIGHT_DIV as f32).ceil() as i32 * LIGHT_DIV
 }
 
-/// A drop's reach and the level of the surface, from its radius and how far it flows together: alone it has that radius,
-/// with a neighbour the two reach for each other.
-fn reach(l: &Liquid) -> (f32, f32) {
-    let r = l.drop.max(0.2);
-    let reach = (r * (1.0 + 1.25 * l.melt.max(0.1))).min(3.0);
-    (reach, (1.0 - (r / reach).powi(2)).powi(2))
+/// The level of the surface, so that a stroke of one font pixel is twice `drop` wide (the splines are drop_fs.sksl's).
+fn level(l: &Liquid) -> f32 {
+    let d = l.drop.clamp(0.3, 0.9);
+    let one = 1.0 - d;
+    let two = if d < 0.5 { 0.75 - d * d } else { 0.5 * (1.5 - d).powi(2) };
+    let three = (4.0 - 6.0 * d * d + 3.0 * d * d * d) / 6.0;
+    let m = l.melt.clamp(0.0, 1.5);
+    if m < 1.0 { one + (two - one) * m } else { two + (three - two) * (m - 1.0) }
 }
 
 /// Where a drop is at `time` (0..1), as drop_vs.sksl has it.
-fn place(d: &Drop, time: f32, l: &Liquid) -> (Vec2, f32) {
+fn place(d: &Drop, time: f32, l: &Liquid) -> (Dot, f32) {
     let spread = l.flow_spread.clamp(0.0, 0.9);
     let t = ((time - d.delay * spread) / (1.0 - spread)).clamp(0.0, 1.0);
     let s = t * t * (3.0 - 2.0 * t);
     let way = 1.0 - (1.0 - s) * (-3.5 * t).exp() * (t * 9.0 * l.flow_bounce).cos();
     let mid = 4.0 * t * (1.0 - t);
     let dir = d.to - d.from;
-    (d.from + dir * way + vec2(-dir.y, dir.x) * (mid * d.aside), d.grow.0 + (d.grow.1 - d.grow.0) * s)
+    let at = d.from + dir * way + vec2(-dir.y, dir.x) * (mid * d.aside);
+    ((at, d.much.0 + (d.much.1 - d.much.0) * s), d.grow.0 + (d.grow.1 - d.grow.0) * if d.grow.1 < d.grow.0 { (s * 1.7).min(1.0) } else { s })
 }
 
 fn hash(p: Vec2) -> f32 {
@@ -111,50 +123,64 @@ fn hash(p: Vec2) -> f32 {
     v - v.floor()
 }
 
-/// The text's font pixels (the middle of each).
-fn dots(text: &str, face: Face) -> Vec<Vec2> {
-    let (cw, _) = font::cell(face);
+/// The line's size in font pixels.
+fn cells(text: &str, face: Face) -> (i32, i32) {
+    (font::place(text, face).1.max(1), font::cell(face).1 as i32)
+}
+
+/// The text's drops, where and how much: one in each font pixel, and a part of one between two that touch at a corner.
+fn dots(text: &str, face: Face) -> Vec<Dot> {
     let mut v = vec![];
-    for (i, c) in text.chars().enumerate().filter(|(_, c)| *c != ' ') {
+    for (c, left) in font::place(text, face).0.into_iter().filter(|(c, _)| *c != ' ') {
         let g = font::glyph(face, c);
+        let left = left as f32;
         for y in 0..g.h {
-            v.extend((0..g.w).filter(|&x| g.on(x, y)).map(|x| vec2((i as u32 * cw + x) as f32 + 0.5, y as f32 + 0.5)));
+            for x in (0..g.w).filter(|&x| g.on(x, y)) {
+                let at = vec2(left + x as f32 + 0.5, y as f32 + 0.5);
+                v.push((at, 1.0));
+                if g.on(x + 1, y + 1) && !g.on(x + 1, y) && !g.on(x, y + 1) {
+                    v.push((at + vec2(0.5, 0.5), BRIDGE));
+                }
+                if x > 0 && g.on(x - 1, y + 1) && !g.on(x - 1, y) && !g.on(x, y + 1) {
+                    v.push((at + vec2(-0.5, 0.5), BRIDGE));
+                }
+            }
         }
     }
     v.truncate(MOST_DROPS);
     v
 }
 
-fn still(at: Vec2) -> Drop {
-    Drop { from: at, to: at, grow: (1.0, 1.0), delay: 0.0, aside: 0.0 }
+fn still((at, much): Dot) -> Drop {
+    Drop { from: at, to: at, grow: (1.0, 1.0), much: (much, much), delay: 0.0, aside: 0.0 }
 }
 
 /// The way from what is there to the new letters: who is already right stays, the others take short ways; what is too
 /// much joins a drop near it, what is missing splits off from one.
-fn ways(old: &[(Vec2, f32)], new: &[Vec2]) -> Vec<Drop> {
+fn ways(old: &[(Dot, f32)], new: &[Dot]) -> Vec<Drop> {
     let key = |p: Vec2| ((p.x * 2.0).round() as i32, (p.y * 2.0).round() as i32);
-    let there: HashMap<_, _> = old.iter().enumerate().filter(|(_, (p, s))| *s > 0.95 && on_grid(*p)).map(|(i, (p, _))| (key(*p), i)).collect();
+    let there: HashMap<_, _> = old.iter().enumerate().filter(|(_, (d, s))| *s > 0.95 && on_grid(d.0)).map(|(i, (d, _))| (key(d.0), i)).collect();
     let (mut from_done, mut to_done) = (vec![false; old.len()], vec![false; new.len()]);
     let mut v = Vec::with_capacity(new.len() + 16);
     for (i, &n) in new.iter().enumerate() {
-        if let Some(&o) = there.get(&key(n)) {
+        if let Some(&o) = there.get(&key(n.0)) {
             (from_done[o], to_done[i]) = (true, true);
-            v.push(still(n));
+            v.push(Drop { much: (old[o].0.1, n.1), ..still(n) });
         }
     }
     let mut by_x: Vec<usize> = (0..new.len()).filter(|&i| !to_done[i]).collect();
-    by_x.sort_by(|&a, &b| new[a].x.total_cmp(&new[b].x));
+    by_x.sort_by(|&a, &b| new[a].0.x.total_cmp(&new[b].0.x));
     const NEAR: f32 = 9.0;
     let mut pairs = vec![];
-    for (o, &(p, _)) in old.iter().enumerate().filter(|(o, _)| !from_done[*o]) {
-        let first = by_x.partition_point(|&i| new[i].x < p.x - NEAR);
-        for &i in by_x[first..].iter().take_while(|&&i| new[i].x <= p.x + NEAR) {
-            let d = new[i] - p;
-            pairs.push(((d.x * d.x + d.y * d.y) * 16.0, o as u32, i as u32));
+    for (o, &((p, _), _)) in old.iter().enumerate().filter(|(o, _)| !from_done[*o]) {
+        let first = by_x.partition_point(|&i| new[i].0.x < p.x - NEAR);
+        for &i in by_x[first..].iter().take_while(|&&i| new[i].0.x <= p.x + NEAR) {
+            let d = new[i].0 - p;
+            pairs.push((d.x * d.x + d.y * d.y, o as u32, i as u32));
         }
     }
     pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let go = |from: Vec2, to: Vec2, grow| Drop { from, to, grow, delay: 0.0, aside: (hash(to) - 0.5) * 0.3 };
+    let go = |from: Dot, to: Dot, grow| Drop { from: from.0, to: to.0, grow, much: (from.1, to.1), delay: 0.0, aside: (hash(to.0) - 0.5) * 0.3 };
     for (_, o, i) in pairs {
         let (o, i) = (o as usize, i as usize);
         if !from_done[o] && !to_done[i] {
@@ -163,20 +189,21 @@ fn ways(old: &[(Vec2, f32)], new: &[Vec2]) -> Vec<Drop> {
         }
     }
     let nearest = |p: Vec2, all: &mut dyn Iterator<Item = Vec2>| all.min_by(|a, b| (*a - p).len().total_cmp(&(*b - p).len())).filter(|n| (*n - p).len() < 12.0);
-    for (_, &(p, s)) in old.iter().enumerate().filter(|(o, _)| !from_done[*o]) {
-        let to = nearest(p, &mut new.iter().copied()).unwrap_or(p + vec2(0.0, 1.0));
-        v.push(go(p, to, (s, 0.0)));
+    for (_, &((p, much), s)) in old.iter().enumerate().filter(|(o, _)| !from_done[*o]) {
+        // towards the nearest, not all the way: many on one spot would be a lump
+        let to = nearest(p, &mut new.iter().map(|n| n.0)).map_or(p + vec2(0.0, 1.0), |n| p + (n - p) * (3.5 / (n - p).len().max(0.1)).min(1.0));
+        v.push(go((p, much), (to, much), (s, 0.0)));
     }
     for (_, &n) in new.iter().enumerate().filter(|(i, _)| !to_done[*i]) {
         // nothing near: it condenses out of the air
-        let from = nearest(n, &mut old.iter().map(|o| o.0)).unwrap_or(n + vec2(hash(n) - 0.5, hash(n + vec2(3.0, 1.0)) - 0.2) * 1.6);
-        v.push(go(from, n, (0.0, 1.0)));
+        let from = nearest(n.0, &mut old.iter().map(|o| o.0.0)).unwrap_or(n.0 + vec2(hash(n.0) - 0.5, hash(n.0 + vec2(3.0, 1.0)) - 0.2) * 1.6);
+        v.push(go((from, n.1), n, (0.0, 1.0)));
     }
     // they leave from left to right, a little mixed: neighbours stay together
     let moving = || v.iter().filter(|d| d.from != d.to);
     let (a, b) = moving().fold((f32::MAX, f32::MIN), |(a, b), d| (a.min(d.to.x), b.max(d.to.x)));
     for d in v.iter_mut().filter(|d| d.from != d.to) {
-        d.delay = (d.to.x - a) / (b - a).max(8.0) * 0.7 + hash(d.to) * 0.3;
+        d.delay = (d.to.x - a) / (b - a).max(8.0) * 0.85 + hash(d.to) * 0.15;
     }
     v
 }
@@ -195,14 +222,11 @@ impl Lines {
             key = key.wrapping_mul(31).wrapping_add(7);
         }
         let l = &theme.liquid;
-        let (cw, ch) = font::cell(t.face);
-        let cells = |n: usize| ((n as u32 * cw) as i32, ch as i32);
-        let n = t.text.chars().count();
         let fresh = |drops: Vec<Drop>, flow| Line {
             text: t.text.clone(),
             face: t.face,
             dot,
-            cells: cells(n),
+            cells: cells(&t.text, t.face),
             flow,
             drops,
             mesh: None,
@@ -219,7 +243,7 @@ impl Lines {
                 *line = fresh(dots(&t.text, t.face).into_iter().map(still).collect(), None);
             }
             Some(line) if line.text != t.text => {
-                let old: Vec<(Vec2, f32)> = match line.flow {
+                let old: Vec<(Dot, f32)> = match line.flow {
                     Some((since, time)) => {
                         let at = ((now - since) as f32 / time).clamp(0.0, 1.0);
                         line.drops.iter().map(|d| place(d, at, l)).filter(|d| d.1 > 0.02).collect()
@@ -227,7 +251,7 @@ impl Lines {
                     None => dots(&line.text, line.face).into_iter().map(|p| (p, 1.0)).collect(),
                 };
                 let drops = ways(&old, &dots(&t.text, t.face));
-                let wide = line.cells.0.max(cells(n).0);
+                let wide = line.cells.0.max(cells(&t.text, t.face).0);
                 *line = fresh(drops, Some((now, l.flow_time.max(0.01))));
                 line.cells.0 = wide;
             }
@@ -255,7 +279,7 @@ impl Lines {
                     line.mesh = None;
                     line.made = None;
                     line.drops.clear();
-                    line.cells.0 = (line.text.chars().count() as u32 * font::cell(line.face).0) as i32;
+                    line.cells = cells(&line.text, line.face);
                 }
             }
             if line.made.is_some() && line.own {
@@ -310,10 +334,10 @@ impl Lines {
     #[allow(clippy::too_many_arguments)]
     fn round(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, places: &[(u64, (i32, i32), (i32, i32))], size: (i32, i32), own: bool, now: f64) -> Result<(), String> {
         let l = &theme.liquid;
-        let (reach, level) = reach(l);
+        let level = level(l);
         let light_size = (size.0 / LIGHT_DIV, size.1 / LIGHT_DIV);
-        // 8 bits hold neither sums over 1 nor the light's faint edges
-        let amount = if gpu.half_float { [1.0, 1.0] } else { [0.4, 0.4] };
+        // sums over 1 don't fit a target of 8 bits
+        let amount = [0.5, 0.5];
         let glow = 1.0 / (std::f32::consts::PI * LIGHT * LIGHT);
         let glow = [0.9 * 3.0 * glow, 0.9 * 10.0 * glow];
         let quads = self.quads(gpu)?;
@@ -333,14 +357,16 @@ impl Lines {
                 let mut u = Uniforms::default();
                 u.put(&[(at.0 + m) as f32 / div, (at.1 + m) as f32 / div, line.dot as f32 / div, reach_]);
                 u.put(&[time, l.flow_spread.clamp(0.0, 0.9), l.flow_bounce, l.flow_swell]);
-                u.put(&[1.0 / reach, 1.0 / 0.8, 1.0 / LIGHT, light]).put(&amount);
+                u.put(&[l.melt.clamp(0.0, 1.5), light, LIGHT]).put(&amount);
                 let bounds = Rect::from_wh(size.0 as f32 / div, size.1 as f32 / div);
                 Mesh::make_indexed(&sh.drops, Mode::Triangles, &buffer, n * 4, 0, &quads, n * 6, 0, u.data(), &[], bounds).map_err(|e| format!("text: {e}"))
             };
-            meshes.push((mesh(1.0, reach.max(0.8), 0.0, amount)?, mesh(LIGHT_DIV as f32, LIGHT, 1.0, glow)?));
+            meshes.push((mesh(1.0, REACH, 0.0, amount)?, mesh(LIGHT_DIV as f32, LIGHT, 1.0, glow)?));
         }
         let mut add = Paint::default();
-        add.set_blend_mode(BlendMode::Plus).set_anti_alias(false);
+        // a colour over what is there with an alpha of 0 is a sum. Skia's own `Plus` reads the target in the shader when that
+        // holds floats, once for all drops of a line
+        add.set_blend_mode(BlendMode::SrcOver).set_anti_alias(false);
         let fields = gpu.field;
         let field = gpu.scratch("text field", &mut self.field, size, fields, |c| meshes.iter().for_each(|m| draw(c, &m.0, &add)))?;
         let light = gpu.scratch("text light", &mut self.light, light_size, fields, |c| meshes.iter().for_each(|m| draw(c, &m.1, &add)))?;
@@ -349,7 +375,6 @@ impl Lines {
             let k = 1.0 / LIGHT_DIV as f32;
             let mut u = Uniforms::default();
             u.put(&[d.0 as f32, d.1 as f32, d.0 as f32 * k, d.1 as f32 * k, k, 1.0 / amount[0], 1.0 / amount[1], level, l.edge.max(0.3), dot as f32]);
-            u.put(&[((dot as f32 - 2.0) / 4.0).clamp(0.0, 1.0)]);
             let kids = [&field, &light].map(|i| i.to_shader(None, linear(), None).map(Into::into));
             let [Some(a), Some(b)] = kids else { return Err("text: no shader".to_string()) };
             Ok(copy(sh.surface.shader(&u, &[a, b])?))
@@ -434,7 +459,7 @@ fn vertices(gpu: &mut Gpu, drops: &[Drop]) -> Result<(VertexBuffer, usize), Stri
     let mut v: Vec<u8> = Vec::with_capacity(n.max(1) * 4 * DROP_STRIDE);
     for d in &drops[..n] {
         for c in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0f32)] {
-            let f = [d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1];
+            let f = [d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1, d.much.0, d.much.1];
             v.extend(f.iter().flat_map(|f| f.to_ne_bytes()));
         }
     }
@@ -452,10 +477,12 @@ mod tests {
     #[test]
     fn unchanged_letters_stay_and_every_new_pixel_is_reached() {
         let (a, b) = (dots("Ubuntu 26", Face::Regular), dots("Ubuntu 27", Face::Regular));
-        let w = ways(&a.iter().map(|&p| (p, 1.0)).collect::<Vec<_>>(), &b);
-        assert!(w.iter().filter(|d| d.to.x < 64.0).all(|d| d.from == d.to), "a letter that stays moves");
-        let ends: HashSet<_> = w.iter().filter(|d| d.grow.1 == 1.0).map(|d| (d.to.x as i32, d.to.y as i32)).collect();
-        assert_eq!(ends, b.iter().map(|p| (p.x as i32, p.y as i32)).collect());
+        let key = |p: Vec2| ((p.x * 2.0) as i32, (p.y * 2.0) as i32);
+        let w = ways(&a.iter().map(|&d| (d, 1.0)).collect::<Vec<_>>(), &b);
+        assert!(w.iter().filter(|d| d.grow.1 == 1.0 && d.to.x < cells("Ubuntu 2", Face::Regular).0 as f32).all(|d| d.from == d.to), "a letter that stays moves");
+        let ends: HashSet<_> = w.iter().filter(|d| d.grow.1 == 1.0).map(|d| key(d.to)).collect();
+        
+        assert_eq!(ends, b.iter().map(|d| key(d.0)).collect());
         assert_eq!(w.iter().filter(|d| d.grow.1 == 1.0).count(), b.len());
         assert!(w.iter().all(|d| (d.to - d.from).len() < 12.0));
     }
@@ -463,9 +490,9 @@ mod tests {
     #[test]
     fn a_way_starts_and_ends_exactly() {
         let l = Theme::default().liquid;
-        let d = Drop { from: vec2(1.5, 2.5), to: vec2(7.5, 4.5), grow: (0.0, 1.0), delay: 0.7, aside: 0.1 };
-        assert_eq!(place(&d, 0.0, &l), (d.from, 0.0));
-        let (p, s) = place(&d, 1.0, &l);
+        let d = Drop { from: vec2(1.5, 2.5), to: vec2(7.5, 4.5), grow: (0.0, 1.0), much: (1.0, 1.0), delay: 0.7, aside: 0.1 };
+        assert_eq!(place(&d, 0.0, &l), ((d.from, 1.0), 0.0));
+        let ((p, _), s) = place(&d, 1.0, &l);
         assert!((p - d.to).len() < 1e-4 && s == 1.0, "{p:?}");
     }
 }

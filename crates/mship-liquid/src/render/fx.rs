@@ -67,8 +67,8 @@ pub struct Shaders {
     pub drops: MeshSpecification,
 }
 
-/// bytes of one vertex of `drops`: way, size, corner
-pub const DROP_STRIDE: usize = 40;
+/// bytes of one vertex of `drops`: way, size, corner and how much of a drop it is at both ends
+pub const DROP_STRIDE: usize = 48;
 
 impl Shaders {
     pub fn new() -> Result<Shaders, String> {
@@ -79,10 +79,10 @@ impl Shaders {
             &[
                 Attribute::new(attribute::Type::Float4, 0, "way"),
                 Attribute::new(attribute::Type::Float4, 16, "size"),
-                Attribute::new(attribute::Type::Float2, 32, "corner"),
+                Attribute::new(attribute::Type::Float4, 32, "corner"),
             ],
             DROP_STRIDE,
-            &[Varying::new(varying::Type::Float2, "q"), Varying::new(varying::Type::Float, "size")],
+            &[Varying::new(varying::Type::Float2, "q"), Varying::new(varying::Type::Float2, "much")],
             include_str!("../../shaders/drop_vs.sksl"),
             include_str!("../../shaders/drop_fs.sksl"),
         )
