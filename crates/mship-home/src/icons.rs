@@ -1,21 +1,31 @@
 //! The VMs' pictures and the symbols.
 //!
 //! Symbols are our own shapes, tinted by the renderer. A VM's icon is the user's picture, else the package's, else one
-//! of our drawings. Pictures from a package are untrusted: they are checked here, before anything draws them.
+//! of our drawings.
+//!
+//! Pictures from files are untrusted, and a few KB of SVG can keep a renderer busy for hours. So they never reach ours:
+//! only plain SVGs are taken ([`svg_ok`]), and each one is drawn into a small PNG by a child process that is killed if it
+//! takes too long. A thread waits for that child, so [`vm`] gives our drawing until the picture is ready ([`collect`]).
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use mship_liquid::scene::Image;
-use resvg::usvg;
+use resvg::{tiny_skia, usvg};
 
 /// where the user's own pictures are, next to the VM's settings
 const OWN: &str = "/var/lib/mothership/config/vms";
 const MAX_BYTES: u64 = 1 << 20;
 const MAX_SIDE: u32 = 1024;
+/// the side of the PNG a picture from a file is drawn into
+const SIDE: u32 = 256;
+/// for one picture
+const LIMIT: Duration = Duration::from_secs(2);
 
 macro_rules! svgs {
     ($dir:literal, $($n:literal),* $(,)?) => { [$(($n, include_bytes!(concat!("../icons/", $dir, "/", $n, ".svg")) as &[u8])),*] };
@@ -63,9 +73,19 @@ fn drawn(id: &str, kind: Option<&str>) -> usize {
 }
 
 /// A VM's icon: the user's own picture, the package's (`store_icon`: the store's cached one, then what is in `vm_dir`),
-/// else a drawn one. Cheap to call again: files are only read when they changed.
+/// else a drawn one. Never waits: files are read and drawn elsewhere, and only when they changed.
 pub fn vm(id: &str, kind: Option<&str>, store_icon: Option<&Path>, vm_dir: Option<&Path>) -> Image {
     find(Path::new(OWN), id, kind, store_icon, vm_dir)
+}
+
+/// Whether [`vm`] would give another picture for some VM than before the last call: ask again.
+pub fn collect() -> bool {
+    FRESH.swap(false, SeqCst)
+}
+
+/// Whether a picture is on its way, or waits to be collected: look again soon.
+pub fn waiting() -> bool {
+    PENDING.load(SeqCst) > 0 || FRESH.load(SeqCst)
 }
 
 fn find(own: &Path, id: &str, kind: Option<&str>, store_icon: Option<&Path>, vm_dir: Option<&Path>) -> Image {
@@ -76,30 +96,143 @@ fn find(own: &Path, id: &str, kind: Option<&str>, store_icon: Option<&Path>, vm_
         .flatten()
         .chain(store_icon.map(Path::to_path_buf))
         .chain(dir.into_iter().flatten())
-        .find_map(|p| file(&p))
+        // every one is asked for, so that the next in line is there when the first can't be drawn
+        .fold(None, |found, p| {
+            let i = file(&p);
+            found.or(i)
+        })
         .unwrap_or_else(|| DRAWN[drawn(id, kind)].clone())
 }
 
-type Seen = (Option<SystemTime>, u64, Option<Image>);
+type Stamp = (Option<SystemTime>, u64);
+type Seen = (Stamp, Option<Image>);
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+static FRESH: AtomicBool = AtomicBool::new(false);
 
-/// The picture in a file, if it is one that may be drawn.
+fn cache() -> MutexGuard<'static, HashMap<PathBuf, Seen>> {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The picture of a file, if it has been drawn; a new or changed file is put in line.
 fn file(p: &Path) -> Option<Image> {
+    // (is_file: opening a pipe would wait for ever)
     let m = std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() <= MAX_BYTES)?;
-    let (time, len) = (m.modified().ok(), m.len());
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((t, l, i)) = cache.get(p)
-        && (*t, *l) == (time, len)
-    {
-        return i.clone();
+    let stamp = (m.modified().ok(), m.len());
+    let mut cache = cache();
+    let old = match cache.get(p) {
+        Some((s, i)) if *s == stamp => return i.clone(),
+        Some((_, i)) => i.clone(),
+        None => None,
+    };
+    // until the new one is drawn the old one stays; one that takes too long isn't tried again before it changes
+    cache.insert(p.to_path_buf(), (stamp, old.clone()));
+    PENDING.fetch_add(1, SeqCst);
+    if WORKER.send((p.to_path_buf(), stamp)).is_err() {
+        PENDING.fetch_sub(1, SeqCst);
     }
+    old
+}
+
+static WORKER: LazyLock<mpsc::Sender<(PathBuf, Stamp)>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::channel::<(PathBuf, Stamp)>();
+    let work = move || {
+        for (p, stamp) in rx {
+            let i = load(&p);
+            if let Some(seen) = cache().get_mut(&p).filter(|s| s.0 == stamp)
+                && seen.1 != i
+            {
+                seen.1 = i;
+                FRESH.store(true, SeqCst);
+            }
+            // after FRESH: [`waiting`] has no gap
+            PENDING.fetch_sub(1, SeqCst);
+        }
+    };
+    // (the stack is the child's too)
+    if let Err(e) = std::thread::Builder::new().name("icons".into()).stack_size(8 << 20).spawn(work) {
+        log::warn!("icons: {e}");
+    }
+    tx
+});
+
+fn load(p: &Path) -> Option<Image> {
     let mut data = Vec::new();
     // (take: it may grow while it is read)
     std::fs::File::open(p).ok()?.take(MAX_BYTES + 1).read_to_end(&mut data).ok()?;
-    let ok = data.len() as u64 <= MAX_BYTES && (png_ok(&data) || svg_ok(&data));
-    let i = ok.then(|| image(data.into()));
-    cache.insert(p.to_path_buf(), (time, len, i.clone()));
-    i
+    let png = (data.len() as u64 <= MAX_BYTES).then(|| isolated(LIMIT, || redraw(&data))).flatten();
+    if png.is_none() {
+        log::warn!("icon {}: can't be drawn", p.display());
+    }
+    png.map(|d| image(d.into()))
+}
+
+/// What `job` gives, run in a child process: unlike a thread it can be killed, and whatever it took goes with it.
+fn isolated(limit: Duration, job: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let (mut from, mut to) = std::io::pipe().ok()?;
+    let end = Instant::now() + limit;
+    // SAFETY: the child only computes, writes into the pipe and leaves with _exit; a lock that another thread held at the
+    // fork can at worst make it hang, and then it is killed
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return None;
+    }
+    if pid == 0 {
+        // should we die first, nobody else stops it
+        let cpu = libc::rlimit { rlim_cur: 5, rlim_max: 5 };
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+            libc::alarm(10);
+        }
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok().flatten().is_some_and(|d| to.write_all(&d).is_ok());
+        unsafe { libc::_exit(!ok as i32) }
+    }
+    drop(to);
+    let (mut out, mut part, mut whole) = (Vec::new(), [0; 16 << 10], false);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let mut fd = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd
+        let ready = !left.is_zero() && unsafe { libc::poll(&mut fd, 1, left.as_millis() as i32 + 1) } > 0;
+        match ready.then(|| from.read(&mut part)) {
+            Some(Ok(0)) => whole = true,
+            Some(Ok(n)) => {
+                out.extend_from_slice(&part[..n]);
+                continue;
+            }
+            _ => {}
+        }
+        break;
+    }
+    let mut status = 0;
+    // SAFETY: our own child, not yet waited for
+    unsafe {
+        if !whole {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        libc::waitpid(pid, &mut status, 0);
+    }
+    (whole && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0).then_some(out)
+}
+
+/// A checked SVG or PNG as a PNG of [`SIDE`] x [`SIDE`], fitted into its middle.
+fn redraw(data: &[u8]) -> Option<Vec<u8>> {
+    let mut map = tiny_skia::Pixmap::new(SIDE, SIDE)?;
+    let fit = |w: f32, h: f32| {
+        let k = (SIDE as f32 / w).min(SIDE as f32 / h);
+        tiny_skia::Transform::from_row(k, 0.0, 0.0, k, (SIDE as f32 - w * k) / 2.0, (SIDE as f32 - h * k) / 2.0)
+    };
+    if png_ok(data) {
+        let src = tiny_skia::Pixmap::decode_png(data).ok()?;
+        let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        map.draw_pixmap(0, 0, src.as_ref(), &paint, fit(src.width() as f32, src.height() as f32), None);
+    } else if svg_ok(data) {
+        let tree = usvg::Tree::from_data(data, &usvg::Options::default(), &Default::default()).ok()?;
+        resvg::render(&tree, fit(tree.size().width(), tree.size().height()), &mut map.as_mut());
+    } else {
+        return None;
+    }
+    map.encode_png().ok()
 }
 
 fn image(data: Arc<[u8]>) -> Image {
@@ -121,28 +254,52 @@ fn png_ok(d: &[u8]) -> bool {
         && d.ends_with(b"IEND\xae\x42\x60\x82")
 }
 
-/// An SVG that stands by itself. No text (there are no fonts: the packages' "17" would be an empty square), no images or
-/// links (usvg would read the files they name), no DTD, and not so many copies of copies that drawing takes for ever.
+/// A plain SVG: shapes, gradients and simple clips. Nothing that repeats other parts (`use`, patterns, masks, markers,
+/// filters, dashes, clips in clips), and not much of the rest: such things are how a small file takes hours. No text (there
+/// are no fonts: the packages' "17" would be an empty square), no images or links (usvg would read the files they name),
+/// no style sheets, no DTD. What gets through may still be slow, which is what the time limit is for.
 fn svg_ok(d: &[u8]) -> bool {
+    const SHAPES: &[&str] = &["path", "rect", "circle", "ellipse", "line", "polyline", "polygon"];
+    const OTHERS: &[&str] = &["svg", "g", "defs", "title", "desc", "metadata", "linearGradient", "radialGradient", "stop", "clipPath"];
+    const BANNED: &[&str] = &["filter", "mask", "marker", "dash"];
     let Ok(text) = std::str::from_utf8(d) else { return false };
     let Ok(doc) = usvg::roxmltree::Document::parse(text) else { return false };
-    let (mut elements, mut uses) = (0, 0);
+    let (mut elements, mut points, mut stops, mut gradients, mut clips, mut clipping) = (0, 0, 0, 0, 0, 0);
     for n in doc.descendants().filter(|n| n.is_element()) {
-        elements += 1;
-        uses += (n.tag_name().name() == "use") as u32;
-        if matches!(n.tag_name().name(), "text" | "image" | "feImage" | "foreignObject" | "script")
-            || n.attributes().any(|a| a.name() == "href" && !a.value().starts_with('#'))
-        {
+        // another program's own notes: usvg passes over them
+        if n.tag_name().namespace().is_some_and(|s| s != "http://www.w3.org/2000/svg") {
+            continue;
+        }
+        let name = n.tag_name().name();
+        let in_clip = n.ancestors().skip(1).any(|a| a.tag_name().name() == "clipPath");
+        if !(SHAPES.contains(&name) || OTHERS.contains(&name)) || (in_clip && !SHAPES.contains(&name)) || n.ancestors().count() > 32 {
             return false;
         }
+        elements += 1;
+        stops += (name == "stop") as usize;
+        gradients += name.ends_with("Gradient") as usize;
+        clipping += in_clip as usize;
+        for a in n.attributes() {
+            let (key, value) = (a.name(), a.value());
+            let clip = key == "clip-path" || (key == "style" && value.contains("clip-path"));
+            if BANNED.iter().any(|b| key.contains(b) || (key == "style" && value.contains(b)))
+                || (key == "href" && !(name.ends_with("Gradient") && value.starts_with('#')))
+                || (clip && (in_clip || name == "clipPath"))
+            {
+                return false;
+            }
+            clips += clip as usize;
+            if key == "d" || key == "points" {
+                points += value.len();
+            }
+        }
     }
-    elements <= 4000 && uses <= 24 && usvg::Tree::from_data(d, &usvg::Options::default(), &Default::default()).is_ok()
+    elements <= 1000 && points <= 64 << 10 && stops <= 64 && gradients <= 32 && clips <= 16 && clipping <= 16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resvg::tiny_skia;
 
     const SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#123456"/></svg>"##;
 
@@ -189,17 +346,42 @@ mod tests {
         assert_eq!(drawn("thing", None), drawn("thing", None));
     }
 
+    /// the icon once nothing is on its way any more
+    fn settled(d: &Path, id: &str, store: &Path) -> Image {
+        let ask = || find(d, id, Some("android"), Some(store), None);
+        ask();
+        while PENDING.load(SeqCst) > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ask()
+    }
+
+    #[test]
+    fn a_harmless_picture_arrives_as_a_small_png() {
+        let d = dir("good");
+        let p = d.join("store.svg");
+        let clipped = SQUARE.replace("<rect", "<clipPath id=\"c\"><circle cx=\"4\" cy=\"4\" r=\"4\"/></clipPath><rect clip-path=\"url(#c)\"");
+        std::fs::write(&p, clipped).unwrap();
+        let i = settled(&d, "x", &p);
+        assert!(i != DRAWN[0] && png_ok(&i.data));
+        // a PNG goes the same way
+        let q = d.join("store.png");
+        std::fs::write(&q, &i.data).unwrap();
+        assert!(png_ok(&settled(&d, "y", &q).data));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn the_users_picture_comes_first_and_a_changed_one_shows_at_once() {
         let d = dir("own");
         let store = d.join("store.svg");
         std::fs::write(&store, SQUARE).unwrap();
-        let a = find(&d, "a", None, Some(&store), None);
+        let a = settled(&d, "a", &store);
         std::fs::write(d.join("a.svg"), SQUARE.replace("123456", "654321")).unwrap();
-        let b = find(&d, "a", None, Some(&store), None);
+        let b = settled(&d, "a", &store);
         std::fs::write(d.join("a.svg"), SQUARE.replace("#123456", "red")).unwrap();
-        let c = find(&d, "a", None, Some(&store), None);
-        assert!(a.key != b.key && b.key != c.key && a.data[..] == *SQUARE.as_bytes());
+        let c = settled(&d, "a", &store);
+        assert!(a != DRAWN[0] && a != b && b != c);
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -217,13 +399,59 @@ mod tests {
         for (n, b) in bad.iter().enumerate() {
             let p = d.join(format!("{n}.svg"));
             std::fs::write(&p, b).unwrap();
-            assert_eq!(find(&d, "x", Some("android"), Some(&p), None), DRAWN[0], "{n}");
+            assert_eq!(settled(&d, "x", &p), DRAWN[0], "{n}");
         }
         let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         png.extend([0, 1, 0, 0, 0, 1, 0, 0]);
         png.extend(b"IEND\xae\x42\x60\x82");
         assert!(!png_ok(&png));
+        // a good header and end around nothing
+        let mut broken = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        broken.extend([0, 0, 0, 8, 0, 0, 0, 8, 8, 6, 0, 0, 0]);
+        broken.extend(b"IEND\xae\x42\x60\x82");
+        let p = d.join("broken.png");
+        std::fs::write(&p, broken).unwrap();
+        assert_eq!(settled(&d, "x", &p), DRAWN[0]);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn files_made_to_take_for_ever_are_refused_at_once() {
+        let svg = |body: String| format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\">{body}</svg>");
+        let nested = |kind: &str, paint: &str| {
+            let one = |i: usize| {
+                let inner = if i < 7 { format!("{paint}=\"url(#a{})\"", i + 1) } else { String::new() };
+                let units = if kind == "pattern" { "width=\".01\" height=\".01\"" } else { "" };
+                format!("<{kind} id=\"a{i}\" {units}>{}</{kind}>", format!("<rect width=\"8\" height=\"8\" {inner}/>").repeat(8))
+            };
+            svg((0..8).map(one).collect::<String>() + &format!("<rect width=\"8\" height=\"8\" {paint}=\"url(#a0)\"/>"))
+        };
+        let markers = svg(format!(
+            "<marker id=\"m\"><circle r=\"8\"/></marker><path marker-mid=\"url(#m)\" d=\"M0 0{}\"/>",
+            " L1 1".repeat(100_000)
+        ));
+        let d = dir("slow");
+        let start = Instant::now();
+        for (n, body) in [nested("pattern", "fill"), nested("mask", "mask"), markers].iter().enumerate() {
+            assert!(!svg_ok(body.as_bytes()), "{n}");
+            let p = d.join(format!("{n}.svg"));
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(settled(&d, "x", &p), DRAWN[0], "{n}");
+        }
+        assert!(start.elapsed() < LIMIT * 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_takes_too_long_is_killed() {
+        let start = Instant::now();
+        let slow = || {
+            std::thread::sleep(Duration::from_secs(60));
+            Some(vec![1])
+        };
+        assert_eq!(isolated(Duration::from_millis(200), slow), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(isolated(LIMIT, || Some(vec![7; 100_000])), Some(vec![7; 100_000]));
     }
 
     /// All of them on one sheet, to look at: `SHEET=out.png cargo test -p mship-home sheet -- --ignored`
