@@ -29,28 +29,42 @@ Ganesh on GLES: freedreno's GLES is what both phones already run, one EGL contex
 is what has run on Adreno for years. Ganesh on Vulkan and Graphite would bring a second driver (turnip) and, with Graphite, a young
 backend, for gains (many draws, many threads) that a frame with a handful of draws doesn't have.
 
-The CPU does layout, input and state. Glyph bitmaps and icons are uploaded once. Motion is uniforms: the drops of a changing text
-get their start and end once, the vertex shader moves them.
+The CPU does layout, input and state. Icons are uploaded once. Motion is uniforms: the drops of a changing text get their start and
+end once, the vertex shader moves them.
 
 | Pass | Target | When |
 |---|---|---|
-| background and its blur steps | 1/2 .. 1/16 of the screen | once per size and theme |
-| text fields (drops added up, half float) | small surfaces, one a line or an atlas | only lines that changed or flow |
-| backdrop of a sheet and its blur steps | 1/2 .. 1/16 | when a sheet opens or the page below changes |
-| the screen: background, glass, text, pictures | full size, one pass | every frame that is due |
+| background | full size | once per size and theme |
+| blur (of the background, of a page) | 1/4, 1/8, 1/16 of the screen, by halves | with the picture it is made from |
+| text field (drops added up) | half float, one atlas for all lines that need it | only lines that are new, changed or flow |
+| text light | 1/4 of the atlas | the same |
+| text (edge, glow, slope) | 8 bits; a texture a line at rest, a shared one while it flows | the same |
+| page (what lies below a sheet) | 1/2 | when a sheet opens, or the page below changes or its text flows |
+| screen: background, glass, text, pictures | full size, one pass | every frame that is due |
 
-One full-size pass, no reading back of it (no `saveLayer` with a backdrop filter over the whole screen): what a tile GPU (Adreno
-630/650) is good at. Glass samples the blur steps, so blur costs a few texture lookups per pixel. Budget on the phone: 8 ms for
-polaris (60 Hz), 6 ms for the nio (90 Hz). It has to be measured there (`mship-liquid-bench`); PC numbers say nothing about it.
-Every shader is compiled before the first frame is shown (a warm-up, and a cache on disk), so no animation waits for one.
+One full-size pass a frame, no reading back of it and no `saveLayer`: what a tile GPU (Adreno 630/650) is good at. Opacity and the
+soft edge of a clip are in each item's own shader. Glass samples the blur steps, so blur costs a few texture lookups per pixel. A
+scene at rest is the screen pass alone, and no frame at all when nothing asks for one.
+
+The half floats are RGBA16F: Ganesh doesn't draw into RG16F on GLES. Drops are added up with plain `SrcOver` and an alpha of 0,
+because `Plus` on a float target makes Ganesh read the target. Without half floats it is 8 bits and less smooth; which formats were
+taken is in the log and in the bench. Software GL is refused (`MSHIP_SOFTWARE_GL=1` allows it, for tests).
+
+Every shader is made before the first frame is shown (`Renderer::warm_up`; a test checks that none is made later). Skia has no cache
+on disk for them here, Mesa has its own (`MESA_SHADER_CACHE_DIR`).
+
+Budget on the phone: 8 ms for polaris (60 Hz), 6 ms for the nio (90 Hz). Not measured there yet: `mship-liquid-bench` prints each
+pass; PC numbers say nothing about the phone.
 
 **Glass** has thickness: a signed distance to the union of up to 8 rounded rectangles (smooth minimum: they flow together like
 drops) gives a height with a curved bevel, that gives a normal, and the normal bends what is behind (by thickness), splits colours
-at the edge and catches the light. The light is the theme's `[light]`, moved by `Scene::tilt` (a hook for the phone's tilt).
+at the edge and catches the light. The light is the theme's `[light]`, moved by `Scene::tilt` (a hook for the phone's tilt). Glass on
+glass doesn't see the pixels below it: it takes that glass's colour, its liquid's and its blur as uniforms.
 
-**Liquid text**: a terminal bitmap font, each pixel a drop. The drops' fields add up, the surface is a level of the sum:
-neighbours flow together smoothly, holes in letters stay open. The field also gives the normal (highlights) and the light around.
-A changed text sends its drops to the new letters.
+**Liquid text**: a terminal bitmap font, each pixel a drop. A drop is a B-spline, and those of neighbours add up to exactly one: a
+straight stroke has a straight edge, corners are round, holes in letters stay open. Smaller drops join pixels that touch only at a
+corner. The surface is a level of the sum; the field also gives the slope (highlights) and the light around. A changed text sends its
+drops to the new letters; those too many or too few sink or rise, as a whole stroke.
 
 ## Who owns what
 | Files | Owner |
