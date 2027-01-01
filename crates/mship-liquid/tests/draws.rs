@@ -101,7 +101,9 @@ fn a_feathered_clip_fades_its_edge() {
 #[test]
 fn a_vm_that_is_off_is_grey() {
     let Some(mut o) = gpu(PX) else { return };
-    let t = Theme::default();
+    let mut t = Theme::default();
+    // the signs of what can be done with it keep their green
+    t.icon.symbol_off = Color::hex(0x9a9a9aff);
     let n = sample::LOOKS.iter().position(|l| l.2 == Look::Off).unwrap();
     let mut items = vec![];
     sample::pill(&t, n, 100.0, &mut items);

@@ -17,6 +17,10 @@ pub struct Toast {
 }
 
 impl Toast {
+    pub fn says(&self, text: &str) -> bool {
+        self.text == text
+    }
+
     pub fn show(was: Option<Toast>, text: String, error: bool, time: f32) -> Toast {
         let mut s = was.map_or(Spring::at(0.0), |t| t.s);
         s.target = 1.0;

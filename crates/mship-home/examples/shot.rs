@@ -91,8 +91,8 @@ fn scene(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "add" => ("3", vec![(0.8, Do::Tap(Act::Add))], 3.0),
         "power" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
         "battery-charging" | "battery-low" | "battery-full" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
-        // the first time a VM is shown
-        "toast" => ("3", vec![(0.8, Do::Tap(Act::Show("pixelos".into())))], 2.4),
+        // what came of something, once its sheet is closed
+        "toast" => ("3", vec![(0.8, Do::Tap(Act::Edit("sailfish".into()))), (2.0, Do::Tap(Act::Page("remove"))), (4.5, Do::Tap(Act::Page("remove-yes")))], 8.0),
         "failed" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into()))), (6.0, Do::Tap(Act::Edit("lab".into())))], 8.0),
         _ => return None,
     })

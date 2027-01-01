@@ -158,7 +158,7 @@ fn a_refused_start_is_short_on_the_pill_and_in_full_on_its_page() {
 fn behind_a_vm_nothing_is_drawn() {
     let mut r = Run::new("3");
     r.tap(Act::Show("pixelos".into()));
-    let f = r.pass(3.0);
+    let f = r.pass(1.0);
     assert!(f.scene.is_none() && f.next == Next::Idle);
     r.app.say("later".into(), false);
     r.pass(5.0);
@@ -180,16 +180,16 @@ fn a_flick_scrolls_to_the_last_pill_clear_of_the_buttons() {
 }
 
 #[test]
-fn the_first_show_says_how_to_come_back_and_waits_until_it_is_read() {
+fn the_first_show_says_how_to_come_back_and_waits_for_nothing() {
     let mut r = Run::new("3");
     let Some(way) = crate::model::way_back() else { return };
-    r.tap(Act::Show("pixelos".into()));
-    assert!(r.pass(1.0).scene.is_some() && r.app.toast.is_some());
-    assert!(r.pass(1.5).scene.is_none());
+    r.app.act(Act::Show("pixelos".into()), r.now);
+    assert!(r.app.toast.as_ref().is_some_and(|t| t.says(way)));
+    assert!(r.pass(0.5).scene.is_none(), "the VM has the screen");
     r.pass(5.0);
-    assert!(!r.app.toast.as_ref().is_some_and(|t| !t.over(r.now)), "not again when back");
-    r.tap(Act::Show("pixelos".into()));
-    assert!(r.pass(0.5).scene.is_none(), "{way}");
+    assert!(r.app.toast.is_none(), "not again when back");
+    r.app.act(Act::Show("pixelos".into()), r.now);
+    assert!(r.app.toast.is_none());
 }
 
 #[test]

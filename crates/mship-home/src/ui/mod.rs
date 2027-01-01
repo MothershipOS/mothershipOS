@@ -115,8 +115,6 @@ const SLOP: f32 = 9.0;
 const LONG_PRESS_S: f64 = 0.5;
 /// how late a changed time may be noticed
 const CLOCK_S: f64 = 10.0;
-/// to read how to come back
-const READ_S: f64 = 1.8;
 
 impl Finger {
     fn track(&mut self, p: Vec2, now: f64) {
@@ -159,9 +157,8 @@ pub struct App {
     minute: Option<u8>,
     /// when the store is asked again while it installs
     store_at: Option<f64>,
-    /// it was said how to come back from a VM; the first Show waits until that can be read
+    /// it was said how to come back from a VM: once, at the first Show
     told: bool,
-    show_at: Option<(f64, String)>,
 }
 
 /// The pieces of `App` a screen sees; a macro, so that the rest stays free to change.
@@ -195,7 +192,6 @@ impl App {
             minute: None,
             store_at: None,
             told: false,
-            show_at: None,
         }
     }
 
@@ -384,16 +380,13 @@ impl App {
             Act::Stop(vm) => self.vm_op(vm.clone(), Op::VmStop { vm }, Some(State::Stopping)),
             Act::Wake(vm) => self.vm_op(vm.clone(), Op::VmWake { vm, reason: Default::default() }, None),
             Act::Sleep(vm) => self.vm_op(vm.clone(), Op::VmSleep { vm, by_guest: false, alarm_ms: None }, None),
-            Act::Show(vm) => match way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
-                Some(way) => {
+            Act::Show(vm) => {
+                // while the screen changes hands; the VM's page says it too
+                if let Some(way) = way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
                     self.say(way.into(), false);
-                    self.show_at = Some((now + READ_S, vm));
                 }
-                None => {
-                    self.show_at = None;
-                    self.request(Op::VmShow { vm }, Ask::Show);
-                }
-            },
+                self.request(Op::VmShow { vm }, Ask::Show);
+            }
             Act::Edit(id) => {
                 if self.model.vm(&id).is_some() {
                     self.open(Box::new(vmpage::VmPage::new(&id)), Origin::Pill(id));
@@ -531,7 +524,10 @@ impl App {
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;
-                if !seen {
+                if seen {
+                    // no news any more for who comes back
+                    self.toast.take_if(|t| way_back().is_some_and(|w| t.says(w)));
+                } else {
                     self.request(Op::RegionStatus, Ask::Region);
                     self.toast.take_if(|t| t.over(now));
                 }
@@ -562,10 +558,6 @@ impl App {
         self.ask_store(now, wall, &mut out);
         self.long_press(now, &mut out);
         self.tick(now, &mut out);
-        match self.show_at.take_if(|(t, _)| now >= *t) {
-            Some((_, vm)) => self.act(Act::Show(vm), now),
-            None => self.show_at.iter().for_each(|(t, _)| out.due(Next::At(*t))),
-        }
         self.learn(now);
         // a picture is being drawn elsewhere
         if crate::icons::waiting() {
