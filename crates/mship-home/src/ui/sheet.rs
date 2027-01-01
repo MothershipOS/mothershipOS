@@ -105,7 +105,7 @@ impl Sheet {
 
         let seen = k.clamp(0.0, 1.0);
         let r = mix_rect(from, full, k).moved(vec2(0.0, pull));
-        out.items.push(Item::Backdrop { blur: 22.0 * seen, dim: Color::hex(0x010302ff).alpha(0.5 * seen * (1.0 - pull / (2.0 * full.h)).clamp(0.3, 1.0)) });
+        out.items.push(Item::Backdrop { blur: seen, dim: Color::hex(0x010302ff).alpha(0.5 * seen * (1.0 - pull / (2.0 * full.h)).clamp(0.3, 1.0)) });
         if !self.closing {
             out.hit(rect(0.0, 0.0, cx.m.size.x, cx.m.size.y), false, Act::Outside);
             out.hit(r, false, Act::Nothing);

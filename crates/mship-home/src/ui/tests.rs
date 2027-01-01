@@ -149,7 +149,7 @@ fn a_refused_start_is_told_and_stays_on_the_pill() {
     r.pass(5.0);
     assert!(r.says("its disk"));
     r.pass(12.0);
-    assert!(r.app.toast.is_none() && r.says("its disk"));
+    assert!(r.app.toast.is_none() && r.says("can't start"));
 }
 
 #[test]

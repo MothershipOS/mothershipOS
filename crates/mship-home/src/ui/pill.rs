@@ -19,6 +19,8 @@ struct Look {
     state: Color,
     glow: f32,
     wet: f32,
+    /// 1: the drops are bright glass, 0: as matt as the pill
+    lit: f32,
     /// the launch drop's tint and its symbol
     drop: Color,
     symbol: Color,
@@ -37,7 +39,8 @@ impl Look {
             state: x.normal,
             glow: x.glow,
             wet: 1.0,
-            drop: x.normal.alpha(0.30),
+            lit: 1.0,
+            drop: x.normal.alpha(0.24),
             symbol: i.symbol_on,
             fill: x.normal.alpha(0.0),
         };
@@ -49,6 +52,7 @@ impl Look {
             state: x.off.alpha(0.8),
             glow: 0.0,
             wet: 0.0,
+            lit: 0.15,
             drop: i.symbol_off.alpha(0.12),
             symbol: i.symbol_off,
             fill: x.off.alpha(0.0),
@@ -61,6 +65,7 @@ impl Look {
             state: x.dim,
             glow: x.glow * 0.3,
             wet: 0.6,
+            lit: 0.6,
             drop: x.dim.alpha(0.22),
             symbol: i.symbol_on.mix(i.symbol_off, 0.4),
             fill: x.normal.alpha(0.0),
@@ -76,7 +81,7 @@ impl Look {
             State::Busy(_) => Look { fill: x.warn.alpha(0.25), state: x.warn, ..asleep },
             State::Failed(_) => {
                 let name = x.error.mix(x.bright, 0.45);
-                Look { glass: g.failed, icon_saturation: 0.35, icon_opacity: 0.7, name, state: x.error, glow: x.glow * 0.4, wet: 0.7, drop: x.error.alpha(0.2), symbol: i.symbol_on, fill: x.error.alpha(0.0) }
+                Look { glass: g.failed, icon_saturation: 0.35, icon_opacity: 0.7, name, state: x.error, glow: x.glow * 0.4, wet: 0.7, lit: 0.6, drop: x.error.alpha(0.2), symbol: i.symbol_on, fill: x.error.alpha(0.0) }
             }
         }
     }
@@ -90,6 +95,7 @@ impl Look {
             state: self.state.mix(o.state, t),
             glow: mix(self.glow, o.glow, t),
             wet: mix(self.wet, o.wet, t),
+            lit: mix(self.lit, o.lit, t),
             drop: self.drop.mix(o.drop, t),
             symbol: self.symbol.mix(o.symbol, t),
             fill: self.fill.mix(o.fill, t),
@@ -186,7 +192,9 @@ impl Pill {
         let symbol = launch(v).map_or(self.symbol, |l| l.0);
         if look != self.look || symbol != self.symbol {
             (self.from, self.look, self.t) = (self.now(), look, 0.0);
-            (self.old_symbol, self.symbol) = (self.symbol, symbol);
+            // a drop that isn't out comes with its new symbol
+            self.old_symbol = if self.drop.value < 0.3 { symbol } else { self.symbol };
+            self.symbol = symbol;
         }
         if std::mem::discriminant(&self.state) != std::mem::discriminant(&v.state) {
             self.since = now;
@@ -264,11 +272,21 @@ impl Pill {
                 shape(round, round.w / 2.0, clear),
                 shape(p.edit, p.edit.w / 2.0, k.drop.alpha(0.5)),
             ],
-            melt: t.motion.melt_distance,
+            melt: t.motion.melt_distance * 0.5,
             material: k.glass,
             press: press.or(cx.press(&open)),
             fill,
         }));
+
+        // the drops' own glass, on the pill's: what can be pressed stands out
+        let raised = k.glass.mix(t.glass.button, k.lit);
+        let seen = ((drop - 0.35) / 0.65).clamp(0.0, 1.0);
+        for (r, tint, seen, press) in [(scaled(round, 0.86), k.drop, seen, press), (scaled(p.edit, 0.9), k.drop.alpha(0.6), 1.0, None)] {
+            if seen > 0.02 {
+                let m = Material { tint: raised.tint.alpha(seen), shadow: raised.shadow * seen, rim: raised.rim * seen, gloss: raised.gloss * seen, glow: raised.glow.alpha(0.0), ..raised };
+                out.glass(r, r.w / 2.0, tint.alpha(seen), m, press);
+            }
+        }
 
         if let Some(image) = &v.image {
             out.items.push(Item::Picture(Picture { image: image.clone(), rect: p.icon, opacity: k.icon_opacity, saturation: k.icon_saturation, tint: None }));
@@ -278,7 +296,6 @@ impl Pill {
         out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state) });
 
         let s = smooth(self.t);
-        let seen = ((drop - 0.35) / 0.65).clamp(0.0, 1.0);
         let at: Vec2 = round.center();
         let side = p.launch.w * 0.40 * squeeze;
         if self.old_symbol != self.symbol {

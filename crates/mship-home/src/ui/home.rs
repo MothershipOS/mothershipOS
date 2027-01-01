@@ -74,23 +74,32 @@ impl Home {
         }
         let up = vec2(0.0, -self.scroll.pos);
 
+        // what scrolls fades out below the status line, and before it gets under the round buttons. A layer has one length for
+        // both edges: each pill goes into the one whose edge it is near
         let scrolls = l.scroll > 0.0 || self.scroll.pos != 0.0;
+        let (low, fade) = (l.add.y + 30.0, 90.0);
+        let layer = |top: f32, bottom: f32, feather: f32| Layer { clip: Some(rect(0.0, top, m.size.x, bottom - top)), feather, ..Layer::default() };
         if scrolls {
-            // fades out below the status line, and below the screen's edge where nobody sees it
-            let top = l.status.y + 4.0;
-            let f = 30.0;
-            out.push(Layer { clip: Some(rect(0.0, top, m.size.x, m.size.y - top + f * 0.5)), feather: f, ..Layer::default() });
+            out.push(layer(l.status.y + 16.0, m.size.y + 100.0, 34.0));
         }
         let title = Line::new(m, "mothershipOS", l.title + up, Face::Bold, t.text.title_dot);
         out.line("title", "", &title, cx.ink(t.text.bright));
         let sub = Line::new(m, &summary(cx.model), l.subtitle + up, Face::Regular, t.text.body_dot);
         out.line("subtitle", "", &sub, Ink { color: t.text.dim, glow: 0.0, wet: 0.6 });
 
+        // from top to bottom, whatever order they came in
+        self.pills.sort_by(|a, b| a.y.value.total_cmp(&b.y.value));
+        let mut lower = false;
         for p in &mut self.pills {
             let Some(v) = cx.model.vm(&p.id) else { continue };
             let y = out.spring(cx, &mut p.y, t.motion.spring_time, 1.0);
             let r = rect(t.layout.margin, y, m.size.x - 2.0 * t.layout.margin, t.layout.pill_height).moved(up);
             let lift = lifted.filter(|(id, _)| *id == p.id).map_or(0.0, |(_, k)| k);
+            if scrolls && !lower && r.bottom() + 12.0 > low - fade {
+                lower = true;
+                out.pop();
+                out.push(layer(-fade, low, fade));
+            }
             p.draw(cx, out, v, r, lift);
         }
         if cx.model.vms.is_empty() && cx.model.connected {

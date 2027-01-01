@@ -94,7 +94,7 @@ pub fn home(m: &Metrics, t: &Theme, n: usize) -> Home {
     let pills: Vec<Rect> = (0..n).map(pill).collect();
     let d = l.round_button;
     let y = m.size.y - FOOT - d;
-    let end = pills.last().map_or(0.0, |p| p.bottom()) + FOOT + d + 20.0;
+    let end = pills.last().map_or(0.0, |p| p.bottom()) + FOOT + d + 44.0;
     Home {
         status,
         view: rect(0.0, m.inset, m.size.x, m.size.y - m.inset),
@@ -125,8 +125,8 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, state: &str) -> Pill {
     let (l, x) = (&t.layout, &t.text);
     let d = l.launch_size;
     let launch = rect(r.right() - d, r.center().y - d / 2.0, d, d);
-    let body = rect(r.x, r.y, r.w - d * 0.72, r.h);
-    let edit = Rect::round(vec2(launch.x - 11.0, r.bottom() - l.edit_size / 2.0), l.edit_size);
+    let body = rect(r.x, r.y, r.w - d * 0.86, r.h);
+    let edit = Rect::round(vec2(launch.x - 13.0, r.bottom() - l.edit_size / 2.0 - 3.0), l.edit_size);
     let pad = (r.h - l.icon_size) / 2.0;
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
     let left = icon.right() + 12.0;
@@ -135,9 +135,9 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, state: &str) -> Pill {
     let name = {
         let name = clean(name);
         let one = |dot: f32| measure(&name, Face::Bold, dot, m.scale).x <= wide;
-        let small = x.body_dot;
-        if one(x.name_dot) {
-            lines(m, &name, vec2(left, 0.0), Face::Bold, x.name_dot, wide, 1)
+        let (small, mid) = (x.body_dot, (x.name_dot + x.body_dot) / 2.0);
+        if let Some(dot) = [x.name_dot, mid].into_iter().find(|d| one(*d)) {
+            lines(m, &name, vec2(left, 0.0), Face::Bold, dot, wide, 1)
         } else {
             lines(m, &name, vec2(left, 0.0), Face::Bold, small, wide, if one(small) { 1 } else { 2 })
         }
