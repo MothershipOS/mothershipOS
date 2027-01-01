@@ -85,7 +85,7 @@ impl Sheet {
 
     /// How much of its pill is taken by the sheet.
     pub fn lift(&self) -> f32 {
-        smooth(self.open.value * 10.0)
+        smooth(self.open.value * 20.0)
     }
 
     /// `from`: where it grows from, and that thing's glass; `pill`: its parts, if it is one: what the page shows too travels.

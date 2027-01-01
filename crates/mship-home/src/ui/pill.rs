@@ -250,7 +250,8 @@ impl Pill {
     /// Where its parts are.
     pub fn parts(&self, cx: &Cx, v: &Vm, r: Rect) -> layout::Pill {
         let mark = if moon(v) { MOON } else { 0.0 };
-        layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), self.drop.value.clamp(0.0, 1.0))
+        // the edit drop goes to the end when the launch drop has sunk in, and is out of its way before it comes up
+        layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), smooth(self.drop.value / 0.35))
     }
 
     /// `lift`: how much of it is gone because its page grows out of it. `still`: nobody sees its liquid move.
