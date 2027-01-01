@@ -225,4 +225,38 @@ mod tests {
         assert!(!png_ok(&png));
         std::fs::remove_dir_all(d).unwrap();
     }
+
+    /// All of them on one sheet, to look at: `SHEET=out.png cargo test -p mship-home sheet -- --ignored`
+    #[test]
+    #[ignore]
+    fn sheet() {
+        let mut out = tiny_skia::Pixmap::new(1680, 960).unwrap();
+        out.fill(tiny_skia::Color::from_rgba8(14, 20, 24, 255));
+        let mut put = |data: &[u8], x: u32, y: u32, px: u32, grey: bool| {
+            let t = usvg::Tree::from_data(data, &Default::default(), &Default::default()).unwrap();
+            let mut p = tiny_skia::Pixmap::new(px, px).unwrap();
+            let s = px as f32 / t.size().width();
+            resvg::render(&t, tiny_skia::Transform::from_scale(s, s), &mut p.as_mut());
+            if grey {
+                for c in p.data_mut().chunks_exact_mut(4) {
+                    let l = ((c[0] as u32 * 54 + c[1] as u32 * 183 + c[2] as u32 * 19) >> 8) as u8;
+                    c[..3].fill(l);
+                }
+            }
+            out.draw_pixmap(x as i32, y as i32, p.as_ref(), &Default::default(), Default::default(), None);
+        };
+        for (i, (_, d)) in DRAWN_DATA.iter().enumerate() {
+            let x = 20 + i as u32 * 236;
+            put(d, x, 20, 200, false);
+            put(d, x, 240, 200, true);
+            put(d, x + 20, 470, 76, false);
+            put(d, x + 110, 470, 76, true);
+        }
+        for (i, (_, d)) in SYMBOL_DATA.iter().enumerate() {
+            let (col, row) = (i as u32 % 11, i as u32 / 11);
+            put(d, 30 + col * 150, 590 + row * 130, 96, false);
+            put(d, 30 + col * 150 + 104, 590 + row * 130 + 36, 24, false);
+        }
+        out.save_png(std::env::var("SHEET").expect("SHEET=<file.png>")).unwrap();
+    }
 }
