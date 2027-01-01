@@ -376,8 +376,8 @@ impl VmPage {
         let sub = match mb {
             _ if v.running && self.changed => "at next start",
             None => "shares all there is",
-            Some(_) if self.own => "set by you",
-            Some(_) => "set by its package",
+            Some(_) if self.own => "by you",
+            Some(_) => "by its package",
         };
         // two steps at the right, the limit between them
         let plus = rect(at.right() - 8.0 - 48.0, 0.0, 48.0, 48.0);

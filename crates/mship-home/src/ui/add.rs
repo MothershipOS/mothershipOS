@@ -285,6 +285,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_install_stands_apart_and_can_be_tried_again() {
+        let mut r = open();
+        for id in ["pixelos", "debian"] {
+            let job = serde_json::json!({"phase": "failed", "done": 0, "total": 0, "detail": "no network"});
+            let status = serde_json::json!({"jobs": {id: job}});
+            r.app.feed.store(serde_json::from_value(status).unwrap());
+            r.app.dirty = true;
+            r.pass(0.5);
+            assert!(r.says("no network") && !r.says("Installing"), "{id} {:?}", r.texts());
+            r.tap(Act::Of("install", id.into()));
+            assert!(r.sent().contains(&Op::StoreInstall { vm: id.into() }), "{id}");
+        }
+    }
+
+    #[test]
     fn without_a_store_the_sheet_is_still_there() {
         let mut r = Run::new("offline", NIO);
         r.app.act(Act::Add, r.now);

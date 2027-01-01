@@ -20,7 +20,7 @@ use mship_liquid::offscreen::Offscreen;
 use mship_liquid::scene::{Item, Layer, Scene};
 use mship_liquid::theme::Theme;
 
-const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "battery-charging", "battery-low", "battery-full"];
+const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "failed", "battery-charging", "battery-low", "battery-full"];
 
 /// What the finger and the keyboard do, and when (s).
 enum Do {
@@ -91,7 +91,9 @@ fn scene(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "add" => ("3", vec![(0.8, Do::Tap(Act::Add))], 3.0),
         "power" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
         "battery-charging" | "battery-low" | "battery-full" => ("3", vec![(0.8, Do::Tap(Act::Status))], 3.0),
-        "toast" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into())))], 6.5),
+        // the first time a VM is shown
+        "toast" => ("3", vec![(0.8, Do::Tap(Act::Show("pixelos".into())))], 2.4),
+        "failed" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into()))), (6.0, Do::Tap(Act::Edit("lab".into())))], 8.0),
         _ => return None,
     })
 }
