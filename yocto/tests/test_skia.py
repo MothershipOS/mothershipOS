@@ -44,7 +44,7 @@ class Skia(unittest.TestCase):
         self.assertEqual(set(phone["features"]), set(self.smoke["features"]) | {"binary-cache"})
 
     def test_the_program_and_its_users_link_the_same_libraries(self):
-        flags = re.compile(r'^RUSTFLAGS \+= "(.*)"$', re.M)
+        flags = re.compile(r'^RUSTFLAGS(?::append)? \+?= " ?(.*)"$', re.M)
         self.assertEqual(flags.search(read(self.recipe))[1], flags.search(read(LAYER + "/classes/mothership-skia.bbclass"))[1])
 
 

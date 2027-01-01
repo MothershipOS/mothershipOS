@@ -1,10 +1,11 @@
 # For a Cargo recipe with skia-safe: Skia and its bindings come from the recipe skia-binaries, nothing is downloaded and
 # nothing of Skia is compiled here. The features in the crates' Cargo.toml may not ask for more than that recipe builds.
 inherit cargo_common
-DEPENDS += "skia-binaries freetype fontconfig libpng zlib expat"
+# :append, as a recipe may set DEPENDS after the inherit line
+DEPENDS:append = " skia-binaries freetype fontconfig libpng zlib expat"
 SKIA_BINARIES = "${STAGING_DATADIR}/skia-binaries/skia-binaries.tar.gz"
 export SKIA_BINARIES_URL = "file://${SKIA_BINARIES}"
-RUSTFLAGS += "-C link-arg=-lpng16 -C link-arg=-lz -C link-arg=-lexpat"
+RUSTFLAGS:append = " -C link-arg=-lpng16 -C link-arg=-lz -C link-arg=-lexpat"
 
 python () {
     import glob, os, tomllib
