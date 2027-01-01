@@ -2,14 +2,14 @@
 //! liquid that flow together.
 //!
 //! It knows no window system: a [`scene::Scene`] (a list of things to draw, in dp) goes in, [`render::Renderer`] draws it
-//! with GLES 3 into whatever framebuffer is bound. Who owns the surface is the program's business (`mship-home`'s
+//! with Skia on the GPU into a framebuffer. Who owns the surface is the program's business (`mship-home`'s
 //! backends), or nobody's ([`offscreen`]: pictures and tests).
 //!
 //! - [`theme`]: every colour, size, liquid parameter and timing, from one commented file, reloaded live
 //! - [`scene`]: what the UI emits each frame
 //! - [`font`]: the bitmap font whose pixels become drops
 //! - [`anim`]: springs and easings
-//! - [`render`]: the GLES renderer
+//! - [`render`]: the renderer (Skia, our shaders in it)
 
 pub mod anim;
 pub mod font;

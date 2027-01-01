@@ -7,7 +7,7 @@ here.
 ## Parts
 | Crate | What | Knows |
 |---|---|---|
-| `mship-liquid` | theme, scene, fonts, springs, the GLES renderer, pictures without a window | GLES; no window system, no mothershipd |
+| `mship-liquid` | theme, scene, fonts, springs, the renderer, pictures without a window | Skia on GLES; no window system, no mothershipd |
 | `mship-home` | model, mothershipd or a simulation, input, screens, backends | scene and theme; only `backend/` knows Wayland |
 
 ```
@@ -21,23 +21,28 @@ theme.toml --reload--> App and Renderer
 - A backend draws when `Next` says so, or when the renderer says text still flows. `Idle` = no frame at all.
 
 ## GPU
-GLES 3 through EGL, not Vulkan: both phones already run freedreno's GL for the presenter, one EGL context serves a Wayland
-surface and a GBM one, and a frame is a handful of draws, so Vulkan's gains (many draws, many threads) don't apply. Blend2D
-draws on the CPU only and was ruled out.
+Skia draws everything, on the GPU only (`skia-safe` 0.159.0, MIT; Skia itself BSD-3). Shapes, pictures, layers, blur and shadows are
+Skia's; the glass and the liquid text are our own shaders in it (SkSL runtime effects, `Mesh`). Without a GPU context there is an
+error, never a picture drawn by the CPU.
+
+Ganesh on GLES: freedreno's GLES is what both phones already run, one EGL context serves a Wayland surface and a GBM one, and Ganesh
+is what has run on Adreno for years. Ganesh on Vulkan and Graphite would bring a second driver (turnip) and, with Graphite, a young
+backend, for gains (many draws, many threads) that a frame with a handful of draws doesn't have.
 
 The CPU does layout, input and state. Glyph bitmaps and icons are uploaded once. Motion is uniforms: the drops of a changing text
 get their start and end once, the vertex shader moves them.
 
 | Pass | Target | When |
 |---|---|---|
-| background and its blur pyramid | 1/2 .. 1/16 of the screen | once per size and theme |
-| text fields (drops added up, half float) | an atlas, each line its own region | only lines that changed or flow |
-| backdrop of a sheet and its pyramid | 1/2 .. 1/16 | when a sheet opens or the page below changes |
+| background and its blur steps | 1/2 .. 1/16 of the screen | once per size and theme |
+| text fields (drops added up, half float) | small surfaces, one a line or an atlas | only lines that changed or flow |
+| backdrop of a sheet and its blur steps | 1/2 .. 1/16 | when a sheet opens or the page below changes |
 | the screen: background, glass, text, pictures | full size, one pass | every frame that is due |
 
-One full-size pass, no reading back of it: what a tile GPU (Adreno 630/650) is good at. Glass samples the pyramid, so blur costs
-a texture lookup per pixel. Budget on the phone: 8 ms for polaris (60 Hz), 6 ms for the nio (90 Hz). It has to be measured there
-(`mship-liquid-bench`); PC numbers say nothing about it.
+One full-size pass, no reading back of it (no `saveLayer` with a backdrop filter over the whole screen): what a tile GPU (Adreno
+630/650) is good at. Glass samples the blur steps, so blur costs a few texture lookups per pixel. Budget on the phone: 8 ms for
+polaris (60 Hz), 6 ms for the nio (90 Hz). It has to be measured there (`mship-liquid-bench`); PC numbers say nothing about it.
+Every shader is compiled before the first frame is shown (a warm-up, and a cache on disk), so no animation waits for one.
 
 **Glass** has thickness: a signed distance to the union of up to 8 rounded rectangles (smooth minimum: they flow together like
 drops) gives a height with a curved bevel, that gives a normal, and the normal bends what is behind (by thickness), splits colours
@@ -55,6 +60,7 @@ A changed text sends its drops to the new letters.
 | `mship-liquid/src/font.rs`, `fonts/` | font |
 | `mship-home/src/ui/`, `model.rs`, `icons.rs` | UI |
 | `mship-home/src/{backend,broker,sim,main,daemon,input}*`, the GTK shell's `--page`, `docs/` | platform |
+| Skia in the images: `yocto/` recipe, `docs/skia.md` | skia |
 | renaming in `mship-core`, `mothershipd`, `mship`, `mship-system` | renaming |
 
 `scene.rs`, `geom.rs`, `daemon.rs`, `model.rs`, `input.rs` and `App`'s functions are the borders: a change there is told to everybody

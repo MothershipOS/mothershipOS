@@ -1,6 +1,6 @@
 [package]
 name = "mship-liquid"
-description = "mothershipOS: liquid glass and liquid text on GLES 3, without a window system"
+description = "mothershipOS: liquid glass and liquid text, drawn by Skia on the GPU, without a window system"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,8 @@ license.workspace = true
 libc.workspace = true
 log.workspace = true
 serde.workspace = true
-glow = "0.18"
 khronos-egl = { version = "6", features = ["static"] }
+# the prebuilt Skia of its releases on a PC; the images build it from pinned source (yocto/, docs)
+skia-safe = { version = "=0.159.0", default-features = false, features = ["gl", "binary-cache", "pdf", "jpeg", "embed-icudtl"] }
 resvg = { version = "0.51", default-features = false }
 toml = "1"
