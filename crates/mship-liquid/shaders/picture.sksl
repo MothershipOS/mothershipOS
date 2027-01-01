@@ -1,0 +1,15 @@
+// An icon in its colours (or grey), or only its shape in one colour.
+uniform shader image;
+uniform float3 place;    // its top left, texels per pixel
+uniform half opacity;
+uniform half saturation;
+uniform half4 tint;      // alpha multiplied in; used when tinted is 1
+uniform half tinted;
+uniform float3 fade;
+
+half4 main(float2 p) {
+    half4 c = image.eval((p - place.xy) * place.z);
+    half grey = dot(c.rgb, half3(0.2126, 0.7152, 0.0722));
+    c.rgb = mix(half3(grey), c.rgb, saturation);
+    return mix(c, tint * c.a, tinted) * opacity * edge(p.y, fade);
+}

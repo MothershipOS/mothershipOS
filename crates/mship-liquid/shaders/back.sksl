@@ -1,0 +1,45 @@
+// The background, once per size and theme. It repeats after its height, so that it can move with the list without an end.
+uniform float2 size;
+uniform half3 top;
+uniform half3 bottom;
+uniform half3 light_a;
+uniform half3 light_b;
+uniform half3 light_c;
+uniform half strength;
+uniform half grain;
+
+const float TAU = 6.2831853;
+
+float hash(float2 p) {
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+// a soft light around c; near the end of the period it goes on at the start
+float light(float2 uv, float2 c, float2 r) {
+    float2 d = uv - c;
+    d.y -= floor(d.y + 0.5);
+    d /= r;
+    return exp(-dot(d, d));
+}
+
+half4 main(float2 p) {
+    float2 uv = p / size;
+    float y = uv.y * TAU;
+    // silk: folds that run across, bent by each other
+    float bend = sin(uv.x * 2.6 + sin(y + 0.6) * 1.1) + 0.5 * sin(uv.x * 5.1 - y * 2.0 + 1.7);
+    float fold = sin(y * 3.0 + uv.x * 3.4 + bend * 1.5);
+    float fine = sin(y * 7.0 - uv.x * 6.0 + bend * 2.6 + fold * 0.8);
+    float ridge = pow(0.5 + 0.5 * fold, 3.0) * 0.75 + pow(0.5 + 0.5 * fine, 6.0) * 0.35;
+
+    half3 base = mix(top, bottom, half(0.5 - 0.5 * cos(y)));
+    half3 lights = light_a * half(light(uv, float2(0.18, 0.16), float2(0.62, 0.26)))
+                 + light_b * half(light(uv, float2(0.95, 0.50), float2(0.60, 0.24)))
+                 + light_c * half(light(uv, float2(0.10, 0.82), float2(0.55, 0.20)));
+    half3 c = base + lights * strength * half(0.35 + 0.9 * ridge);
+    // noise instead of bands: half a step of 8 bits at least
+    half n = half(hash(p) + hash(p + 17.0) - 1.0);
+    c += n * (0.5 / 255.0 + grain * 0.06);
+    return half4(saturate(c), 1.0);
+}

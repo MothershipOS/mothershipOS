@@ -1,0 +1,15 @@
+// One step of blur: a picture at a lower resolution, each pixel the weighted mean of what lies around it there.
+uniform shader image;
+uniform float2 scale;    // how many of its pixels make one of ours
+
+half4 main(float2 p) {
+    float2 c = p * scale;
+    half4 s = image.eval(c) * 0.20;
+    float2 a = scale * 0.9;
+    s += (image.eval(c + float2(a.x, 0)) + image.eval(c - float2(a.x, 0)) + image.eval(c + float2(0, a.y)) + image.eval(c - float2(0, a.y))) * 0.11;
+    a = scale * 1.15;
+    s += (image.eval(c + a) + image.eval(c - a) + image.eval(c + float2(a.x, -a.y)) + image.eval(c - float2(a.x, -a.y))) * 0.05;
+    a = scale * 2.0;
+    s += (image.eval(c + float2(a.x, 0)) + image.eval(c - float2(a.x, 0)) + image.eval(c + float2(0, a.y)) + image.eval(c - float2(0, a.y))) * 0.04;
+    return half4(s.rgb, 1.0);
+}

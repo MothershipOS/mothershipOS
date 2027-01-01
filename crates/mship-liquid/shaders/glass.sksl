@@ -1,0 +1,169 @@
+// A body of glass: the union of SHAPES rounded rectangles that flow together, lit, and bending what lies behind it.
+// Everything is in device pixels. `SHAPES` is put in before this is compiled, one program each for 1, 2, 4 and 8.
+uniform shader back0;        // what lies behind, sharp, and three steps of blur
+uniform shader back1;
+uniform shader back2;
+uniform shader back3;
+
+uniform float4 box[SHAPES];  // centre, half its size; a spare one lies far away
+uniform half4 tint[SHAPES];  // alpha multiplied in, over the material's
+uniform float radius[SHAPES];
+uniform float melt;
+
+uniform half4 body;          // the material's tint, alpha not multiplied in
+uniform half4 under;         // the same of a glass this one lies on
+uniform float thick;
+uniform float bevel;
+uniform float wide;          // how far in the body is still slightly curved
+uniform float frost;         // steps of blur, 0 .. 3
+uniform half dispersion;
+uniform half rim;
+uniform half gloss;
+uniform half saturation;
+uniform half4 glow;          // alpha not multiplied in
+uniform float glow_size;
+uniform half shadow;
+uniform float shadow_size;
+
+uniform float3 light;        // where it comes from, length 1
+uniform half3 light_color;   // times its strength
+uniform half4 dim;           // a darkened page behind, alpha not multiplied in
+uniform half opacity;
+uniform float3 fade;
+
+uniform float4 press;        // where, how much, how wide
+uniform float4 fill;         // the surface's x, the waves' height, their phase, 1: there is liquid
+uniform half4 fill_color;
+uniform float unit;          // pixels per dp
+
+const float INTO = 1.0 / 1.45;  // air to glass
+
+// distance to a rounded rectangle and its direction outwards
+float3 shape(float2 p, float4 b, float r) {
+    float2 q = p - b.xy;
+    float2 s = float2(q.x < 0.0 ? -1.0 : 1.0, q.y < 0.0 ? -1.0 : 1.0);
+    float2 w = abs(q) - b.zw + r;
+    if (min(w.x, w.y) > 0.0) {
+        float l = max(length(w), 1e-4);
+        return float3(l - r, s * w / l);
+    }
+    return w.x > w.y ? float3(w.x - r, s.x, 0.0) : float3(w.y - r, 0.0, s.y);
+}
+
+half3 behind(float2 p, float lod) {
+    half3 c;
+    if (lod < 1.0) {
+        c = mix(back0.eval(p).rgb, back1.eval(p).rgb, half(lod));
+    } else if (lod < 2.0) {
+        c = mix(back1.eval(p).rgb, back2.eval(p).rgb, half(lod - 1.0));
+    } else {
+        c = mix(back2.eval(p).rgb, back3.eval(p).rgb, half(lod - 2.0));
+    }
+    return c;
+}
+
+half hash(float2 p) {
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return half(fract((q.x + q.y) * q.z));
+}
+
+half4 main(float2 p) {
+    float3 d = shape(p, box[0], radius[0]);
+    half4 own = tint[0];
+    for (int i = 1; i < SHAPES; ++i) {
+        float3 e = shape(p, box[i], radius[i]);
+        float h = max(melt - abs(d.x - e.x), 0.0) / melt;
+        float w = d.x < e.x ? h * 0.5 : 1.0 - h * 0.5;  // the other one's part
+        d = float3(min(d.x, e.x) - h * h * melt * 0.25, mix(d.yz, e.yz, w));
+        own = mix(own, tint[i], half(w));
+    }
+    half seen = half(clamp(0.5 - d.x, 0.0, 1.0));
+    float2 out_ = d.yz;
+    float2 flat_light = light.xy / max(length(light.xy), 1e-3);
+    half4 col = half4(0.0);
+
+    if (seen < 1.0) {
+        // around it: a shadow away from the light, and its own light
+        float far = max(d.x, 0.0);
+        half side = half(dot(out_, -flat_light));
+        half s = half(saturate(1.0 - far / shadow_size));
+        s = s * s * s * shadow * (0.62 + 0.38 * side);
+        half g = half(saturate(1.0 - far / max(glow_size, 1.0)));
+        g = g * g * g * glow.a;
+        col = half4(glow.rgb * g, s * (1.0 - g));
+    }
+
+    if (seen > 0.0) {
+        float in_ = max(-d.x, 0.0);
+        // a round edge, and a body that is still a little curved far into it
+        float u = 1.0 - saturate(in_ / bevel);
+        float v = 1.0 - saturate(in_ / wide);
+        float steep = min(thick / bevel, 1.25);
+        float high = sqrt(max(1.0 - u * u, 0.0));
+        float2 tilt = out_ * (u * steep + v * v * 0.10);
+        half finger = 0.0;
+        if (press.z > 0.0) {
+            float2 q = (p - press.xy) / press.w;
+            float g = exp(-dot(q, q)) * press.z;
+            tilt -= q * g * 0.9;
+            finger = half(g);
+        }
+        float3 n = normalize(float3(tilt, max(high, 0.05)));
+
+        // the way of what we see through the glass
+        float c = n.z;
+        float bend = INTO * c - sqrt(1.0 - INTO * INTO * (1.0 - c * c));
+        float3 ray = float3(0.0, 0.0, -INTO) + bend * n;
+        float2 off = ray.xy / max(-ray.z, 0.3) * thick * (high + 1.1) * 1.6;
+
+        float lod = frost * (1.0 - 0.45 * u * u);
+        half3 b = behind(p + off, lod);
+        if (dispersion > 0.0 && u > 0.0) {
+            float split = dispersion * 0.28 * u;
+            b = half3(behind(p + off * (1.0 - split), lod).r, b.g, behind(p + off * (1.0 + split), lod).b);
+        }
+        b = mix(b, dim.rgb, dim.a);
+        half grey = dot(b, half3(0.2126, 0.7152, 0.0722));
+        b = max(mix(half3(grey), b, saturation), 0.0);
+        b = mix(b, under.rgb, under.a);
+
+        half3 g = mix(b, body.rgb, body.a);
+        g = g * (1.0 - own.a) + own.rgb;
+
+        if (fill.w > 0.0) {
+            // liquid: two surfaces, one behind the other, inside the glass's wall
+            float a = p.y / unit;
+            float near = fill.x + fill.y * (sin(a * 0.105 + fill.z) + 0.45 * sin(a * 0.23 - fill.z * 1.6));
+            float rear = fill.x + fill.y * (sin(a * 0.085 - fill.z * 0.8 + 2.1) + 0.5 * sin(a * 0.19 + fill.z * 1.3)) + 2.5 * unit;
+            half wall = half(smoothstep(0.0, 1.5 * unit, in_ - bevel * 0.22));
+            half front = half(saturate(near - p.x + 0.5)) * wall;
+            half back = half(saturate(rear - p.x + 0.5)) * wall;
+            half deep = half(exp(-max(near - p.x, 0.0) / (38.0 * unit)));
+            g = mix(g, fill_color.rgb * 0.42, back * fill_color.a * 0.55);
+            g = mix(g, fill_color.rgb * (0.50 + 0.42 * deep), front * fill_color.a * 0.85);
+            half line = half(exp(-abs(p.x - near) / (0.9 * unit))) * wall;
+            g += fill_color.rgb * line * 0.75 * fill_color.a + light_color * line * line * 0.25;
+        }
+
+        // light
+        float3 h = normalize(light + float3(0.0, 0.0, 1.0));
+        half facing = half(dot(out_, flat_light));
+        half edge_ = half(u);
+        half spec = half(pow(max(dot(n, h), 0.0), 48.0)) * edge_;
+        half soft = half(pow(max(dot(n, h), 0.0), 9.0)) * edge_;
+        g *= 1.0 - 0.45 * edge_ * edge_ * saturate(-facing * 0.5 + 0.5) * (0.35 + gloss * 0.65);  // the side away from it
+        half through = saturate(-facing) * half(u * u * (1.0 - u)) * 4.0;  // what the glass gathers there
+        g += light_color * gloss * (spec * 0.55 + soft * 0.16);
+        g += (light_color * 0.35 + body.rgb) * through * gloss * 0.35;
+        half sheen = half(saturate(0.5 - (p.y - box[0].y) / (2.0 * box[0].w)));
+        g += light_color * sheen * sheen * gloss * 0.035;
+        half line = half(exp(-max(in_ - 0.5, 0.0) / (0.55 * unit)));
+        g += light_color * line * rim * (0.16 + 0.62 * pow(saturate(facing), 1.6) + 0.34 * pow(saturate(-facing), 2.5));
+        g += (light_color * 0.10 + glow.rgb * glow.a * 1.4) * finger;
+
+        g += (hash(p) - 0.5) / 255.0;
+        col = mix(col, half4(saturate(g), 1.0), seen);
+    }
+    return col * opacity * edge(p.y, fade);
+}

@@ -1,0 +1,11 @@
+// A rounded rectangle in one colour.
+uniform float4 box;      // centre, half its size
+uniform float radius;
+uniform half4 color;     // alpha multiplied in
+uniform float3 fade;
+
+half4 main(float2 p) {
+    float2 w = abs(p - box.xy) - box.zw + radius;
+    float d = length(max(w, 0.0)) + min(max(w.x, w.y), 0.0) - radius;
+    return color * half(clamp(0.5 - d, 0.0, 1.0)) * edge(p.y, fade);
+}

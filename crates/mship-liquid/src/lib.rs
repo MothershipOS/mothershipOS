@@ -16,5 +16,7 @@ pub mod font;
 pub mod geom;
 pub mod offscreen;
 pub mod render;
+#[doc(hidden)]
+pub mod sample;
 pub mod scene;
 pub mod theme;

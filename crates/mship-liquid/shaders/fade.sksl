@@ -1,0 +1,4 @@
+// A layer's feathered edge. fade: the clip's top and bottom, and one over the feather's length (0: no feather).
+half edge(float y, float3 fade) {
+    return half(fade.z > 0.0 ? smoothstep(0.0, 1.0, min(y - fade.x, fade.y - y) * fade.z) : 1.0);
+}

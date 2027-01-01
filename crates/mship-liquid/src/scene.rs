@@ -26,7 +26,8 @@ pub enum Item {
     /// what follows, until [`Item::Pop`], is clipped, moved and faded as one
     Push(Layer),
     Pop,
-    /// everything before this is the backdrop of the glass after it, blurred and darkened (a sheet over a page)
+    /// everything before this is the backdrop of the glass after it, blurred and darkened (a sheet over a page). `blur`: 0
+    /// (sharp) .. 1. Outside of layers
     Backdrop { blur: f32, dim: Color },
 }
 
@@ -177,6 +178,7 @@ pub struct Solid {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layer {
+    /// stays where it is: `offset` and `scale` move only what is in it
     pub clip: Option<Rect>,
     /// fade the clip's top and bottom edge over this length (dp)
     pub feather: f32,
