@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
@@ -26,6 +26,8 @@ const MAX_SIDE: u32 = 1024;
 const SIDE: u32 = 256;
 /// for one picture
 const LIMIT: Duration = Duration::from_secs(2);
+/// what drawing one may take on top of what the program has mapped: the memory is the VMs'
+const MEMORY: u64 = 512 << 20;
 
 macro_rules! svgs {
     ($dir:literal, $($n:literal),* $(,)?) => { [$(($n, include_bytes!(concat!("../icons/", $dir, "/", $n, ".svg")) as &[u8])),*] };
@@ -168,23 +170,32 @@ fn load(p: &Path) -> Option<Image> {
 }
 
 /// What `job` gives, run in a child process: unlike a thread it can be killed, and whatever it took goes with it.
+///
+/// The program has other threads, and a lock one of them held at the fork stays locked in the child. malloc's are fine (glibc
+/// takes them around a fork); `job` must not take any other: no stdio, no `LazyLock` or `OnceLock` of ours, and logging is
+/// switched off. Should it hang all the same (a panic's message on stderr), it is killed like any slow one.
 fn isolated(limit: Duration, job: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
-    let (mut from, mut to) = std::io::pipe().ok()?;
+    let (mut from, to) = std::io::pipe().ok()?;
     let end = Instant::now() + limit;
-    // SAFETY: the child only computes, writes into the pipe and leaves with _exit; a lock that another thread held at the
-    // fork can at worst make it hang, and then it is killed
+    // (read here: the child starts as large as we are)
+    let mapped = std::fs::read_to_string("/proc/self/statm").ok()?.split(' ').next()?.parse::<u64>().ok()?;
+    // SAFETY: sysconf only reads
+    let memory = mapped * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 + MEMORY;
+    // SAFETY: the child only computes, writes into the pipe and leaves with _exit (see above for locks)
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return None;
     }
     if pid == 0 {
-        // should we die first, nobody else stops it
-        let cpu = libc::rlimit { rlim_cur: 5, rlim_max: 5 };
-        unsafe {
-            libc::setrlimit(libc::RLIMIT_CPU, &cpu);
-            libc::alarm(10);
+        if !confine(to.as_raw_fd(), memory) {
+            // SAFETY: leaves at once
+            unsafe { libc::_exit(1) }
         }
+        log::set_max_level(log::LevelFilter::Off);
+        // SAFETY: fd 3 is the pipe, and stays open until _exit
+        let mut to = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(3) });
         let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok().flatten().is_some_and(|d| to.write_all(&d).is_ok());
+        // SAFETY: no destructors, no buffers of the parent's written twice
         unsafe { libc::_exit(!ok as i32) }
     }
     drop(to);
@@ -213,6 +224,27 @@ fn isolated(limit: Duration, job: impl FnOnce() -> Option<Vec<u8>>) -> Option<Ve
         libc::waitpid(pid, &mut status, 0);
     }
     (whole && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0).then_some(out)
+}
+
+/// In the child, before anything else: only stdio and the pipe (as fd 3) stay open (mothershipd's socket, the Wayland
+/// connection and the GPU are not its to hold), signals act as usual, and memory and time have an end. Allocates nothing.
+fn confine(pipe: RawFd, memory: u64) -> bool {
+    // SAFETY: plain system calls on our own process
+    unsafe {
+        if libc::dup2(pipe, 3) != 3 || libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32) != 0 {
+            return false;
+        }
+        for signal in 1..32 {
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        let limit = |what, most| libc::setrlimit(what, &libc::rlimit { rlim_cur: most, rlim_max: most }) == 0;
+        // should we die first, nobody else stops it
+        libc::alarm(10);
+        limit(libc::RLIMIT_AS, memory as libc::rlim_t) && limit(libc::RLIMIT_CPU, 3) && limit(libc::RLIMIT_CORE, 0)
+    }
 }
 
 /// A checked SVG or PNG as a PNG of [`SIDE`] x [`SIDE`], fitted into its middle.
@@ -452,6 +484,16 @@ mod tests {
         assert_eq!(isolated(Duration::from_millis(200), slow), None);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(isolated(LIMIT, || Some(vec![7; 100_000])), Some(vec![7; 100_000]));
+    }
+
+    #[test]
+    fn the_child_holds_nothing_of_ours_and_has_little_memory() {
+        let (ours, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = ours.as_raw_fd();
+        // SAFETY: only asks whether the fd is open
+        let held = isolated(LIMIT, || Some(vec![(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0) as u8]));
+        assert_eq!(held, Some(vec![0]));
+        assert_eq!(isolated(LIMIT, || Some(vec![1; 2 * MEMORY as usize])), None);
     }
 
     /// All of them on one sheet, to look at: `SHEET=out.png cargo test -p mship-home sheet -- --ignored`
