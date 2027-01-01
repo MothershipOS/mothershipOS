@@ -1,17 +1,20 @@
 //! What Skia doesn't tell: the GL's name, how many programs it links and how much it draws, and times on the GPU.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Programs made since the start: an animation that makes one stutters.
-pub static PROGRAMS: AtomicU64 = AtomicU64::new(0);
-pub static DRAWS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// Programs made since the start: an animation that makes one stutters. A GL context belongs to one thread, so do these.
+    pub static PROGRAMS: Cell<u64> = const { Cell::new(0) };
+    pub static DRAWS: Cell<u64> = const { Cell::new(0) };
+}
 
 macro_rules! counted {
     ($($real:ident $mine:ident $count:ident ($($a:ident: $t:ty),*);)*) => {
         $(static $real: AtomicUsize = AtomicUsize::new(0);
         extern "C" fn $mine($($a: $t),*) {
-            $count.fetch_add(1, Relaxed);
+            $count.set($count.get() + 1);
             // only ever called through the pointer `count` gave out after it had kept the real one
             unsafe { std::mem::transmute::<usize, extern "C" fn($($t),*)>($real.load(Relaxed))($($a),*) }
         })*

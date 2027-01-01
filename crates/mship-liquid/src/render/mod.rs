@@ -1,8 +1,8 @@
 //! The renderer: Skia (Ganesh) on the GPU, its GL context the backend's.
 //!
-//! A frame: what the scene asks for is placed in pixels ([`Renderer::collect`]), what has to be made first is made in small
+//! A frame: what the scene asks for is placed in pixels (`collect`), what has to be made first is made in small
 //! passes (text that changed, a page's blur), then everything is drawn in one pass over the screen. Nothing ever reads the
-//! screen back: glass knows what lies behind it ([`steps`]).
+//! screen back: glass knows what lies behind it (`steps`).
 
 mod fx;
 mod gl;
@@ -11,7 +11,6 @@ mod steps;
 mod text;
 
 use std::ffi::c_void;
-use std::sync::atomic::Ordering::Relaxed;
 
 use skia_safe::gpu::gl::{FramebufferInfo, Interface};
 use skia_safe::gpu::{self, Budgeted, DirectContext, SurfaceOrigin};
@@ -151,6 +150,8 @@ struct Page {
     parallax: f32,
     tilt: Vec2,
     steps: Steps,
+    /// a text on it was on its way
+    flowed: bool,
     used: u64,
 }
 
@@ -182,12 +183,14 @@ impl Renderer {
         options.avoid_stencil_buffers = true;
         let mut skia = gpu::direct_contexts::make_gl(interface, &options).ok_or_else(|| format!("Skia doesn't run on {} ({})", info.renderer, info.version))?;
         skia.set_resource_cache_limit(96 << 20);
+        // Ganesh draws into few formats: two channels of half floats aren't among them on GLES everywhere, four are
         let first = |skia: &DirectContext, of: &[ColorType]| of.iter().copied().find(|c| skia.color_type_supported_as_surface(*c)).unwrap_or(ColorType::RGBA8888);
         let field = first(&skia, &[ColorType::R16G16Float, ColorType::RGBAF16]);
         if field == ColorType::RGBA8888 {
             log::warn!("{}: no half float targets, text and blur are less smooth", info.renderer);
         }
         let fine = first(&skia, &[ColorType::RGBAF16, ColorType::RGBA1010102]);
+        log::info!("{} ({}): text in {field:?}, blur in {fine:?}", info.renderer, info.version);
         let gpu = Gpu {
             skia,
             gl: info,
@@ -214,6 +217,11 @@ impl Renderer {
     /// The GL's renderer and version.
     pub fn gl_name(&self) -> (&str, &str) {
         (&self.gpu.gl.renderer, &self.gpu.gl.version)
+    }
+
+    /// The formats of its textures: for text, for blur. RGBA8888 only where the GPU has no better ones: less smooth.
+    pub fn formats(&self) -> String {
+        format!("text in {:?}, blur in {:?}", self.gpu.field, self.gpu.fine)
     }
 
     /// Make every shader now, before the first frame is shown: draws one of each kind where nobody sees it.
@@ -243,7 +251,7 @@ impl Renderer {
             return Ok(false);
         }
         self.frame += 1;
-        let (programs, draws) = (gl::PROGRAMS.load(Relaxed), gl::DRAWS.load(Relaxed));
+        let (programs, draws) = (gl::PROGRAMS.get(), gl::DRAWS.get());
         self.gpu.passes.clear();
         // the backend, or the last reader of pixels, may have used the same context
         self.gpu.skia.reset(None);
@@ -256,7 +264,7 @@ impl Renderer {
         if self.gpu.timing && let Some(times) = self.gpu.gl.times() {
             passes.iter_mut().zip(times).for_each(|(p, t)| p.gpu_ms = Some(t.1));
         }
-        self.stats = Stats { passes, draws: gl::DRAWS.load(Relaxed) - draws, programs: gl::PROGRAMS.load(Relaxed) - programs };
+        self.stats = Stats { passes, draws: gl::DRAWS.get() - draws, programs: gl::PROGRAMS.get() - programs };
         Ok(flows)
     }
 
@@ -298,7 +306,7 @@ impl Renderer {
             if blur <= 0.0 && !placed.iter().any(|p| p.depth > d && matches!(p.item, Item::Glass(_))) {
                 continue;
             }
-            self.page(scene, theme, &placed, &backdrops, d, end, px, flows)?;
+            self.page(scene, theme, &placed, &backdrops, d, end, px)?;
         }
         self.pages.retain(|p| p.used + 2 > self.frame);
 
@@ -344,11 +352,13 @@ impl Renderer {
 
     /// The page before the backdrop `d`, made again only when it changed.
     #[allow(clippy::too_many_arguments)]
-    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, end: usize, px: (u32, u32), flows: bool) -> Result<(), String> {
+    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, end: usize, px: (u32, u32)) -> Result<(), String> {
         let items = &scene.items[..end];
         let same = self.pages.get(d).is_some_and(|p| p.items == items && p.parallax == scene.parallax && p.tilt == scene.tilt);
-        // text that flows changes a page without changing its items
-        if same && !flows && self.pages[d].used + 1 >= self.frame {
+        // text that flows changes a page without changing its items; once more when it has arrived
+        let flows = placed.iter().any(|p| p.depth <= d && self.lines.flows(p.text));
+        let same = same && !flows && !self.pages[d].flowed;
+        if same && self.pages[d].used + 1 >= self.frame {
             self.pages[d].used = self.frame;
             return Ok(());
         }
@@ -378,7 +388,7 @@ impl Renderer {
         })?;
         let steps = Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)?;
         self.pages.truncate(d);
-        self.pages.push(Page { items: items.to_vec(), parallax: scene.parallax, tilt: scene.tilt, steps, used: self.frame });
+        self.pages.push(Page { items: items.to_vec(), parallax: scene.parallax, tilt: scene.tilt, steps, flowed: flows, used: self.frame });
         Ok(())
     }
 
@@ -423,12 +433,18 @@ impl Renderer {
                         // glass on glass: what it sees is the one below
                         let c = r.center();
                         let on = out.iter().rev().filter(|o| o.depth == depth).find_map(|o| match o.item {
-                            Item::Glass(g) => g.shapes.iter().find(|s| o.rect(s.rect).contains(c)).map(|s| (g, *s, o.under, o.frost)),
+                            Item::Glass(g) => g.shapes.iter().find(|s| o.rect(s.rect).contains(c)).map(|s| (g, *s, o.under, o.frost, o.rect(g.shapes[0].rect))),
                             _ => None,
                         });
-                        if let Some((g, s, under, frost)) = on {
+                        if let Some((g, s, under, frost, whole)) = on {
                             p.frost = frost.max(g.material.frost);
                             p.under = over(under, over(g.material.tint, s.tint));
+                            if let Some(f) = g.fill.filter(|f| f.level > 0.0) {
+                                // it stands in the other one's liquid as far as that has come
+                                let wet = ((whole.x + f.level * whole.w - r.x) / r.w).clamp(0.0, 1.0);
+                                let c = f.color;
+                                p.under = over(p.under, Color { r: c.r * 0.45, g: c.g * 0.45, b: c.b * 0.45, a: c.a * 0.85 * wet });
+                            }
                         }
                     }
                     out.push(p);

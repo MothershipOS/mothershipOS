@@ -19,13 +19,12 @@ float2 near3(float2 d) {
 }
 
 float2 main(const Varyings v, out half4 color) {
-    // a small one is also lower: it swells a neighbour and is no speck of its own
-    half full = half(saturate(v.much.x * 1.1) * v.much.y);
-    float2 q = abs(v.q) / max(v.much.x, 1e-2);
+    half full = half(v.much.y);
+    float2 q = abs(v.q) / v.much.x;
     if (drop.y > 0.0) {
         half l = half(saturate(1.0 - dot(q, q) / (light * light)));
         half core = l * l * l;
-        color = half4(l * l * amount.x + core * core * core * amount.y, 0.0, 0.0, 0.0) * full * full;
+        color = half4(l * l * amount.x + core * core * core * amount.y, 0.0, 0.0, 0.0) * full;
     } else {
         float2 smooth_ = near3(q);
         float2 f = drop.x < 1.0 ? mix(near1(q), near2(q), drop.x) : mix(near2(q), smooth_, drop.x - 1.0);

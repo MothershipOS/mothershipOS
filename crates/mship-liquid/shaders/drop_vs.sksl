@@ -11,12 +11,13 @@ Varyings main(const Attributes a) {
     float2 dir = a.way.zw - a.way.xy;
     float far = saturate(length(dir) * 0.5);
     float2 at = a.way.xy + dir * way + float2(-dir.y, dir.x) * mid * a.size.w;
-    float size = mix(a.size.x, a.size.y, a.size.y < a.size.x ? saturate(s * 1.7) : s)  // what goes is gone before it arrives
-                  * (1.0 + flow.w * mid * far);
+    // what comes or goes gets higher or lower, never smaller: so a stroke thins out as one, and doesn't fall into dust
+    float there = mix(a.size.x, a.size.y, a.size.y < a.size.x ? saturate(s * 1.5) : s);
+    float size = 1.0 + flow.w * mid * far;
 
     Varyings v;
     v.q = a.corner.xy * size * place.w;
-    v.much = float2(size, mix(a.corner.z, a.corner.w, s));
+    v.much = float2(size, mix(a.corner.z, a.corner.w, s) * there);
     v.position = place.xy + (at + v.q) * place.z;
     return v;
 }

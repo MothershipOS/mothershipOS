@@ -27,6 +27,6 @@ half4 main(float2 p) {
     c += light_color * spec * highlight * wet * 0.9;
     half g = m.g * glow;
     half a = m.r;
-    half4 around = half4(color * g, g * 0.35);
+    half4 around = half4(color * g, g * 0.5);
     return (half4(saturate(c) * a, a) + around * (1.0 - a)) * opacity * edge(p.y, fade);
 }

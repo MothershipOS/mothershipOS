@@ -1,6 +1,6 @@
 //! Pictures of made-up screens: `cargo run -p mship-liquid --example gallery -- <folder> [theme.toml]`
 
-use mship_liquid::geom::{Color, vec2};
+use mship_liquid::geom::vec2;
 use mship_liquid::offscreen::Offscreen;
 use mship_liquid::sample;
 use mship_liquid::scene::{Face, Scene};
@@ -54,22 +54,35 @@ fn main() -> Result<(), String> {
     settle(&mut o, &s)?;
     o.save(format!("{folder}/text.png"))?;
 
-    // a word on its way to another
-    let word = |w: &str| {
+    // words on their way to others, frame by frame (60 a second)
+    let words = |step: usize| {
         let mut s = Scene { size: home.size, ..Default::default() };
-        s.items.push(sample::text(&["w"], w, vec2(20.0, 60.0), Face::Bold, 3.0, x.bright, &theme));
-        s.items.push(sample::text(&["v"], w, vec2(20.0, 130.0), Face::Bold, 1.45, x.bright, &theme));
+        let all = [
+            (["09:59", "10:00", "10:01"], 8.0, Face::Regular, x.body_dot, x.bright),
+            (["off", "starting\u{2026}", "running"], 26.0, Face::Small, x.state_dot, x.dim),
+            (["Ubuntu 26.04", "Work laptop", "Work"], 48.0, Face::Bold, x.name_dot, x.bright),
+            (["mothership", "settings", "store"], 76.0, Face::Regular, x.title_dot, x.bright),
+        ];
+        for (i, (w, y, face, dot, c)) in all.into_iter().enumerate() {
+            s.items.push(sample::text(&["w", &i.to_string()], w[step], vec2(16.0, y), face, dot, c, &theme));
+        }
         s
     };
-    settle(&mut o, &word("starting"))?;
-    let (wide, high) = (px.0 as usize, 500usize);
-    let mut film = vec![];
-    for i in 0..8 {
-        o.draw(&word("running"), &theme, 1000.0 + i as f64 * theme.liquid.flow_time as f64 / 7.0)?;
-        film.extend_from_slice(&o.pixels()[wide * 4 * 120..wide * 4 * (120 + high)]);
+    settle(&mut o, &words(0))?;
+    let (wide, high) = (540, 360);
+    for step in [1, 2] {
+        let frames = 16;
+        let mut film = vec![0u8; wide * 4 * high * frames / 4 * 4];
+        for i in 0..frames {
+            o.draw(&words(step), &theme, 1000.0 * step as f64 + i as f64 / 60.0 * (theme.liquid.flow_time as f64 * 60.0 / 15.0))?;
+            let p = o.pixels();
+            for y in 0..high {
+                let to = ((i / 4 * high + y) * 4 + i % 4) * wide * 4;
+                film[to..to + wide * 4].copy_from_slice(&p[y * px.0 as usize * 4..][..wide * 4]);
+            }
+        }
+        let png = mship_liquid::offscreen::png((wide as u32 * 4, (high * frames / 4) as u32), &film)?;
+        std::fs::write(format!("{folder}/flow{step}.png"), png).map_err(|e| e.to_string())?;
     }
-    let png = mship_liquid::offscreen::png((px.0, (high * 8) as u32), &film)?;
-    std::fs::write(format!("{folder}/flow.png"), png).map_err(|e| e.to_string())?;
-    let _ = Color::hex(0);
     Ok(())
 }

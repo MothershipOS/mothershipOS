@@ -32,8 +32,9 @@ const MOST_LINES: usize = 1024;
 /// bytes of lines' textures kept
 const MOST_BYTES: usize = 64 << 20;
 const MOST_HIGH: i32 = 4096;
+const MOST_WIDE: i32 = 4096;
 
-/// A drop's way: from, to, its sizes there, when it leaves (0..1), how far to the side it goes.
+/// A drop's way: from, to, how much of it there is at both ends (0: it comes or goes), when it leaves (0..1), how far to the side it goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Drop {
     from: Vec2,
@@ -49,6 +50,8 @@ struct Drop {
 type Dot = (Vec2, f32);
 
 struct Line {
+    /// as the scene has it, and as much of it as fits a texture
+    whole: String,
     text: String,
     face: Face,
     /// a font pixel in px
@@ -115,7 +118,7 @@ fn place(d: &Drop, time: f32, l: &Liquid) -> (Dot, f32) {
     let mid = 4.0 * t * (1.0 - t);
     let dir = d.to - d.from;
     let at = d.from + dir * way + vec2(-dir.y, dir.x) * (mid * d.aside);
-    ((at, d.much.0 + (d.much.1 - d.much.0) * s), d.grow.0 + (d.grow.1 - d.grow.0) * if d.grow.1 < d.grow.0 { (s * 1.7).min(1.0) } else { s })
+    ((at, d.much.0 + (d.much.1 - d.much.0) * s), d.grow.0 + (d.grow.1 - d.grow.0) * if d.grow.1 < d.grow.0 { (s * 1.5).min(1.0) } else { s })
 }
 
 fn hash(p: Vec2) -> f32 {
@@ -203,7 +206,7 @@ fn ways(old: &[(Dot, f32)], new: &[Dot]) -> Vec<Drop> {
     let moving = || v.iter().filter(|d| d.from != d.to);
     let (a, b) = moving().fold((f32::MAX, f32::MIN), |(a, b), d| (a.min(d.to.x), b.max(d.to.x)));
     for d in v.iter_mut().filter(|d| d.from != d.to) {
-        d.delay = (d.to.x - a) / (b - a).max(8.0) * 0.85 + hash(d.to) * 0.15;
+        d.delay = (d.to.x - a) / (b - a).max(8.0) * 0.94 + hash(d.to) * 0.06;
     }
     v
 }
@@ -221,12 +224,22 @@ impl Lines {
         while self.lines.get(&key).is_some_and(|l| l.used == frame) {
             key = key.wrapping_mul(31).wrapping_add(7);
         }
+        // in nearly every frame nothing is new
+        if let Some(line) = self.lines.get_mut(&key).filter(|l| l.whole == t.text && l.face == t.face && l.dot == dot) {
+            line.used = frame;
+            return key;
+        }
         let l = &theme.liquid;
+        // a line is one texture: what no screen shows of it is left out
+        let most = MOST_WIDE / dot - 2 * (LIGHT as i32 + 2);
+        let end = font::place(&t.text, t.face).0.iter().position(|(_, x)| *x > most);
+        let text: String = end.map_or_else(|| t.text.clone(), |n| t.text.chars().take(n.saturating_sub(1)).collect());
         let fresh = |drops: Vec<Drop>, flow| Line {
-            text: t.text.clone(),
+            whole: t.text.clone(),
+            text: text.clone(),
             face: t.face,
             dot,
-            cells: cells(&t.text, t.face),
+            cells: cells(&text, t.face),
             flow,
             drops,
             mesh: None,
@@ -236,13 +249,13 @@ impl Lines {
         };
         match self.lines.get_mut(&key) {
             None => {
-                let drops = ways(&[], &dots(&t.text, t.face));
+                let drops = ways(&[], &dots(&text, t.face));
                 self.lines.insert(key, fresh(drops, Some((now, (l.flow_time * 0.6).max(0.01)))));
             }
             Some(line) if line.face != t.face || line.dot != dot => {
-                *line = fresh(dots(&t.text, t.face).into_iter().map(still).collect(), None);
+                *line = fresh(dots(&text, t.face).into_iter().map(still).collect(), None);
             }
-            Some(line) if line.text != t.text => {
+            Some(line) if line.text != text => {
                 let old: Vec<(Dot, f32)> = match line.flow {
                     Some((since, time)) => {
                         let at = ((now - since) as f32 / time).clamp(0.0, 1.0);
@@ -250,12 +263,12 @@ impl Lines {
                     }
                     None => dots(&line.text, line.face).into_iter().map(|p| (p, 1.0)).collect(),
                 };
-                let drops = ways(&old, &dots(&t.text, t.face));
-                let wide = line.cells.0.max(cells(&t.text, t.face).0);
+                let drops = ways(&old, &dots(&text, t.face));
+                let wide = line.cells.0.max(cells(&text, t.face).0);
                 *line = fresh(drops, Some((now, l.flow_time.max(0.01))));
                 line.cells.0 = wide;
             }
-            Some(line) => line.used = frame,
+            Some(line) => (line.whole, line.used) = (t.text.clone(), frame),
         }
         key
     }
@@ -406,6 +419,11 @@ impl Lines {
             }
         }
         Ok(())
+    }
+
+    /// Whether the line looks different in each frame now.
+    pub fn flows(&self, key: u64) -> bool {
+        self.lines.get(&key).is_some_and(|l| l.flow.is_some())
     }
 
     pub fn get(&self, key: u64) -> Option<Drawn> {

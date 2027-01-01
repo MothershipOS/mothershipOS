@@ -151,5 +151,6 @@ pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
         let shapes = (0..n).map(|i| Shape { rect: rect(20.0 + i as f32 * 30.0, 40.0 + n as f32 * 9.0, 28.0, 28.0), radius: 10.0, tint: Color::hex(0xff000020) }).collect();
         s.items.insert(0, Item::Glass(Glass { shapes, melt: 10.0, material: m, press: None, fill: None }));
     }
+    s.items.push(Item::Solid(Solid { rect: rect(20.0, 20.0, 40.0, 10.0), radius: 5.0, color: m.tint }));
     sheet(theme, s, 1.0 / 16.0)
 }
