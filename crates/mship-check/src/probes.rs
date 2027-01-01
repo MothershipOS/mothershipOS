@@ -394,6 +394,10 @@ pub fn cameras(c: &Ctx) -> Found {
     }, "camera")
 }
 
+pub fn vibrator(c: &Ctx) -> Found {
+    part(c, "vibrator", c.parts.vibrator.clone(), "vibration motor")
+}
+
 pub fn sensors(c: &Ctx) -> Found {
     says(c, "sensors", "sensors", |v| {
         let s = &v["sensor_service"];

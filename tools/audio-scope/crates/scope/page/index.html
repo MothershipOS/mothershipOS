@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>audio-scope</title>
+<link rel="stylesheet" href="scope.css">
+<header>
+  <h1 id="phone">audio-scope</h1>
+  <span id="link" class="state"></span>
+  <button id="live" aria-pressed="true" title="Space">Live</button>
+  <label>Shown <select id="span"><option value="1">1 s</option><option value="3">3 s</option><option value="10" selected>10 s</option><option value="30">30 s</option><option value="120">2 min</option><option value="600">10 min</option></select></label>
+  <button id="mark" title="M">Mark</button>
+  <button id="mics" aria-pressed="false" hidden>Microphones</button>
+  <button id="log" aria-pressed="false">Log</button>
+  <button id="record" aria-pressed="false" title="Writes the sound itself, microphones too, into the log's folder on this PC">Record sound</button>
+  <button id="which" aria-expanded="false" title="Show, hide and order the graphs">Graphs</button>
+  <button id="helps" aria-expanded="false" aria-label="Help" title="Help: the ? key">?</button>
+  <span id="right"><span id="speed" title="From the moment the phone's program has a sound to its drawing here; and pictures a second"></span><button id="stop" title="Silences every output at once">STOP</button></span>
+</header>
+<p id="notice" hidden></p>
+<main>
+  <section id="tracks" aria-label="Over time">
+    <div id="list"></div>
+    <p id="missing" hidden></p>
+    <div id="axis"></div>
+  </section>
+  <aside>
+    <section id="loudness"><h2>Loudness settings</h2><div id="volumes"></div></section>
+    <section id="testing"><h2>Test sound</h2>
+      <form id="test">
+        <label>On <select name="source"></select></label>
+        <label>Sound <select name="sound"><option value="tone">tone</option><option value="sweep">sweep</option><option value="pink">pink noise</option><option value="clip">voice clip</option></select></label>
+        <label>Hz <input name="hz" type="number" min="20" max="20000" value="1000"></label>
+        <label>Seconds <input name="seconds" type="number" min="0.1" max="60" step="0.1" value="3"></label>
+        <label class="wide">Level <input name="db" type="range" min="-60" max="0" value="-45"><output name="shown">-45 dB</output></label>
+        <button>Play</button> <button type="button" id="quiet">End it</button>
+      </form>
+    </section>
+    <section id="spectrum"><h2>Spectrum now</h2><div id="spectra"></div></section>
+    <section><h2>Events</h2><ol id="events"></ol></section>
+  </aside>
+</main>
+<!-- none of these is modal: STOP stays in reach -->
+<dialog id="note" aria-label="Mark"><form method="dialog"><label>Note for the mark <input name="text" maxlength="500" autocomplete="off"></label> <button value="set">Set</button> <button value="" formnovalidate>Cancel</button></form></dialog>
+<dialog id="shown" aria-label="Graphs"><h2>Graphs</h2><div id="shows"></div><p><button id="usual">All as at first</button> <button class="close">Close</button></p></dialog>
+<dialog id="help" aria-label="Help"><h2>How it works</h2>
+  <dl>
+    <dt>Wheel on a graph</dt><dd>zoom in time. With Shift, or sideways: back and forth</dd>
+    <dt>Drag a graph</dt><dd>back in time. Double click: live again</dd>
+    <dt>Drag a graph's lower edge</dt><dd>its height. With Shift: all graphs. Double click: large, and back</dd>
+    <dt>A thin line</dt><dd>nothing is playing or measured there. It opens by itself; a click keeps it open</dd>
+    <dt>pin, hide</dt><dd>keep a graph open, or take it away. Get it back under Graphs</dd>
+    <dt>Drag the dots before a name</dt><dd>the order; with the keyboard: arrow up and down on the dots</dd>
+    <dt>with limit / values only</dt><dd>the scale reaches to the limit, or follows the values. Beyond the red line, on the red ground, the protection acts</dd>
+    <dt>A click on an event</dt><dd>shows it in the graphs</dd>
+    <dt>STOP</dt><dd>silences every output at once; they stay silent until you switch them on again</dd>
+    <dt>Test sound</dt><dd>starts quietly at &minus;45 dB, and again after every change of output or sound</dd>
+  </dl>
+  <p><kbd>Space</kbd> live or paused &nbsp; <kbd>+</kbd> <kbd>&minus;</kbd> zoom &nbsp; <kbd>&larr;</kbd> <kbd>&rarr;</kbd> back and forth &nbsp; <kbd>M</kbd> mark &nbsp; <kbd>?</kbd> this help &nbsp; <kbd>Esc</kbd> close</p>
+  <p><button class="close">Close</button></p>
+</dialog>
+<div id="tip" hidden></div>
+<script src="scope.js"></script>
+</html>

@@ -309,11 +309,19 @@ pub struct Report {
     pub state: Progress,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub why: String,
+    /// With `lent`: what to tell the user if the guest's driver was connected before and stays away. Only mothershipd knows
+    /// whether it was (a VM without that driver, or one that still starts, is no trouble); it publishes [`GroupState::trouble`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lost: String,
 }
 
 impl Report {
     pub fn new(state: Progress, why: impl Into<String>) -> Self {
-        Self { state, why: why.into() }
+        Self { state, why: why.into(), lost: String::new() }
+    }
+
+    pub fn lost(self, text: &str) -> Self {
+        Self { lost: text.into(), ..self }
     }
 
     /// A service's reply to `state`. One that doesn't know the question answers with an error: that is not a result.
@@ -332,6 +340,9 @@ pub struct GroupState {
     pub vm: String,
     #[serde(flatten)]
     pub report: Report,
+    /// it worked, and doesn't any more: the user should see `why`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trouble: bool,
 }
 
 impl GroupState {

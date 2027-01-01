@@ -1,0 +1,13 @@
+[package]
+name = "scope-phone"
+description = "audio-scope's program on the phone: reads sound, volumes and the amplifiers' state, and streams them to the PC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wire.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true

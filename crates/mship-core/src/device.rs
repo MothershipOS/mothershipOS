@@ -144,6 +144,7 @@ pub const KEY_WAKEUP: u16 = 143;
 pub const KEY_SEARCH: u16 = 217;
 const ABS_MT_POSITION_X: u16 = 0x35;
 const INPUT_PROP_DIRECT: u16 = 1;
+const FF_RUMBLE: u16 = 0x50;
 
 /// An input device (/sys/class/input/inputN) and its event node.
 #[derive(Debug, Clone, PartialEq)]
@@ -157,6 +158,7 @@ pub struct Input {
     abs: Vec<u64>,
     props: Vec<u64>,
     sw: Vec<u64>,
+    ff: Vec<u64>,
 }
 
 /// A sysfs capability bitmap ("8000 0 0": 64-bit words, the highest first) as words, the lowest first.
@@ -176,6 +178,11 @@ impl Input {
     /// A touchscreen: multi-touch positions on the display itself.
     pub fn is_touchscreen(&self) -> bool {
         bit(&self.abs, ABS_MT_POSITION_X) && bit(&self.props, INPUT_PROP_DIRECT)
+    }
+
+    /// A vibration motor alone: force feedback without anything to press (a gamepad's shaker isn't the phone's).
+    pub fn is_vibrator(&self) -> bool {
+        bit(&self.ff, FF_RUMBLE) && [&self.keys, &self.abs].iter().all(|m| m.iter().all(|w| *w == 0))
     }
 
     /// Plain keys: no axes and no switches (a headset jack reports volume keys too, and switches).
@@ -207,6 +214,7 @@ pub fn inputs() -> Vec<Input> {
                 abs: cap("abs"),
                 props: bitmap(&read(p.join("properties")).unwrap_or_default()),
                 sw: cap("sw"),
+                ff: cap("ff"),
             })
         })
         .collect()
@@ -214,6 +222,11 @@ pub fn inputs() -> Vec<Input> {
 
 pub fn touchscreen() -> Option<Input> {
     inputs().into_iter().find(Input::is_touchscreen)
+}
+
+/// The phone's vibration motor.
+pub fn vibrator() -> Option<Input> {
+    inputs().into_iter().find(Input::is_vibrator)
 }
 
 /// The volume keys' devices (also carrying other buttons, e.g. an assist key).

@@ -238,6 +238,64 @@ impl Output {
     }
 }
 
+/// The speech path of phone calls, between the modem and the audio DSP: a PCM that holds it open and carries no speech, and
+/// its controls. They go back to silent and mute by themselves when it ends.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Voice {
+    /// the PCM's name on the sound card
+    pub pcm: String,
+    pub output: VoiceOutput,
+    pub volume: VoiceVolume,
+    /// 1: the microphone is heard, 0: silence
+    pub mic: String,
+    /// says Active while speech runs
+    pub state: String,
+}
+
+/// An enumerated control and its item for each output the path reaches.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceOutput {
+    pub control: String,
+    pub earpiece: Option<String>,
+    pub speaker: Option<String>,
+    pub headset: Option<String>,
+}
+
+/// A control, and for each output the path reaches its values from the lowest call volume to the highest: the phone's own steps.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceVolume {
+    pub control: String,
+    pub earpiece: Option<Vec<i64>>,
+    pub speaker: Option<Vec<i64>>,
+    pub headset: Option<Vec<i64>>,
+}
+
+/// The step nearest to `volume` (0 to 100). The lowest isn't silence.
+pub fn voice_step(steps: &[i64], volume: u8) -> Option<i64> {
+    let last = steps.len().checked_sub(1)?;
+    Some(steps[(last * volume.min(100) as usize + 50) / 100])
+}
+
+fn voice(v: &Value) -> Result<Voice, String> {
+    let v: Voice = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    let o = &v.output;
+    let items: Vec<&String> = [&o.earpiece, &o.speaker, &o.headset].into_iter().flatten().collect();
+    if items.is_empty() {
+        return Err("it reaches no output".into());
+    }
+    [&v.pcm, &o.control, &v.volume.control, &v.mic, &v.state].into_iter().chain(items).try_for_each(|w| said(w))?;
+    for (name, item, steps) in [("earpiece", &o.earpiece, &v.volume.earpiece), ("speaker", &o.speaker, &v.volume.speaker), ("headset", &o.headset, &v.volume.headset)] {
+        let rises = |s: &Vec<i64>| s.len() > 1 && s[0] >= 0 && s.windows(2).all(|w| w[0] < w[1]);
+        if item.is_some() != steps.is_some() || steps.as_ref().is_some_and(|s| !rises(s)) {
+            return Err(format!("volume: expected {name} [lowest, ..., highest] for each output it reaches, and no other"));
+        }
+    }
+    Ok(v)
+}
+
 /// audio.json. An entry that is wrong takes only its own output away.
 #[derive(Debug, Clone, Default)]
 pub struct Audio {
@@ -245,6 +303,7 @@ pub struct Audio {
     host_only: BTreeMap<String, Result<Output, String>>,
     /// outputs with a plug, and inputs
     other: BTreeMap<String, Result<Vec<String>, String>>,
+    voice: Option<Result<Voice, String>>,
     /// keys that aren't in the contract
     pub unknown: Vec<String>,
     /// the file is missing or isn't JSON
@@ -300,6 +359,7 @@ impl Audio {
         for (k, v) in &v {
             match k.as_str() {
                 "_doc" => {}
+                "voice" => a.voice = Some(voice(v)),
                 "host_only" => match v.as_object() {
                     Some(m) => a.host_only = m.iter().map(|(k, v)| (k.clone(), host(v))).collect(),
                     None => a.unknown.push(k.clone()),
@@ -322,6 +382,14 @@ impl Audio {
     /// An output in the phone. None: audio.json doesn't name it. Err: it does, wrongly.
     pub fn internal(&self, key: &str) -> Option<Result<&Output, &str>> {
         self.internal.get(key).map(|r| r.as_ref().map_err(String::as_str))
+    }
+
+    /// The speech path of calls. Err: why there is none.
+    pub fn voice(&self) -> Result<&Voice, String> {
+        match &self.voice {
+            None => Err("this phone has no speech path for calls".into()),
+            Some(r) => r.as_ref().map_err(|e| format!("{CONF}: voice: {e}")),
+        }
     }
 
     /// A transducer only the host's own programs drive: they ask here before each start.
@@ -361,6 +429,7 @@ impl Audio {
         v.extend(self.internal.iter().filter_map(|(k, r)| bad(k, r.as_ref().err())));
         v.extend(self.host_only.iter().filter_map(|(k, r)| bad(&format!("host_only {k}"), r.as_ref().err())));
         v.extend(self.other.iter().filter_map(|(k, r)| bad(k, r.as_ref().err())));
+        v.extend(self.voice.iter().filter_map(|r| bad(&"voice".into(), r.as_ref().err())));
         v
     }
 }
@@ -450,6 +519,33 @@ fn each<T>(name: &str, read: impl Fn(&std::fs::File, &str) -> std::io::Result<Re
     }
 }
 
+/// Set a number or a switch.
+pub fn set(name: &str, value: i64) -> Result<(), String> {
+    each(name, |f, name| {
+        let mut v = element::<153>(name);
+        v[VALUE / 8] = value as u64;
+        ask(f, 0x13, &mut v).map(Ok)
+    }).map(|_| ())
+}
+
+/// Set an enumerated control to one of its items.
+pub fn choose(name: &str, want: &str) -> Result<(), String> {
+    each(name, |f, name| {
+        let mut i = info(f, name, 0)?;
+        let (kind, items) = (u32_at(bytes(&mut i), 64), u32_at(bytes(&mut i), UNION));
+        for n in 0..if kind == 3 { items } else { 0 } {
+            let mut i = info(f, name, n)?;
+            let text = &bytes(&mut i)[UNION + 8..UNION + 72];
+            if text.split(|b| *b == 0).next() == Some(want.as_bytes()) {
+                let mut v = element::<153>(name);
+                bytes(&mut v)[VALUE..VALUE + 4].copy_from_slice(&n.to_ne_bytes());
+                return ask(f, 0x13, &mut v).map(Ok);
+            }
+        }
+        Ok(Err(format!("the control {name:?} has no {want:?}")))
+    }).map(|_| ())
+}
+
 impl Controls for Cards {
     fn item(&self, name: &str) -> Result<String, String> {
         let all = each(name, item)?;
@@ -504,6 +600,41 @@ mod tests {
             n += 1;
         }
         assert!(n > 20);
+    }
+
+    #[test]
+    fn a_speech_path() {
+        let good = json!({"pcm": "P", "output": {"control": "O", "earpiece": "L"}, "volume": {"control": "V", "earpiece": [11, 15, 20]}, "mic": "M", "state": "S"});
+        let of = |v: &Value| Audio::parse(&json!({"voice": v}).to_string());
+        assert_eq!(of(&good).voice().unwrap().output.earpiece.as_deref(), Some("L"));
+        assert!(Audio::default().voice().is_err());
+        for (at, new, says) in [("/pcm", Value::Null, "pcm"), ("/mic", json!("TODO"), "filled"), ("/output/earpiece", Value::Null, "no output"),
+                                ("/volume/earpiece", json!([20, 11]), "volume"), ("/volume/earpiece", json!([20]), "volume"), ("/volume/earpiece", json!([-1, 3]), "volume"),
+                                ("/volume/earpiece", Value::Null, "volume"), ("/volume/speaker", json!([1, 2]), "volume"), ("/more", json!(1), "unknown field")] {
+            let mut v = good.clone();
+            let (parent, key) = at.rsplit_once('/').unwrap();
+            let o = v.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            if new.is_null() { o.remove(key); } else { o.insert(key.into(), new); }
+            let m = of(&v).mistakes();
+            assert!(of(&v).voice().is_err() && m.len() == 1 && m[0].contains(says), "{at}: {m:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_volume_is_the_nearest_step() {
+        let steps: Vec<i64> = (0..11).map(|n| 30 + 3 * n).collect();
+        for (v, want) in [(0, 30), (4, 30), (5, 33), (20, 36), (40, 42), (60, 48), (80, 54), (94, 57), (95, 60), (100, 60), (255, 60)] {
+            assert_eq!(voice_step(&steps, v), Some(want), "{v}");
+        }
+        assert_eq!(voice_step(&[], 50), None);
+        // the 11 steps of Android's call volume (pixelOS_17_VM/tests/call-volume) are a phone's 11 levels, one by one
+        let android = [1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+        let port = include_str!("../../../devices/polaris/rootfs/etc/mothership/audio.json");
+        let v: Value = serde_json::from_str(port).unwrap();
+        for out in ["earpiece", "speaker"] {
+            let steps: Vec<i64> = serde_json::from_value(v["voice"]["volume"][out].clone()).unwrap();
+            assert_eq!(android.map(|a| voice_step(&steps, a).unwrap()).to_vec(), steps, "{out}");
+        }
     }
 
     /// The ports in this tree, and the template for a new one.

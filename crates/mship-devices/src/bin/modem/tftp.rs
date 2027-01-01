@@ -122,6 +122,11 @@ fn safe(rel: &str) -> Option<PathBuf> {
     (!rel.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))).then(|| p.to_path_buf())
 }
 
+/// Whether there is a modem to serve: the port names its files, or they are in the usual place.
+pub fn wanted(named: Option<&str>, dir: &Path) -> bool {
+    named.is_some() || dir.is_dir()
+}
+
 pub struct Tftp {
     sock: Qrtr,
     readonly: PathBuf,
@@ -331,6 +336,13 @@ mod tests {
         assert!(safe("../etc/passwd").is_none());
         assert!(safe("a/../../b").is_none());
         assert!(safe("").is_none());
+    }
+
+    #[test]
+    fn only_for_a_modem_whose_files_are_here() {
+        assert!(wanted(Some("/lib/firmware/qcom/sdx55m"), Path::new("/nonexistent")));
+        assert!(wanted(None, &std::env::temp_dir()));
+        assert!(!wanted(None, Path::new("/nonexistent")));
     }
 
     #[test]

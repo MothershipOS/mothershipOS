@@ -60,6 +60,7 @@ pub struct Parts {
     pub home_key: Option<String>,
     pub battery: Option<String>,
     pub wifi: Option<String>,
+    pub vibrator: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -104,6 +105,7 @@ impl Ctx {
             home_key: device::home_key_name().filter(|_| device::home_keys().iter().all(|k| device::inputs().iter().any(|i| i.has_key(*k)))),
             battery: device::power_supply("Battery").map(|p| p.display().to_string()),
             wifi: device::wifi_iface(),
+            vibrator: device::vibrator().map(|v| v.name),
         };
         c.handles = mship_core::handle::discover().into_iter().map(|(_, _, h)| h).collect();
         // systemd and the services answer side by side: a hung one costs its own timeout only

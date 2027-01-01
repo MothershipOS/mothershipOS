@@ -1,0 +1,5 @@
+target/
+/out/
+# a phone's description lies with the phone, in devices/<phone>/tools
+/phones/*
+!/phones/simulated.json

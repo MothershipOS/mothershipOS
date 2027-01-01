@@ -119,6 +119,23 @@ def host(v):
     return [v["pcm"]]
 
 
+def voice(v):
+    """The speech path of calls: names of the sound card's PCM and controls"""
+    fields(v, ("pcm", "output", "volume", "mic", "state"), "voice")
+    out, volume = v["output"], v["volume"]
+    reaches = tuple(k for k in ("earpiece", "speaker", "headset") if isinstance(out, dict) and k in out)
+    if not reaches:
+        raise Wrong("it reaches no output")
+    fields(out, ("control",) + reaches, "output")
+    fields(volume, ("control",) + reaches, "volume")
+    for w in [v["pcm"], v["mic"], v["state"], volume["control"]] + list(out.values()):
+        said(w, "voice")
+    for k in reaches:
+        s = volume[k]
+        if not isinstance(s, list) or len(s) < 2 or any(type(x) is not int for x in s) or s[0] < 0 or any(a >= b for a, b in zip(s, s[1:])):
+            raise Wrong("volume: expected %s [lowest, ..., highest]" % k)
+
+
 def read(conf):
     """({output: nodes}, [what is wrong]). conf: audio.json as an object; host_only names are `host_only <name>`"""
     out, bad = {}, []
@@ -131,6 +148,11 @@ def read(conf):
     for k, v in conf.items():
         if k == "_doc":
             continue
+        elif k == "voice":
+            try:
+                voice(v)
+            except Wrong as e:
+                bad.append("voice: %s" % e)
         elif k == "host_only" and isinstance(v, dict):
             for n, h in v.items():
                 take("host_only " + n, host, h)

@@ -84,6 +84,13 @@ pub fn input_devices() -> (String, String, String) {
     (touch, keys, power)
 }
 
+/// The phone's vibration motor for mship-inputd, if the VM has the slot mship.vibrator; else empty.
+pub fn vibrator(conf: &Value) -> String {
+    let slot = conf["slots"].as_object().is_some_and(|s| s.values().any(|x| x["contract"] == "mship.vibrator"));
+    let node = || env_or("MSHIP_VM_VIBRATOR", &mship_core::device::vibrator().map(|v| v.node).unwrap_or_default());
+    if slot { node() } else { String::new() }
+}
+
 /// crosvm's display for the panel.
 pub fn display_arg(p: &mship_core::device::Panel, hz: &str) -> String {
     format!("displays=[[mode=windowed[{},{}],dpi=[{dpi},{dpi}],refresh-rate={hz}]]", p.width, p.height, dpi = p.dpi)
@@ -115,15 +122,19 @@ fn buttons_config(name: &str) -> Value {
     })
 }
 
-/// crosvm's `--input`s for the panel's touchscreen and the phone's buttons, their descriptions written into the VM's
-/// directory. mship-inputd serves both sockets there.
-pub fn input_args(dir: &Path, p: &mship_core::device::Panel, buttons: &str) -> Res<[String; 2]> {
+/// crosvm's `--input`s for the panel's touchscreen, the phone's buttons and its vibration motor (if mship-inputd has it),
+/// their descriptions written into the VM's directory. mship-inputd serves the sockets there.
+pub fn input_args(dir: &Path, p: &mship_core::device::Panel, buttons: &str) -> Res<Vec<String>> {
     let arg = |sock: &str, file: &str, conf: Value| {
         let path = dir.join(file);
         std::fs::write(&path, conf.to_string()).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok::<_, String>(format!("--input=custom[path={},config-path={}]", dir.join(sock).display(), path.display()))
     };
-    Ok([arg("touch.sock", "touch.json", touch_config(p))?, arg("keys.sock", "buttons.json", buttons_config(buttons))?])
+    let mut args = vec![arg("touch.sock", "touch.json", touch_config(p))?, arg("keys.sock", "buttons.json", buttons_config(buttons))?];
+    if dir.join("vibrator.sock").exists() {
+        args.push(arg("vibrator.sock", "vibrator.json", mship_core::vibrator::config())?);
+    }
+    Ok(args)
 }
 
 /// The VM's camera slot (mship.camera): mship-camera's nodes for it, in camera order (the guest sees them as V4L2
@@ -233,6 +244,7 @@ pub fn audio_slot(vm: &Vm) -> Res<Vec<String>> {
     std::fs::create_dir_all(&home).map_err(err)?;
     std::fs::write(home.join(".asoundrc"), audio_asoundrc(&base)).map_err(err)?;
     std::fs::write(home.join("jacks"), "hp=0 mic=0\n").map_err(err)?;
+    let _ = std::fs::remove_file(home.join("controls")); // the call controls, set by the guest: not the last run's
     let sock = vm.dir.join("sound.sock");
     let _ = std::fs::remove_file(&sock);
     let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
@@ -272,6 +284,7 @@ pub fn audio_slot(vm: &Vm) -> Res<Vec<String>> {
         .env("HOME", &home).env("XDG_RUNTIME_DIR", &runtime)
         .env("MSHIP_SOUND_STREAMS", streams.join(","))
         .env("MSHIP_SOUND_JACKS", AUDIO_JACKS)
+        .env("MSHIP_SOUND_CONTROLS", "1")
         // the targets are per stream, in the ALSA configuration
         .env("PIPEWIRE_PROPS", format!("{{ node.dont-fallback=true node.dont-reconnect=true application.name=\"{title}\" }}"))
         .env("RUST_LOG", env_or("MSHIP_VM_SOUND_LOG", "warn"))
@@ -804,6 +817,21 @@ mod tests {
         let mut keys: Vec<u64> = b["events"][0]["supported_events"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).collect();
         keys.sort();
         assert_eq!((b["name"].as_str(), keys), (Some("mship-keys"), vec![114, 115, 116, 143]));
+    }
+
+    #[test]
+    fn the_vibrator_only_where_it_is() {
+        let d = std::env::temp_dir().join(format!("mship-launch-vibrator-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = mship_core::device::Panel { output: "DSI-1".into(), card: String::new(), width: 1080, height: 2160, refresh_hz: 60, dpi: 400, scale: 2.0 };
+        let without = input_args(&d, &p, KEYS_NAME).unwrap();
+        std::fs::write(d.join("vibrator.sock"), "").unwrap(); // mship-inputd has the motor
+        let with = input_args(&d, &p, KEYS_NAME).unwrap();
+        let conf: Value = serde_json::from_slice(&std::fs::read(d.join("vibrator.json")).unwrap()).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((without.len(), with.len()), (2, 3));
+        assert_eq!((conf["name"].as_str(), &conf["events"][0]["supported_events"]), (Some("mship-vibrator"), &json!({"SND_VIBRATE": 7})));
+        assert_eq!(vibrator(&json!({"slots": {}})), "");
     }
 
     #[test]

@@ -29,12 +29,13 @@ pub const AREAS: &[(&str, &str, &str)] = &[
     ("cameras", "Cameras", "camera-photo-symbolic"),
     ("sensors", "Sensors", "find-location-symbolic"),
     ("fingerprint", "Fingerprint", "auth-fingerprint-symbolic"),
+    ("vibrator", "Vibration", "phone-symbolic"),
     ("phone", "The phone's own screen and settings", "phone-symbolic"),
     ("layout", "The same system as on every phone", "drive-harddisk-symbolic"),
 ];
 
 /// device.json `hardware`: the keys a port can declare (docs/ports.md).
-pub const HARDWARE: &[&str] = &["audio", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint", "nfc", "alarm"];
+pub const HARDWARE: &[&str] = &["audio", "headset", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint", "nfc", "alarm", "vibrator"];
 
 #[derive(Clone, Copy)]
 pub enum Need {
@@ -215,7 +216,7 @@ pub const CHECKS: &[Check] = &[
     check("sound", "sound.pipewire", "The session's sound server", "No sound, in mothershipOS and in VMs.", Probe("PipeWire running for the user mship", probes::pipewire)).when(For::Slot("mship.audio")).hw("audio")
         .covers(&["/run/user", "loginctl", "runuser"]),
     check("sound", "sound.environment", "The screen's way to the sound server", "VMs started from the screen are silent.", File("/usr/lib/systemd/system/mship-sway.service.d/audio.conf")).when(For::Slot("mship.audio")).hw("audio"),
-    check("sound", "sound.tools", "Connecting VMs to the sound server", "VMs are silent.", Program("pw-loopback")).when(For::Slot("mship.audio")).hw("audio").covers(&["pw-dump", "pw-link", "pw-cli", "wpctl"]),
+    check("sound", "sound.tools", "Connecting VMs to the sound server", "VMs are silent.", Program("pw-loopback")).when(For::Slot("mship.audio")).hw("audio").covers(&["pw-dump", "pw-link", "pw-cli", "pw-cat", "wpctl"]),
     check("sound", "sound.group", "Permission to use sound", "VMs are silent.", Group("audio")).when(For::Slot("mship.audio")).hw("audio"),
     check("sound", "sound.dp", "Sound on the external display", "A Linux VM on the external display is silent.", Program("aplay")).when(For::Given(&["display-ext"])).soft().hw("display-ext").covers(&["amixer"]),
 
@@ -273,6 +274,9 @@ pub const CHECKS: &[Check] = &[
     check("fingerprint", "fingerprint.config", "The fingerprint reader's data", "The fingerprint reader can't be given to VMs.", File("/etc/mothership/fingerprint.json")).when(For::Slot("mship.fingerprint")).soft().hw("fingerprint").fix(PORT),
     check("fingerprint", "fingerprint.service", "The fingerprint service", "The fingerprint reader can't be given to VMs.", Unit("mship-fingerprint.service")).when(For::Slot("mship.fingerprint")).soft().hw("fingerprint").fix("journalctl -u mship-fingerprint")
         .covers(&["/dev/fpc_tee", "/var/lib/mothership/fingerprint"]),
+
+    // ------------------------------------------------ vibration
+    check("vibrator", "vibrator.motor", "The vibration motor", "VMs can't vibrate: calls and messages are only heard.", Probe("the vibration motor among the input devices", probes::vibrator)).when(For::Slot("mship.vibrator")).soft().hw("vibrator").fix(PORT),
 
     // ------------------------------------------------ the phone itself
     check("phone", "phone.shell", "mothershipOS's screen", "The screen stays empty.", Exec("/usr/local/bin/mship-shell", &[])),

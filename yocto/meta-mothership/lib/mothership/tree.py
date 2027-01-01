@@ -549,7 +549,7 @@ def camera_tuning(tree):
 
 # ---------------------------------------------------------------- the port's answers
 
-HARDWARE = ("audio", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint", "nfc", "alarm")
+HARDWARE = ("audio", "headset", "video", "battery", "usb", "display-ext", "wifi", "bluetooth", "cellular", "location", "cameras", "sensors", "fingerprint", "nfc", "alarm", "vibrator")
 DEVICE_KEYS = {"_doc", "panel", "home_key", "backlight", "data", "dp_audio", "modem", "hardware", "video", "wake"}
 PANEL_KEYS = {"refresh_hz": int, "dpi": int, "scale": (int, float), "top_inset": int}
 

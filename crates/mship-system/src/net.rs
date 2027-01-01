@@ -17,7 +17,8 @@ fn sysctl(key: &str, v: &str) -> Res<()> {
 }
 
 fn ipt(args: &[&str]) -> Res<()> {
-    run(IPT, args)
+    // other services change rules too: wait for the lock (seconds), or the rule is lost
+    run(IPT, &[&["-w", "5"], args].concat())
 }
 
 /// A chain of ours, empty, hooked into `hook` (`-I` first, `-A` last).

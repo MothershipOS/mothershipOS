@@ -101,14 +101,14 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     let hz = env_or("MSHIP_VM_REFRESH", &panel.refresh_hz.to_string());
 
     // input: touch + volume keys + power key, reach the VM only while lent
-    for f in ["touch.sock", "keys.sock", "input.ctl"] {
+    for f in ["touch.sock", "keys.sock", "vibrator.sock", "input.ctl"] {
         let _ = std::fs::remove_file(d.join(f));
     }
     let (touch, keys, pwr) = crate::input_devices();
     let log = log_file(d, "inputd")?;
-    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&vm.dir_str(), &touch, &keys, &pwr])
+    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&vm.dir_str(), &touch, &keys, &pwr, &crate::vibrator(&vm.conf)])
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
-    wait_for(&d.join("keys.sock"), 30);
+    wait_for(&d.join("input.ctl"), 30); // its last socket
 
     // the display goes to the panel through a DRM lease, never as a sway window
     let _ = std::fs::remove_file(d.join("display.sock"));
@@ -196,13 +196,12 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     // the VM's network cards: mobile data, ethernet, Wi-Fi, native Wi-Fi (blank until their handles are attached)
     args.extend(crate::net_args(vm)?);
     let displays = crate::display_arg(&panel, &hz);
-    let [touch_arg, keys_arg] = crate::input_args(d, &panel, crate::KEYS_NAME)?;
+    args.extend(crate::input_args(d, &panel, crate::KEYS_NAME)?);
     args.extend([
         "--wayland-sock".into(), format!("{ds}/display.sock"),
         // drm = the msm native context (Mesa); cross-domain = gralloc: the guest's minigbm asks the host to allocate, our
         // crosvm allocates with minigbm's msm backend and returns the exact layout + modifier
         "--gpu".into(), format!("backend=virglrenderer,context-types=drm:cross-domain,egl=true,gles=true{},{displays}", env_or("MSHIP_VM_GPU_EXTRA", "")),
-        touch_arg, keys_arg,
         kernel.to_string_lossy().into(),
     ]);
     let mut cmd = Command::new(CROSVM);

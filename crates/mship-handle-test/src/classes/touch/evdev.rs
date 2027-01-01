@@ -25,12 +25,14 @@ pub const POS_Y: u16 = 0x36;
 pub const TOOL: u16 = 0x37;
 pub const TRACKING: u16 = 0x39;
 pub const PALM: i32 = 2;
+pub const EV_FF: u16 = 0x15;
+pub const FF_RUMBLE: u16 = 0x50;
 
 /// struct input_event on 64-bit: timeval (16), type, code, value
 const EV_SIZE: usize = 24;
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
-fn ioc(dir: u64, ty: u8, nr: u64, size: usize) -> libc::c_ulong {
+pub fn ioc(dir: u64, ty: u8, nr: u64, size: usize) -> libc::c_ulong {
     (dir << 30 | (size as u64) << 16 | (ty as u64) << 8 | nr) as libc::c_ulong
 }
 
@@ -125,15 +127,34 @@ pub struct Virtual {
 impl Virtual {
     /// `abs`: (code, maximum); every minimum is 0. `direct`: a touchscreen.
     pub fn new(name: &str, keys: &[u16], abs: &[(u16, i32)], direct: bool) -> Result<Self, String> {
+        Self::with(name, keys, abs, direct, false)
+    }
+
+    /// A vibration motor: FF_RUMBLE and nothing else. Its owner has to answer the uploads (`file`).
+    pub fn motor(name: &str) -> Result<Self, String> {
+        Self::with(name, &[], &[], false, true)
+    }
+
+    pub fn file(&self) -> &File {
+        &self.f
+    }
+
+    fn with(name: &str, keys: &[u16], abs: &[(u16, i32)], direct: bool, motor: bool) -> Result<Self, String> {
         let mut f = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open("/dev/uinput").map_err(|e| format!("/dev/uinput: {e}"))?;
         let fd = f.as_raw_fd();
         let set = |nr: u64, v: u16| match unsafe { libc::ioctl(fd, ioc(1, b'U', nr, 4) as _, v as libc::c_int) } {
             0.. => Ok(()),
             _ => Err(os("uinput set bit")),
         };
-        set(100, EV_KEY)?;
+        if !keys.is_empty() {
+            set(100, EV_KEY)?;
+        }
         for k in keys {
             set(101, *k)?;
+        }
+        if motor {
+            set(100, EV_FF)?;
+            set(107, FF_RUMBLE)?;
         }
         if !abs.is_empty() {
             set(100, EV_ABS)?;
@@ -146,6 +167,7 @@ impl Virtual {
         let n = name.len().min(79);
         d[..n].copy_from_slice(&name.as_bytes()[..n]);
         d[80..82].copy_from_slice(&6u16.to_ne_bytes()); // BUS_VIRTUAL
+        d[88..92].copy_from_slice(&(if motor { 16u32 } else { 0 }).to_ne_bytes()); // effects at once
         for (code, max) in abs {
             set(103, *code)?;
             let at = 92 + *code as usize * 4;

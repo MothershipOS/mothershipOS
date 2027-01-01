@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 pub const AF_QIPCRTR: i32 = 42;
@@ -185,6 +186,41 @@ impl QmiMsg {
     }
 }
 
+/// Requests in a row that nobody answered, and after how many no more are sent (0: always send).
+#[derive(Default)]
+pub struct Patience {
+    silent: AtomicU32,
+    limit: AtomicU32,
+}
+
+/// This process's, for every client in it: a modem that died answers none of its services, and each request to it would
+/// wait out its whole timeout. Without a limit (the default) it only counts.
+pub static PATIENCE: Patience = Patience::new();
+
+impl Patience {
+    pub const fn new() -> Self {
+        Self { silent: AtomicU32::new(0), limit: AtomicU32::new(0) }
+    }
+
+    pub fn limit(&self, n: u32) {
+        self.limit.store(n, Ordering::Relaxed);
+    }
+
+    pub fn answered(&self) {
+        self.silent.store(0, Ordering::Relaxed);
+    }
+
+    pub fn unanswered(&self) {
+        self.silent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Too many went unanswered: requests fail at once until something answers.
+    pub fn over(&self) -> bool {
+        let n = self.limit.load(Ordering::Relaxed);
+        n > 0 && self.silent.load(Ordering::Relaxed) >= n
+    }
+}
+
 /// A client of one QMI service (its own socket).
 pub struct QmiClient {
     sock: Qrtr,
@@ -207,6 +243,9 @@ impl QmiClient {
 
     /// A request and its response. Err: the transport failed, no answer in `timeout`, or the QMI error.
     pub fn request(&mut self, msg: u16, tlvs: &[Vec<u8>], timeout: Duration) -> Result<QmiMsg, String> {
+        if PATIENCE.over() {
+            return Err(format!("qmi {:#x}/{msg:#06x}: not sent, the modem doesn't answer", self.service));
+        }
         self.txn = self.txn.wrapping_add(1).max(1);
         let txn = self.txn;
         self.sock.send_to(self.node, self.port, &qmi_encode(QMI_REQUEST, txn, msg, tlvs))
@@ -215,6 +254,7 @@ impl QmiClient {
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                PATIENCE.unanswered();
                 return Err(format!("qmi {:#x}/{msg:#06x}: no response", self.service));
             }
             if crate::poll(&[self.fd()], Some(left)).is_empty() {
@@ -225,6 +265,7 @@ impl QmiClient {
                     continue;
                 }
                 let Some(m) = QmiMsg::decode(&data) else { continue };
+                PATIENCE.answered();
                 if m.kind == QMI_RESPONSE && m.txn == txn && m.msg == msg {
                     return m.result().map(|_| m.clone()).map_err(|e| format!("qmi {:#x}/{msg:#06x}: error {e:#x}", self.service));
                 }
@@ -290,6 +331,26 @@ mod tests {
         let err = QmiMsg::decode(&qmi_encode(QMI_RESPONSE, 1, 0x20, &[tlv(2, &[1, 0, 0x1a, 0])])).unwrap();
         assert_eq!(err.result(), Err(0x1a));
         assert!(QmiMsg::decode(&b[..b.len() - 1]).is_none()); // truncated
+    }
+
+    #[test]
+    fn patience_ends_only_with_a_limit_and_answers_in_none() {
+        let p = Patience::new();
+        (0..9).for_each(|_| p.unanswered());
+        assert!(!p.over()); // no limit: other services keep asking
+        let p = Patience::new();
+        p.limit(3);
+        p.unanswered();
+        p.unanswered();
+        assert!(!p.over());
+        p.answered();
+        p.unanswered();
+        p.unanswered();
+        assert!(!p.over());
+        p.unanswered();
+        assert!(p.over());
+        p.answered();
+        assert!(!p.over());
     }
 
     #[test]

@@ -55,6 +55,8 @@ const RECOVER: &str = "/run/mothership/handover.recover";
 const WATCH: Duration = Duration::from_secs(2);
 /// a guest without a driver connection this long after a group was lent has none (Android takes under 30 s to start)
 const NO_DRIVER: Duration = Duration::from_secs(60);
+/// how often a service is asked whose guest lost its driver, while nobody looks: until it is back
+const SLOW: Duration = Duration::from_secs(30);
 
 fn conf(d: &Path) -> serde_json::Value {
     load_value(d.join("vm.json")).unwrap_or_default()
@@ -80,7 +82,7 @@ fn request(path: &str, cmd: &str) -> std::result::Result<String, String> {
 }
 
 /// The VM's input bridge (mship-vm-inputd): `<vm dir>/input.ctl`.
-fn ctl(d: &str, msg: &str) -> bool {
+pub fn ctl(d: &str, msg: &str) -> bool {
     let path = Path::new(d).join("input.ctl");
     path.exists() && UnixDatagram::unbound().is_ok_and(|s| s.send_to(msg.as_bytes(), &path).is_ok())
 }
@@ -119,8 +121,15 @@ struct Inner {
     /// a lend that failed: group -> (VM name, why); until it succeeds, or the VM stops
     refused: BTreeMap<String, (String, String)>,
     lent_at: BTreeMap<String, Instant>,
+    /// (group, VM dir) whose driver was connected since the VM started
+    had: BTreeSet<(String, String)>,
+    /// groups whose driver was connected and isn't any more, while the VM was awake, since then
+    lost: BTreeMap<String, Instant>,
     /// groups whose service went away while a VM (dir) had them: they go back to it with the service
     away: BTreeMap<String, String>,
+    /// groups taken back by hand from the running VM (dir) they are assigned to: nothing lends them to it by itself
+    /// until they are given again, assigned anew, or it stops
+    kept: BTreeMap<String, String>,
     /// the VMs (dirs) whose guest is up: groups that need its driver may go to them
     up: BTreeSet<String>,
     /// what the service of a lent group said last
@@ -137,8 +146,11 @@ struct Env {
     ask: Box<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>,
     /// what is wrong with the brightness of the VM that has the display (brightness.rs)
     light: Light,
+    /// the VM (by name) sleeps
+    asleep: Asleep,
 }
 
+type Asleep = Box<dyn Fn(&str) -> bool + Send + Sync>;
 type Light = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// How far a group without a service got: what the VM's presenter and input bridge saw.
@@ -164,8 +176,8 @@ fn seen(d: &Path, group: &str, light: &Light) -> Report {
 }
 
 impl Env {
-    fn phone(light: Light) -> Self {
-        Self { vms: vm::VMS.into(), assoc: ASSOC.into(), recover: RECOVER.into(), running: vm::running, ask: Box::new(request), light }
+    fn phone(light: Light, asleep: Asleep) -> Self {
+        Self { vms: vm::VMS.into(), assoc: ASSOC.into(), recover: RECOVER.into(), running: vm::running, ask: Box::new(request), light, asleep }
     }
 }
 
@@ -184,8 +196,8 @@ fn holder(i: &Inner, item: &str) -> String {
 }
 
 impl Handover {
-    pub fn new(reg: Arc<Registry>, light: impl Fn(&str) -> Option<String> + Send + Sync + 'static, publish: impl Fn(HandoverState) + Send + Sync + 'static) -> Self {
-        Self::with(Env::phone(Box::new(light)), reg, publish)
+    pub fn new(reg: Arc<Registry>, light: impl Fn(&str) -> Option<String> + Send + Sync + 'static, asleep: impl Fn(&str) -> bool + Send + Sync + 'static, publish: impl Fn(HandoverState) + Send + Sync + 'static) -> Self {
+        Self::with(Env::phone(Box::new(light), Box::new(asleep)), reg, publish)
     }
 
     fn with(env: Env, reg: Arc<Registry>, publish: impl Fn(HandoverState) + Send + Sync + 'static) -> Self {
@@ -197,7 +209,9 @@ impl Handover {
                 }
             }
         }
-        let inner = Inner { st, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), away: BTreeMap::new(), up: BTreeSet::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
+        let mut kept: BTreeMap<String, String> = load_value(env.recover.with_extension("kept")).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        kept.retain(|_, d| (env.running)(Path::new(d)));
+        let inner = Inner { st, kept, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), had: BTreeSet::new(), lost: BTreeMap::new(), away: BTreeMap::new(), up: BTreeSet::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
         Self { inner: Mutex::new(inner), looked: Default::default(), reg, publish: Box::new(publish), env }
     }
 
@@ -220,7 +234,7 @@ impl Handover {
     /// The registry changed or device services (re)started: hardware is hot-plugged. A group a running VM has stays with
     /// it, assigned or given by name, and is lent to it again when its service restarted (the new process doesn't know it
     /// was lent). One nobody has goes to the VM that had it when its service went away, else to the running VM it is
-    /// assigned to, if it may be lent now (screen groups only to the shown VM).
+    /// assigned to, if it may be lent now (screen groups only to the shown VM) and wasn't taken back from it by hand.
     pub fn handles_changed(&self, started: &[String]) {
         let mut i = self.inner.lock().unwrap();
         let all = self.all();
@@ -243,6 +257,8 @@ impl Handover {
             let has = holder(&i, &g);
             if has != "host" && runs(&has) {
                 if self.reg.services(&g).iter().any(|s| started.contains(s)) {
+                    i.lent_at.insert(g.clone(), Instant::now()); // whether the guest finds the new process is seen anew
+                    i.reports.remove(&g);
                     lend.entry(has).or_default().push(g);
                 }
                 continue;
@@ -251,8 +267,11 @@ impl Handover {
                 Some(d) => d,
                 None if owner == "host" => continue,
                 None => {
-                    let d = self.env.vms.join(&owner);
-                    d.canonicalize().unwrap_or(d).to_string_lossy().into_owned()
+                    let d = self.dir(&owner);
+                    if i.kept.get(&g) == Some(&d) {
+                        continue;
+                    }
+                    d
                 }
             };
             let Some(group) = self.reg.group(&g) else { continue };
@@ -266,6 +285,12 @@ impl Handover {
             self.give_locked(&mut i, Path::new(&d), Some(groups));
         }
         self.done(&mut i);
+    }
+
+    /// A VM's canonical directory.
+    fn dir(&self, vm: &str) -> String {
+        let d = self.env.vms.join(vm);
+        d.canonicalize().unwrap_or(d).to_string_lossy().into_owned()
     }
 
     fn assoc_save(&self, new: &BTreeMap<String, String>) -> Result<()> {
@@ -317,14 +342,18 @@ impl Handover {
             } else {
                 Report::new(Progress::Assigned, "")
             };
-            if report.why.is_empty() && report.state != Progress::Working {
+            let text = std::mem::take(&mut report.lost);
+            let trouble = held != "host" && i.lost.get(g).is_some_and(|t| t.elapsed() >= NO_DRIVER);
+            if trouble {
+                report.why = text;
+            } else if report.why.is_empty() && report.state != Progress::Working {
                 if let Ok(Some(warning)) = fit {
                     report.why = warning;
                 } else if report.state == Progress::Lent && i.lent_at.get(g).is_some_and(|t| t.elapsed() > NO_DRIVER) {
                     report.why = format!("nothing in the VM has connected to it in {} s", NO_DRIVER.as_secs());
                 }
             }
-            out.insert(g.clone(), GroupState { vm, report });
+            out.insert(g.clone(), GroupState { vm, report, trouble });
         }
         out
     }
@@ -352,30 +381,72 @@ impl Handover {
                 Some((g, d, r))
             })
             .collect();
+        // (asked before the lock: the answer comes from who may be waiting for it)
+        let answers: Vec<_> = answers.into_iter().map(|(g, d, r)| { let a = (self.env.asleep)(&base(&d)); (g, d, r, a) }).collect();
         let mut i = self.inner.lock().unwrap();
-        for (g, d, r) in answers {
-            if holder(&i, &g) == d {
-                i.reports.insert(g, r);
+        for (g, d, r, asleep) in answers {
+            if holder(&i, &g) != d {
+                continue;
             }
+            let had = (g.clone(), d);
+            if r.state >= Progress::Ready {
+                i.had.insert(had.clone());
+            }
+            if !r.lost.is_empty() && i.had.contains(&had) && !asleep {
+                if !i.lost.contains_key(&g) {
+                    i.lost.insert(g.clone(), Instant::now());
+                }
+            } else if i.lost.remove(&g).is_some_and(|t| t.elapsed() >= NO_DRIVER) && r.state >= Progress::Ready {
+                println!("handover: {g} is connected again in {}", base(&had.1));
+            }
+            i.reports.insert(g, r);
         }
         let now = self.states(&i);
         if now != i.published {
+            for (g, s) in now.iter().filter(|(g, s)| s.trouble && !i.published.get(*g).is_some_and(|p| p.trouble)) {
+                println!("handover: {g} in {}: {}", s.vm, s.report.why);
+            }
             self.published(&mut i, now);
         }
     }
 
-    /// Asked while someone may look at the states, and while a group lent just now can still come up.
+    /// Is a guest without its driver, by a service that has something to say about it (`Report::lost`)? Asked about then though
+    /// nobody looks: until it connects, which may take long after a start, and again when it is lost. Not while the VM sleeps:
+    /// nobody uses it, and its time doesn't count. The service answers from what it knows, so no VM is woken for it; and the
+    /// thread's wait neither counts as a reason to stay awake (power.rs) nor ends a suspend.
+    fn misses(&self) -> bool {
+        let held: Vec<(String, String)> = self.inner.lock().unwrap().st.iter().filter(|(_, d)| *d != "host").map(|(g, d)| (g.clone(), d.clone())).collect();
+        let awake: BTreeSet<(String, String)> = held.into_iter().filter(|(_, d)| !(self.env.asleep)(&base(d))).collect();
+        let mut i = self.inner.lock().unwrap();
+        let there = |i: &Inner, g: &String| i.st.get(g).is_some_and(|d| awake.contains(&(g.clone(), d.clone())));
+        let over: Vec<String> = i.lost.keys().filter(|g| !there(&i, g)).cloned().collect();
+        for g in over {
+            i.lost.remove(&g);
+        }
+        i.reports.iter().any(|(g, r)| !r.lost.is_empty() && there(&i, g))
+    }
+
+    /// When to ask next, if at all: soon while someone may look at the states, and while a group lent just now can still come
+    /// up; now and then while a guest misses a driver.
+    fn every(&self, looked: bool) -> Option<Duration> {
+        let misses = self.misses();
+        if looked || self.inner.lock().unwrap().lent_at.values().any(|t| t.elapsed() < NO_DRIVER + WATCH) {
+            return Some(WATCH);
+        }
+        misses.then_some(SLOW)
+    }
+
     pub fn watch(self: Arc<Self>) {
         std::thread::Builder::new().name("handle-states".into()).spawn(move || loop {
             self.look();
-            std::thread::sleep(WATCH);
+            let asked = Instant::now();
             loop {
                 let looked = self.looked.0.lock().unwrap();
-                let soon = |i: &Inner| i.lent_at.values().any(|t| t.elapsed() < NO_DRIVER + WATCH);
-                if *looked || soon(&self.inner.lock().unwrap()) {
-                    break;
+                match self.every(*looked).map(|t| t.saturating_sub(asked.elapsed())) {
+                    Some(Duration::ZERO) => break,
+                    Some(left) => drop(self.looked.1.wait_timeout(looked, left)),
+                    None => drop(self.looked.1.wait(looked)),
                 }
-                drop(self.looked.1.wait(looked));
             }
         }).unwrap();
     }
@@ -404,10 +475,12 @@ impl Handover {
         i.changed_at = Some(Instant::now());
         write_display_held(&i.st);
         // survives a mothershipd restart while VMs hold hardware
-        let tmp = self.env.recover.with_extension("tmp");
-        if std::fs::write(&tmp, serde_json::to_string(&i.st).unwrap()).is_ok() {
-            let _ = mship_host::util::set_mode(&tmp, 0o600);
-            let _ = std::fs::rename(&tmp, &self.env.recover);
+        for (path, what) in [(self.env.recover.clone(), &i.st), (self.env.recover.with_extension("kept"), &i.kept)] {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_string(what).unwrap()).is_ok() {
+                let _ = mship_host::util::set_mode(&tmp, 0o600);
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
         let states = self.states(i);
         self.published(i, states);
@@ -471,6 +544,7 @@ impl Handover {
             i.st.insert(item.to_string(), "host".into());
             i.reports.remove(*item);
             i.lent_at.remove(*item);
+            i.lost.remove(*item);
         }
         if items.contains(&"display") {
             Self::show_host((prev != "host").then_some(prev.as_str()));
@@ -548,6 +622,7 @@ impl Handover {
                         i.reports.remove(&item);
                     }
                     i.refused.remove(&item);
+                    i.kept.remove(&item);
                     i.st.insert(item.clone(), d.clone());
                     if self.reg.group(&item).is_some_and(|g| g.needs_guest) {
                         i.up.insert(d.clone()); // asked for: it goes to this VM again if its service restarts
@@ -580,14 +655,15 @@ impl Handover {
         i.st.clone()
     }
 
-    /// What is assigned to the VM and may go to it now, by how far its launcher says it is.
+    /// What is assigned to the VM and may go to it now, by how far its launcher says it is (not what was taken back
+    /// from it by hand meanwhile).
     pub fn give_when(&self, d: &Path, when: Option<When>) -> BTreeMap<String, String> {
         let mut i = self.inner.lock().unwrap();
         let dir = d.canonicalize().unwrap_or_else(|_| d.to_path_buf()).to_string_lossy().into_owned();
         let items = match when {
             None | Some(When::Other) => None,
             Some(w) => Some(self.assoc().into_iter().filter(|(g, owner)| {
-                *owner == base(&dir) && holder(&i, g) != dir
+                *owner == base(&dir) && holder(&i, g) != dir && i.kept.get(g) != Some(&dir)
                     && (w == When::Shown || self.reg.group(g).is_some_and(|g| g.lend == Lend::WhileRunning && !g.needs_guest))
             }).map(|(g, _)| g).collect::<Vec<_>>()),
         };
@@ -644,6 +720,7 @@ impl Handover {
             }
             return refuse(&why);
         }
+        i.kept.remove(item);
         Ok(self.done(&mut i))
     }
 
@@ -653,10 +730,13 @@ impl Handover {
         let mut i = self.inner.lock().unwrap();
         i.refused.retain(|_, (v, _)| *v != base(&d)); // its next start tries again
         i.up.remove(&d);
+        i.had.retain(|(_, v)| *v != d); // its next start is another one
         i.away.retain(|_, o| *o != d);
+        let kept = i.kept.len();
+        i.kept.retain(|_, o| *o != d);
         let held: Vec<String> = i.st.iter().filter(|(_, o)| **o == d).map(|(k, _)| k.clone()).collect();
         if held.is_empty() {
-            return i.st.clone();
+            return if i.kept.len() != kept { self.done(&mut i) } else { i.st.clone() };
         }
         let held: Vec<&str> = held.iter().map(String::as_str).collect();
         self.take_locked(&mut i, &held)
@@ -697,13 +777,20 @@ impl Handover {
         self.take(&screen.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
-    /// Everything (or the named groups) back to mothershipOS.
+    /// Everything (or the named groups) back to mothershipOS, by hand: it stays there ([`Inner::kept`]).
     pub fn take_named(&self, items: &[String]) -> BTreeMap<String, String> {
-        let all = self.all();
-        // also what a VM would get back when its service returns
-        self.inner.lock().unwrap().away.retain(|g, _| !items.is_empty() && !items.contains(g));
-        let items: Vec<&str> = all.iter().map(String::as_str).filter(|g| items.is_empty() || items.iter().any(|x| x == g)).collect();
-        self.take(&items)
+        let asked = |g: &String| items.is_empty() || items.contains(g);
+        let mut i = self.inner.lock().unwrap();
+        // also what a VM would get when its service returns
+        i.away.retain(|g, _| !asked(g));
+        for (g, owner) in self.assoc_file().into_iter().filter(|(g, o)| o != "host" && asked(g)) {
+            let d = self.dir(&owner);
+            if (self.env.running)(Path::new(&d)) {
+                i.kept.insert(g, d);
+            }
+        }
+        let all: Vec<String> = self.all().into_iter().filter(asked).collect();
+        self.take_locked(&mut i, &all.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// The power key: pause/resume the VM's touch while the panel is off.
@@ -732,7 +819,9 @@ impl Handover {
     pub fn tick(&self) {
         let mut i = self.inner.lock().unwrap();
         i.up.retain(|d| (self.env.running)(Path::new(d)));
+        i.had.retain(|(_, d)| (self.env.running)(Path::new(d)));
         i.away.retain(|_, d| (self.env.running)(Path::new(d)));
+        i.kept.retain(|_, d| (self.env.running)(Path::new(d)));
         let running_groups: Vec<String> = self.reg.groups().into_iter().filter(|g| g.lend == Lend::WhileRunning).map(|g| g.name).collect();
         let gone: Vec<&str> = running_groups
             .iter()
@@ -795,6 +884,7 @@ mod lending_tests {
             vms: dir.join("vms"), assoc: dir.join("config/hardware.json"), recover: dir.join("recover"), running: |_| true,
             ask: Box::new(move |_, cmd| Ok(s.lock().unwrap()[cmd.split(' ').next().unwrap()].clone())),
             light: Box::new(|_| None),
+            asleep: Box::new(|_| false),
         };
         (Handover::with(env, Arc::new(reg), |_| {}), says, dir)
     }
@@ -1000,6 +1090,59 @@ mod lending_tests {
     }
 
     #[test]
+    fn what_was_taken_by_hand_stays_until_it_is_asked_for() {
+        let (h, asked, _, dir) = starting("kept");
+        let vm = dir.join("vms/vm");
+        std::fs::write(dir.join("config/hardware.json"), json!({"wifi-2g": "vm", "location": "vm", "cameras": "vm"}).to_string()).unwrap();
+        let start = || h.give_when(&vm, Some(When::Running));
+        let taken = |h: &Handover| {
+            h.take_named(&["wifi-2g".into()]);
+            attaches(&asked);
+        };
+        let changed = |h: &Handover| {
+            h.handles_changed(&[]);
+            h.handles_changed(&["test".into()]);
+            held(h)
+        };
+        const ALL: [&str; 3] = ["cameras", "location", "wifi-2g"];
+        start();
+        taken(&h);
+        assert_eq!(changed(&h), ["cameras", "location"], "a handle change must not lend it again");
+        assert_eq!(attaches(&asked), ["camera", "gnss"]);
+        // nor does its first frame, or its own service that goes away and returns
+        h.give_when(&vm, Some(When::Shown));
+        let all = h.reg.list().handles.into_iter().map(|i| i.handle).collect::<Vec<_>>();
+        h.reg.set(vec![]);
+        h.handles_changed(&[]);
+        h.reg.set(all);
+        assert_eq!(changed(&h), ["cameras", "location"], "what it had comes back, what was taken doesn't");
+        // a restarted mothershipd knows it
+        let Handover { looked, reg, publish, env, .. } = h;
+        let h = Handover { looked, ..Handover::with(env, reg, publish) };
+        assert_eq!(changed(&h), ["cameras", "location"]);
+        // given again
+        h.give_named(&vm, vec!["wifi-2g".into()]).unwrap();
+        assert_eq!(changed(&h), ALL);
+        // assigned again, or everything asked for (Show)
+        taken(&h);
+        h.assign("wifi-2g", "vm").unwrap();
+        assert_eq!(changed(&h), ALL);
+        taken(&h);
+        h.give(&vm, None);
+        assert_eq!(changed(&h), ALL);
+        // the VM stops: its next start gets everything, also when everything had been taken
+        h.take_named(&[]);
+        assert!(changed(&h).is_empty());
+        h.release(&vm);
+        h.give_when(&vm, Some(When::Running));
+        assert_eq!(held(&h), ALL);
+        // mothershipd's own taking (the screen, a VM's stop) keeps nothing back
+        h.take(&["wifi-2g"]);
+        assert_eq!(changed(&h), ALL);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_state_is_what_the_service_saw() {
         let (h, says, dir) = phone("state");
         h.assign("wifi-2g", "old").unwrap(); // no slot: warned about, lent
@@ -1017,6 +1160,134 @@ mod lending_tests {
             assert_eq!(st[g].report.state, Progress::Refused, "{g}");
             assert!(!st[g].report.why.is_empty());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// wifi-2g of `new`, whose service says that the guest's driver is connected or not.
+    fn lent(name: &str) -> (Handover, impl Fn(bool), impl Fn(bool), Arc<Mutex<usize>>, PathBuf) {
+        let (h, says, dir) = phone(name);
+        let (asleep, asked) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(0)));
+        let (a, n, s) = (asleep.clone(), asked.clone(), says.clone());
+        let env = Env {
+            asleep: Box::new(move |_| *a.lock().unwrap()),
+            ask: Box::new(move |_, cmd| {
+                let what = cmd.split(' ').next().unwrap();
+                *n.lock().unwrap() += (what == "state") as usize;
+                Ok(s.lock().unwrap()[what].clone())
+            }),
+            ..h.env
+        };
+        let h = Handover { inner: h.inner, looked: h.looked, reg: h.reg, publish: h.publish, env };
+        let there = move |on: bool| {
+            let r = if on { Report::new(Progress::Ready, "") } else { Report::new(Progress::Lent, "").lost("it is gone") };
+            says.lock().unwrap().insert("state", r.reply());
+        };
+        (h, there, move |on| *asleep.lock().unwrap() = on, asked, dir)
+    }
+
+    /// So much time passes.
+    fn later(h: &Handover, t: Duration) {
+        let mut i = h.inner.lock().unwrap();
+        i.lost.values_mut().for_each(|x| *x = x.checked_sub(t).unwrap());
+        i.lent_at.values_mut().for_each(|x| *x = x.checked_sub(t).unwrap());
+    }
+
+    fn trouble(h: &Handover) -> Option<String> {
+        h.look();
+        let s = h.state().states["wifi-2g"].clone();
+        assert!(s.report.lost.is_empty(), "only for mothershipd");
+        s.trouble.then_some(s.report.why)
+    }
+
+    #[test]
+    fn a_driver_that_went_away_is_told() {
+        let (h, there, _, _, dir) = lent("lost");
+        // never connected: a guest that starts, or has no driver
+        there(false);
+        h.assign("wifi-2g", "new").unwrap();
+        h.look();
+        later(&h, NO_DRIVER * 10);
+        assert_eq!(trouble(&h), None);
+        assert!(h.state().states["wifi-2g"].report.why.starts_with("nothing in the VM has connected"));
+        assert_eq!(h.every(false), Some(SLOW), "it may still come, with nobody looking");
+        // connected: nobody asks any more
+        there(true);
+        assert_eq!((trouble(&h), h.every(false)), (None, None));
+        // its service restarts: watched again, and told after a minute
+        there(false);
+        h.handles_changed(&["test".into()]);
+        assert_eq!(h.every(false), Some(WATCH));
+        assert_eq!(trouble(&h), None);
+        later(&h, NO_DRIVER - Duration::from_secs(1));
+        assert_eq!(trouble(&h), None);
+        later(&h, Duration::from_secs(5));
+        assert_eq!(trouble(&h).as_deref(), Some("it is gone"));
+        assert_eq!(h.every(false), Some(SLOW));
+        assert_eq!(h.every(true), Some(WATCH));
+        // over by itself
+        there(true);
+        assert_eq!((trouble(&h), h.every(false)), (None, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_driver_ends_with_the_loan_and_the_vm() {
+        let (h, there, _, _, dir) = lent("ends");
+        let gone = || {
+            there(true);
+            h.give_named(&dir.join("vms/new"), vec!["wifi-2g".into()]).unwrap();
+            h.look();
+            there(false);
+            h.look();
+            later(&h, NO_DRIVER * 2);
+            assert!(trouble(&h).is_some());
+        };
+        h.assign("wifi-2g", "new").unwrap();
+        gone();
+        h.take_named(&["wifi-2g".into()]);
+        assert_eq!((trouble(&h), h.every(false)), (None, None));
+        gone();
+        h.release(&dir.join("vms/new"));
+        h.give_named(&dir.join("vms/new"), vec!["wifi-2g".into()]).unwrap();
+        h.look();
+        later(&h, NO_DRIVER * 2);
+        assert_eq!((trouble(&h), h.every(false)), (None, Some(SLOW)), "its next start: it boots");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sleeping_vm_is_left_alone() {
+        let (h, there, sleeps, asked, dir) = lent("sleeps");
+        there(true);
+        h.assign("wifi-2g", "new").unwrap();
+        h.look();
+        there(false);
+        h.look();
+        later(&h, NO_DRIVER * 2);
+        assert_eq!(h.every(false), Some(SLOW));
+        sleeps(true);
+        assert_eq!(h.every(false), None, "no timer while it sleeps");
+        // somebody looks at it meanwhile: its time still doesn't count
+        h.look();
+        later(&h, NO_DRIVER * 2);
+        assert_eq!(trouble(&h), None);
+        // the thread itself: it asks at once, and then no more until the VM is awake
+        let h = Arc::new(h);
+        h.clone().watch();
+        std::thread::sleep(Duration::from_millis(300));
+        let n = *asked.lock().unwrap();
+        for _ in 0..5 {
+            h.looked_at(false); // every policy pass
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*asked.lock().unwrap(), n);
+        // awake again: its minute starts anew
+        sleeps(false);
+        assert_eq!(trouble(&h), None);
+        later(&h, NO_DRIVER);
+        assert!(trouble(&h).is_some());
+        sleeps(true); // the thread stays without a timer
+        h.looked_at(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

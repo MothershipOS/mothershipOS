@@ -70,6 +70,13 @@ class Protection(unittest.TestCase):
     def found(self):
         return P.mistakes(self.top, "p")
 
+    def test_a_speech_path(self):
+        good = {"pcm": "P", "output": {"control": "O", "earpiece": "L"}, "volume": {"control": "V", "earpiece": [11, 15, 20]}, "mic": "M", "state": "S"}
+        self.assertEqual(P.read({"voice": good}), ({}, []))
+        for change in ({"pcm": "TODO"}, {"output": {"control": "O"}}, {"volume": {"control": "V", "earpiece": [20, 11]}}, {"volume": {"control": "V", "earpiece": [20]}}, {"volume": {"control": "V", "earpiece": [-1, 3]}},
+                       {"volume": {"control": "V"}}, {"volume": {"control": "V", "earpiece": [1, 2], "speaker": [1, 2]}}, {"more": 1}, {"mic": None}):
+            self.assertEqual(len(P.read({"voice": dict(good, **change)})[1]), 1, change)
+
     def test_a_phone_that_forgets_something(self):
         """The same cases as crates/mship-core/src/protection.rs"""
         self.assertEqual(P.read(CASES["good"])[1], [])

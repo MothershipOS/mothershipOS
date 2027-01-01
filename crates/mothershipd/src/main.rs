@@ -108,7 +108,8 @@ impl Daemon {
         let (b, light) = (brightness.clone(), brightness.clone());
         let p = power.clone();
         let shown: Arc<Mutex<String>> = Arc::default();
-        let handover = Arc::new(handover::Handover::new(handles.clone(), move |vm| light.trouble(vm), move |st| {
+        let naps = power.clone();
+        let handover = Arc::new(handover::Handover::new(handles.clone(), move |vm| light.trouble(vm), move |vm| naps.is_asleep(vm), move |st| {
             b.follow(&st.holders); // the panel's brightness follows the display
             let holder = st.holders.get("display").map_or("host", String::as_str);
             gesture::follow(holder);

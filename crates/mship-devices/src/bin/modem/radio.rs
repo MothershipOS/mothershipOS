@@ -27,14 +27,14 @@ const TECHS: &str = "+CTEC: 0,1,5,6";
 const DEFAULT_PREFERRED: u32 = 0x63;
 
 /// A context the VM defined (`AT+CGDCONT=`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Context {
     pub pdp: String,
     pub apn: String,
 }
 
 /// An active context's session, as the VM sees it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Active {
     /// "a.b.c.d/len"
     pub address: String,
@@ -104,13 +104,15 @@ pub struct Radio {
     retell: bool,
     /// it has just connected (see RESTARTED)
     connected: bool,
+    /// the cell broadcasts it chose (`AT+CSCB=`)
+    broadcasts: Option<String>,
     /// contexts it defined anew for another APN: it ended the call there without a word
     redefined: BTreeSet<u8>,
 }
 
 impl Default for Radio {
     fn default() -> Self {
-        Self { creg: 0, cgreg: 0, cereg: 0, preferred: DEFAULT_PREFERRED, contexts: BTreeMap::new(), defined: None, told: None, hal: false, retell: false, connected: false, redefined: BTreeSet::new() }
+        Self { creg: 0, cgreg: 0, cereg: 0, preferred: DEFAULT_PREFERRED, contexts: BTreeMap::new(), defined: None, told: None, hal: false, retell: false, connected: false, broadcasts: None, redefined: BTreeSet::new() }
     }
 }
 
@@ -272,6 +274,20 @@ impl Radio {
         if cmd.starts_with("+REMOTE") {
             return ok([]); // the simulator's host-side controls
         }
+        // cell broadcasts: kept here, as the simulator does. None reach a guest: the modem's SMS routes are ours, and they have
+        // none for them. Android 17's radio HAL takes nothing but OK for the setting, and polaris' modem gives none within its 3 s.
+        if cmd == "+CSCB?" {
+            return ok([format!("+CSCB: {}", self.broadcasts.as_deref().unwrap_or("0,\"\",\"\""))]);
+        }
+        if let Some(v) = cmd.strip_prefix("+CSCB=") {
+            self.broadcasts = Some(v.to_string());
+            return ok([]);
+        }
+        // a SIM file's description: Android 17's radio HAL asks for the 15 bytes of a GSM card's, but reads a USIM's, which is
+        // longer (cut at 15, the file's size is missing and the HAL fails the request)
+        if let Some(file) = cmd.strip_prefix("+CRSM=192,").and_then(|r| r.strip_suffix(",0,0,15")).filter(|_| self.hal) {
+            return Route::Modem(format!("AT+CRSM=192,{file},0,0,255\r").into_bytes());
+        }
         Route::Modem(unit.to_vec())
     }
 
@@ -358,6 +374,16 @@ impl Radio {
         out
     }
 
+    /// The state after Android 17's radio HAL has set up its connection (it did so while the slot was empty).
+    pub fn connected() -> Self {
+        Self { creg: 2, cgreg: 2, cereg: 2, hal: true, retell: true, connected: true, ..Self::default() }
+    }
+
+    /// Is the guest Android 17's radio HAL?
+    pub fn hal(&self) -> bool {
+        self.hal
+    }
+
     /// Forget what the VM was told (it reconnected: its RIL starts over).
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -411,11 +437,21 @@ fn line(l: &str) -> String {
         "+CME ERROR" if !CME.contains(&value) => "+CME ERROR: 4".into(),
         "+CFUN" if value.starts_with('4') => "+CFUN: 0".into(), // the radio off (see Radio::command)
         "+CCHO" => value.into(),
-        "+CPINR" => format!("{name}: {}", value.replace(", ", ",")),
+        "+CPINR" | "+CSCB" => format!("{name}: {}", value.replace(", ", ",")),
         "+CLCC" => format!("{name}: {}", value.replace('"', "").split(',').take(7).collect::<Vec<_>>().join(",")),
         "+CRSM" | "+CSIM" | "+CGLA" | "+CSCA" => format!("{name}: {}", value.replace('"', "")),
         _ => l.into(),
     }
+}
+
+/// A step of the setup that only Android 17's radio HAL has.
+pub fn hal_setup(unit: &[u8]) -> bool {
+    String::from_utf8_lossy(unit).trim().to_ascii_uppercase().starts_with("AT+CEREG=")
+}
+
+/// To Android 17's radio HAL when its slot is empty: look at the SIM again (there is none), no registration.
+pub fn gone() -> Vec<String> {
+    RESTARTED.into_iter().chain(["+CREG: 0", "+CGREG: 0", "+CEREG: 0"]).map(Into::into).collect()
 }
 
 /// The answer of an empty slot (a modem with no SIM card, no service, no calls) to one command unit.
@@ -445,8 +481,8 @@ pub fn empty_slot(unit: &[u8]) -> Vec<String> {
     if let Some(l) = line {
         return vec![l, "OK".into()];
     }
-    if cmd.starts_with("+CEREG=") {
-        return RESTARTED.into_iter().chain(["+CREG: 0", "+CGREG: 0", "+CEREG: 0", "OK"]).map(Into::into).collect();
+    if hal_setup(unit) {
+        return [gone(), vec!["OK".into()]].concat();
     }
     // the notifications goldfish's radio HAL switches on at setup (it gives up on anything but OK): no SIM needed
     if cmd == "+CUSD=1" || cmd == "+CCWA=1" {
@@ -459,6 +495,25 @@ pub fn empty_slot(unit: &[u8]) -> Vec<String> {
         return vec![NO_SERVICE.into()];
     }
     vec!["OK".into()] // settings, queries with nothing to list (calls, contexts)
+}
+
+/// Who answers a standard command (`Route::Modem`) of a modem without an AT port, over QMI.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Standard {
+    /// call control (QMI VOICE)
+    Voice,
+    /// anything else
+    Other,
+}
+
+pub fn standard(unit: &[u8]) -> Standard {
+    let t = String::from_utf8_lossy(unit).trim().to_ascii_uppercase();
+    let Some(cmd) = t.strip_prefix("AT") else { return Standard::Other };
+    const VOICE: &[&str] = &["+CHUP", "+CHLD", "+CLCC", "+VTS", "+CMUT"];
+    if cmd == "A" || cmd == "H" || cmd.starts_with('D') || VOICE.iter().any(|p| cmd.starts_with(p)) {
+        return Standard::Voice;
+    }
+    Standard::Other
 }
 
 /// A line from the modem's AT port: passed to the VM, or dropped because the result is ours to give.
@@ -588,12 +643,14 @@ pub fn cmt(tpdu: &[u8]) -> Option<String> {
 }
 
 /// The result for a QMI VOICE All Call Status "Call Information" (count, then per call: id, state, type, direction,
-/// mode, multipart, ALS): RING while a call is incoming or waiting, and when one ended: for both of Android's radio stacks it
-/// means "look at the calls again" (`NO CARRIER` is no word of the simulator's; Android 17's HAL chokes on it).
+/// mode, multipart, ALS): RING at every change of a call. For both of Android's radio stacks it means "look at the calls again"
+/// (`NO CARRIER` is no word of the simulator's; Android 17's HAL chokes on it), and neither looks by itself: without it a
+/// call of the VM's own never rings at the other end or is answered there. No Android rings because of it: what it finds in
+/// the list does that.
 pub fn call_event(info: &[u8]) -> Option<&'static str> {
     let n = *info.first()? as usize;
     let states: Vec<u8> = info.get(1..1 + 7 * n)?.chunks(7).map(|c| c[1]).collect();
-    states.iter().any(|s| matches!(s, 0x02 | 0x07 | 0x09)).then_some("RING")
+    (!states.is_empty()).then_some("RING")
 }
 
 #[cfg(test)]
@@ -711,6 +768,35 @@ mod tests {
         assert_eq!(reply(r.command(b"AT+CTEC?\r", &net, &ids, &act))[0], "+CTEC: 5,63"); // Android 16's RIL: an index
     }
 
+    /// Lent to a VM whose radio HAL is connected already: the same news as when it connects.
+    #[test]
+    fn android_17_gets_the_modem() {
+        let (net, act) = (lte(), BTreeMap::new());
+        assert!(hal_setup(b"AT+CEREG=2\r") && !hal_setup(b"AT+CEREG?\r") && !hal_setup(b"AT+CREG=2\r"));
+        let mut a = Radio::default();
+        for c in ["AT+CREG=2\r", "AT+CGREG=2\r", "AT+CEREG=2\r"] {
+            a.command(c.as_bytes(), &net, &Ids::default(), &act);
+        }
+        let (mut b, told) = (Radio::connected(), a.changes(&net, &act));
+        assert_eq!(told[..2], ["+CFUN: 0", "+CFUN: 1"]);
+        assert_eq!(b.changes(&net, &act), told);
+        assert_eq!(gone().len(), 5);
+    }
+
+    #[test]
+    fn sim_and_broadcasts_of_android_17() {
+        let (net, ids, act) = (lte(), Ids::default(), BTreeMap::new());
+        let (mut r, mut old) = (Radio::connected(), Radio::default());
+        assert_eq!(r.command(b"AT+CRSM=192,28589,0,0,15\r", &net, &ids, &act), Route::Modem(b"AT+CRSM=192,28589,0,0,255\r".to_vec()));
+        for c in [&b"AT+CRSM=176,28589,0,0,15\r"[..], b"AT+CRSM=192,28589,0,0,15,,\"3F00\"\r"] {
+            assert_eq!(r.command(c, &net, &ids, &act), Route::Modem(c.to_vec()));
+        }
+        assert_eq!(old.command(b"AT+CRSM=192,28589,0,0,15\r", &net, &ids, &act), Route::Modem(b"AT+CRSM=192,28589,0,0,15\r".to_vec()));
+        assert_eq!(reply(r.command(b"AT+CSCB?\r", &net, &ids, &act)), ["+CSCB: 0,\"\",\"\"", "OK"]);
+        assert_eq!(reply(r.command(b"AT+CSCB=0,\"4352-4354,4356\",\"0-255,0-255\"\r", &net, &ids, &act)), ["OK"]);
+        assert_eq!(reply(r.command(b"AT+CSCB?\r", &net, &ids, &act))[0], "+CSCB: 0,\"4352-4354,4356\",\"0-255,0-255\"");
+    }
+
     #[test]
     fn unsolicited_changes() {
         let (mut r, mut net, ids) = (Radio::default(), lte(), Ids::default());
@@ -769,6 +855,7 @@ mod tests {
         assert_eq!(wire("\r\n262011234567890\r\n\r\nOK\r\n"), b"262011234567890\rOK\r");
         assert_eq!(wire("+CRSM: 144,0,\"6F07\"\r\n"), b"+CRSM: 144,0,6F07\r");
         assert_eq!(wire("+CLCC: 2,0,3,0,0,\"+421900000000\",145,\"x\""), b"+CLCC: 2,0,3,0,0,+421900000000,145\r");
+        assert_eq!(wire("+CSCB: 0, \"4352-4354,4356\",\"\""), b"+CSCB: 0,\"4352-4354,4356\",\"\"\r");
         assert_eq!(wire("+CCHO: 1\r\n\r\nOK\r\n"), b"1\rOK\r");
         assert_eq!(wire("\r\n> "), b"> \r");
         assert_eq!(wire("+CME ERROR: 148"), b"+CME ERROR: 4\r");
@@ -776,6 +863,15 @@ mod tests {
         // unsolicited: an SMS and its PDU
         assert_eq!(wire(&cmt(&[0x04, 0x0c]).unwrap()), b"+CMT: 0\r00040C\r");
         assert_eq!(wire("RING"), b"RING\r");
+    }
+
+    #[test]
+    fn without_an_at_port() {
+        for c in ["ATD+15550100;\r", "ATA\r", "ATH\r", "AT+CHUP\r", "AT+CHLD=2\r", "AT+CLCC\r", "AT+VTS=1\r"] {
+            assert_eq!(standard(c.as_bytes()), Standard::Voice, "{c}");
+        }
+        assert_eq!(standard(b"AT+CPIN?\r"), Standard::Other);
+        assert_eq!(standard(b"0011000B91\x1a"), Standard::Other);
     }
 
     #[test]
@@ -797,6 +893,10 @@ mod tests {
         assert_eq!(cmt(&[0x04, 0x0c, 0x91, 0xaa]).unwrap(), "+CMT: 0\r\n00040C91AA");
         assert_eq!(call_event(&[1, 1, 2, 0, 2, 3, 0, 0]), Some("RING"));
         assert_eq!(call_event(&[1, 1, 9, 0, 2, 3, 0, 0]), Some("RING"));
-        assert_eq!(call_event(&[1, 1, 3, 0, 2, 3, 0, 0]), None);
+        // dialing, active, alerting, on hold, disconnecting: the VM's own call at the other end
+        for state in [1, 3, 4, 5, 6, 7, 8, 0x0a] {
+            assert_eq!(call_event(&[1, 1, state, 0, 1, 3, 0, 0]), Some("RING"), "{state}");
+        }
+        assert_eq!((call_event(&[0]), call_event(&[]), call_event(&[2, 1, 3, 0, 2, 3, 0, 0])), (None, None, None));
     }
 }

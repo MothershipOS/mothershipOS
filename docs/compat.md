@@ -15,7 +15,7 @@ this file matches the code. 2026.1 is blocked by the items listed in `contracts/
 ## Releases
 | Release | Date | Notes |
 |---|---|---|
-| 2026.1 | (in development) | V1: manifest schema 1, every contract and platform at 1.0, `mship.touch`, `mship.audio` and `mship.power` at 1.1 |
+| 2026.1 | (in development) | V1: manifest schema 1, every contract and platform at 1.0, `mship.touch` and `mship.power` at 1.1, `mship.audio` at 1.2 |
 
 ## Manifest schemas
 | Schema | Introduced | Read by |
@@ -37,13 +37,14 @@ this file matches the code. 2026.1 is blocked by the items listed in `contracts/
 | mship.usb | 1.0 | 2026.1 | — | — |
 | mship.modem | 1.1 | 2026.1 | — | — |
 | mship.camera | 1.0 | 2026.1 | — | — |
-| mship.audio | 1.1 | 2026.1 | — | — |
+| mship.audio | 1.2 | 2026.1 | — | — |
 | mship.gnss | 1.0 | 2026.1 | — | — |
 | mship.sensors | 1.0 | 2026.1 | — | — |
 | mship.nfc | 1.0 | 2026.1 | — | — |
 | mship.fingerprint | 1.0 | 2026.1 | — | — |
 | mship.power | 1.1 | 2026.1 | — | — |
 | mship.alarm | 1.0 | 2026.1 | — | — |
+| mship.vibrator | 1.0 | 2026.1 | — | — |
 
 ## Platforms
 | Platform | Version | Introduced | Deprecated | Removed (not before) |

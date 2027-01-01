@@ -33,6 +33,7 @@
 | Location | Needs work | Needs work |
 | Fingerprint | Needs work | Not implemented |
 | NFC (reading tags) | Not verified | Not verified |
+| Vibration | Not verified | Not verified |
 | USB devices for VMs | Works | Not verified |
 | Sleep with PixelOS running, alarms wake it | Works | Works |
 | Messages over Wi-Fi wake it | Needs work, off by default | Not verified, off by default |

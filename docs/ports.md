@@ -77,7 +77,7 @@ default `nio`): [dev-workflow](dev-workflow.md).
 | `rootfs/` | files laid over the system, only of the kinds [below](#what-a-port-may-contain): `etc/mothership/device.json`, the device services' configs (below), modules-load, modprobe, UCM, WirePlumber rules, workarounds as scripts with their units |
 | `yocto/meta-<device>/` | the phone's Yocto layer (its machine) |
 | `docs/`, `README.md` | the phone's state per subsystem (Works / Needs work / Broken / Not implemented) |
-| `tools/`, `unbrick/` | the phone's own procedures (first contact, EDL layouts), on top of `mship-dev` |
+| `tools/`, `unbrick/` | the phone's own procedures (first contact, EDL layouts), on top of `mship-dev`; `tools/audio-scope.json` describes its audio for [audio-scope](../tools/audio-scope/README.md) |
 
 ### port.json
 
@@ -209,8 +209,12 @@ Then follow the porting checklist below.
 | `backlight` | the first `/sys/class/backlight` entry | the panel's backlight |
 | `data` | none | what only this phone has, on the data partition: `{"wifi/mac": "what it is"}`, paths from the partition's top. No install or reset may remove it; the self check misses it |
 | `dp_audio` | none | DisplayPort audio for a VM on the external display: `card` (ALSA id), `device`, `mixer` (`amixer cset` routes) |
-| `modem.firmware` | `/lib/firmware/mothership/modem` | the files an external modem reads over TFTP (mship-modem) |
-| `hardware` | nothing said | what the phone has, for the self check: `wifi`, `bluetooth`, `cellular`, `audio`, `cameras`, `sensors`, `location`, `fingerprint`, `nfc`, `video`, `usb` (host mode), `display-ext`, `battery`, each `true` (missing is an error), or `false` or the reason in words ("sound isn't ported to this phone yet": shown as not on this phone, no error). A key left out: when nothing is found the check says it can't tell |
+| `modem.firmware` | `/lib/firmware/mothership/modem` | the files an external modem reads over TFTP (mship-modem); with neither the key nor the directory nothing is served (a modem inside the SoC has tqftpserv) |
+| `modem.data` | the network device `mhi_hwip0` or `rmnet_ipa0` | the modem's data endpoint: `type` (`pcie`, `embedded`), `device`, `interface`, `rx`, `tx`, `qmap` (1 or 4), `datagrams`, `bytes`, each only where it differs from what is found; `false`: no data |
+| `modem.online` | `false` | the modem starts with its radio off: switch it on, once per start, out of low power (QMI DMS mode 1) |
+| `modem.boots_in` | none | another DMS mode the modem starts in, to go online from too (e.g. 5, which otherwise means that it is shutting down) |
+| `modem.watch` | 0 (never) | seconds between questions to an idle modem, to notice one that died |
+| `hardware` | nothing said | what the phone has, for the self check: `wifi`, `bluetooth`, `cellular`, `audio`, `headset`, `cameras`, `sensors`, `location`, `fingerprint`, `nfc`, `vibrator`, `video`, `usb` (host mode), `display-ext`, `battery`, each `true` (missing is an error), or `false` or the reason in words ("sound isn't ported to this phone yet": shown as not on this phone, no error). A key left out: when nothing is found the check says it can't tell |
 | `video.decoder`, `video.encoder` | the V4L2 device named `*-decoder` / `*-encoder` | the hardware codec for VMs |
 
 ## What mothershipOS finds on the hardware
@@ -227,6 +231,7 @@ Then follow the porting checklist below.
 | wake gesture's switch | `wakeup_gesture` (0/1, read when the panel turns off) on the parent of an input device with KEY_WAKEUP and no KEY_POWER: the touch driver waits for a double tap while the panel is off. Without it the touch handle offers no `wake_gestures` |
 | CPU clusters | cpufreq policies; core names from each cluster's MIDR; the CPU modes' caps from each cluster's frequency table |
 | NFC chip | `/dev/nci0`: whole NCI packets, power by open and close, nothing else (NXP over I2C: `mship_nci` in the port's `kernel/drivers`, one file for both phones; mainline's `nxp-nci` would take the chip and is off) |
+| vibration motor | an input device with `FF_RUMBLE` and nothing else. Its driver holds what the motor may get (full strength is the vendor's highest voltage, from the vendor's device tree) and ends a vibration that never stops |
 | GPU | the devfreq node named `*.gpu`; its name from the DT compatible (`qcom,adreno-650.2` → Adreno 650) |
 | battery, charger | power supplies of type `Battery` and `USB` (a USB-C port's `tcpm-source` excluded) |
 | Wi-Fi | the first wireless interface (`phy80211`) that isn't a band interface (`mshw*`); its radio from the interface |
@@ -247,7 +252,7 @@ Each device service reads its file from `/etc/mothership/`; without one it serve
 | `sensors.json` | mship-sensors | the sensor DSP (Qualcomm SEE): remoteproc, fastrpc device, its partitions, registry overrides, `prestarted` (Linux cannot start or stop the DSP; the port ships `mship-sensor-files.service`) |
 | `gnss.json` | mship-gnss | the GNSS engine |
 | `wifi-bridge.json` | mship-wifi-bridge | band interfaces (default `mshw2g`/`mshw5g` on the host station's radio); `"asleep"`: `"on"` or `"off"`, whether the radio stays on for a connected VM while the phone sleeps. Without it: on if device.json `wake.network` is `true`, else off |
-| `bt-bridge.json`, `usb.json`, `modem.json` | mship-bt-bridge, mship-usb, mship-modem | their controllers |
+| `bt-bridge.json`, `usb.json`, `modem.json` | mship-bt-bridge, mship-usb, mship-modem | their controllers; `modem.json` also takes `online`, `boots_in` and `watch`, over device.json's |
 
 ## Porting checklist
 
@@ -265,7 +270,7 @@ What it takes, with each port's state. Commands from mothershipOS unless noted.
 | 8. EL2 | a way to start Linux at EL2: replace the hypervisor where secure boot isn't enforced (`mship-dev edl --info` shows which), else a stage 1 that takes it (`el2/<soc>-EL2`) | u-boot in hyp_b | stage 1 from `el2/sdm845-EL2` (secure boot enforced, Xiaomi key fused) |
 | 9. Its images | an ext4 partition labelled `mship-data`, then `mship-dev install` ([dev-workflow](dev-workflow.md#the-images-onto-the-phone)) | still on its Ubuntu root; [the move](https://github.com/MothershipOS/motorola_nio/blob/main/docs/boot.md#moving-to-the-images) | on `userdata` |
 | 10. device.json | the keys above | done | done (no spare button: both volume keys) |
-| 11. Device services | their configs; UCM and WirePlumber for audio, [the speakers' protection](new-device.md#the-speakers); the DSPs' firmware | done | audio, sensors, cameras not in the board DT |
+| 11. Device services | their configs; UCM and WirePlumber for audio ([audio-scope](../tools/audio-scope/README.md) shows and logs it live), [the speakers' protection](new-device.md#the-speakers); the DSPs' firmware | done | audio, sensors, cameras not in the board DT |
 | 12. Workarounds | as scripts + units in the port's rootfs, never in mothershipOS | power key re-arm | none yet |
 | 13. Docs | README state table, a doc per subsystem | done | done |
 

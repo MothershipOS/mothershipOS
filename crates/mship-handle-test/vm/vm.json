@@ -109,6 +109,11 @@
       "contract": "mship.fingerprint",
       "version": "1.0",
       "required": false
+    },
+    "vibrator": {
+      "contract": "mship.vibrator",
+      "version": "1.0",
+      "required": false
     }
   }
 }

@@ -1,0 +1,78 @@
+#!/bin/bash
+# audio-scope from its sources: builds what is missing or old, then runs it. README.md says what it does.
+#   ./audio-scope build        the phone's program, arm64: out/scope-phone-arm64
+#   ./audio-scope bundle       everything in one archive that needs no sources: out/audio-scope-<version>-linux-<arch>.tar.gz
+#   ./audio-scope start|end|init|status|...   see ./audio-scope --help
+# MSHIP_BUILD_HOST: with slotctl here, the phone's program is built there (buildslots, job rust-arm64) instead of with this
+# PC's cargo.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd) top=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd) was=$PWD
+phone=$here/out/scope-phone-arm64
+die() { echo "audio-scope: $*" >&2; exit 1; }
+command -v cargo > /dev/null || die "needs Rust: https://rustup.rs"
+cd "$here"
+
+# paths of this PC don't belong into a program that is given away
+remap() { echo "'--remap-path-prefix=$HOME=.', '--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo', '--remap-path-prefix=$1=.'"; }
+link=-Ctarget-feature=+crt-static
+fixed() { # TRIPLE FOLDER ARGS...: linked statically
+	local t=$1 d=$2; shift 2
+	(cd "$d" && cargo build --release --target "$t" --config "target.$t.rustflags=['$link', $(remap "$d")]" "$@")
+}
+
+arm64() {
+	mkdir -p out
+	if [ -n "${MSHIP_BUILD_HOST:-}" ] && command -v slotctl > /dev/null; then
+		local tree=buildslots/trees/rust/arm64/mothershipos-audio-scope
+		rsync -a --delete --exclude /target --exclude /out ./ "$MSHIP_BUILD_HOST:$tree/"
+		slotctl run rust-arm64 -f -e SRC=mothershipos-audio-scope -e CRATES=scope-phone >&2
+		rsync -a "$MSHIP_BUILD_HOST:$tree/out/scope-phone" "$phone"
+	else
+		local t lib; lib=$(rustc --print sysroot)/lib/rustlib
+		for t in aarch64-unknown-linux-musl aarch64-unknown-linux-gnu ''; do [ -d "$lib/$t/lib" ] && [ -n "$t" ] && break; done
+		[ -n "$t" ] || die "Rust can't build for the phone yet: rustup target add aarch64-unknown-linux-musl"
+		fixed "$t" "$here" -p scope-phone
+		cp "target/$t/release/scope-phone" "$phone"
+	fi
+	touch "$phone"
+	[ "$(od -An -tx1 -j18 -N2 "$phone" | tr -d ' ')" = b700 ] || die "$phone isn't an arm64 program"
+}
+# it is there and no source is newer
+fresh() { [ -f "$phone" ] && [ -z "$(find Cargo.toml Cargo.lock phones/simulated.json crates/wire crates/scope-phone -type f -newer "$phone" -print -quit)" ]; }
+
+bundle() {
+	local arch t name
+	arch=$(uname -m) t=$(rustc -vV | sed -n 's/^host: //p')
+	name=audio-scope-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-linux-$arch
+	fresh || arm64
+	fixed "$t" "$here"
+	stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
+	# mship-dev remembers the folder it was built in: a neutral one. It doesn't link statically
+	mkdir -p "$stage/src" "$stage/$name/phones"
+	tar -C "$top" --exclude target -cf - Cargo.toml Cargo.lock crates xtask | tar -C "$stage/src" -xf -
+	link=-Ctarget-feature=-crt-static fixed "$t" "$stage/src" -p mship-dev --target-dir "$here/target/mship-dev"
+	cp "target/$t/release/audio-scope" "target/$t/release/scope-phone" "$phone" "target/mship-dev/$t/release/mship-dev" README.md "$stage/$name/"
+	cp phones/simulated.json "$stage/$name/phones/"
+	local f d
+	for f in "$top"/devices/*/tools/audio-scope.json; do
+		[ -f "$f" ] || continue
+		d=${f#"$top/devices/"}; cp "$f" "$stage/$name/phones/${d%%/*}.json"
+	done
+	chmod -R u+rwX,go+rX,go-w "$stage/$name"
+	if grep -rlF -e "$HOME" "$stage/$name"; then die "these files name this PC's home folder"; fi
+	mkdir -p out; tar -C "$stage" --owner=0 --group=0 --numeric-owner --sort=name -czf "out/$name.tar.gz" "$name"
+	echo "$here/out/$name.tar.gz"
+}
+
+case ${1:-} in
+	build) arm64; echo "$phone"; exit ;;
+	bundle) bundle; exit ;;
+	start|init) case " $* " in
+		*' --simulated '*|*' --this-pc '*|*' --help '*|*' -h '*) ;;
+		*)	[ -n "${AUDIO_SCOPE_PROGRAM:-}" ] || fresh || arm64
+			[ -n "${AUDIO_SCOPE_VIA:-}" ] || [ -x "$top/target/release/mship-dev" ] || (cd "$top" && cargo build --release -p mship-dev) ;;
+		esac ;;
+esac
+cargo build --release -q
+cd "$was"
+exec "$here/target/release/audio-scope" "$@"

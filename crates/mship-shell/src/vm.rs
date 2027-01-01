@@ -307,6 +307,8 @@ pub fn vm_page(s: &S, d: &str) -> adw::NavigationPage {
     // what the self check misses for this VM
     let trouble = Rows::new(group("Needs attention", ""));
     crate::selfcheck::notice(s, &trouble, Some(d));
+    // what worked in it and doesn't any more: there until it works again
+    let lost = Rows::new(group("Not working", ""));
 
     let hw = Rows::new(group("Hardware", ""));
     let open: Rc<RefCell<HashSet<String>>> = Rc::default();
@@ -330,7 +332,7 @@ pub fn vm_page(s: &S, d: &str) -> adw::NavigationPage {
     g_remove.add(&r_remove);
 
     let title = vm_name(d);
-    let p = page(&title, &[&g_now, &trouble.group, &hw.group, &g_perf, &g_res, &upd_rows.group, &g_remove], None);
+    let p = page(&title, &[&g_now, &trouble.group, &lost.group, &hw.group, &g_perf, &g_res, &upd_rows.group, &g_remove], None);
 
     let refresh = {
         let (me, d, path, r_state, acts, hw, open) = (Rc::downgrade(s), d.to_string(), path.clone(), r_state.clone(), acts.clone(), hw.clone(), open.clone());
@@ -373,6 +375,16 @@ pub fn vm_page(s: &S, d: &str) -> adw::NavigationPage {
                 acts.append(&act("Stop", Some("destructive-action"), Shell::stop_vm));
             } else {
                 acts.append(&act("Start", Some("suggested-action"), Shell::start_vm));
+            }
+            lost.clear();
+            let (h, groups) = (s.handover(), s.handles().groups);
+            let gone = h.troubles(&d);
+            lost.group.set_visible(!gone.is_empty());
+            for (g, why) in gone {
+                let r = row(groups.iter().find(|i| i.name == g).map_or(g, |i| i.label.as_str()), why, None, false);
+                r.set_subtitle_lines(0);
+                r.add_prefix(&gtk::Image::builder().icon_name("dialog-warning-symbolic").css_classes(["error"]).build());
+                lost.add(&r);
             }
             hardware(&s, &d, &hw, &open);
         }

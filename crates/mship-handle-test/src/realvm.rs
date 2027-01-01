@@ -31,7 +31,7 @@ fn judge(group: &str, r: &Report) -> (TestResult, String) {
         Progress::Working => (TestResult::Pass, "used by the VM".into()),
         Progress::Ready if !by_itself(group) => (TestResult::Manual, format!("connected ({}): use it in the VM, then --confirm {group}", why("not used yet"))),
         Progress::Unchecked => (TestResult::Manual, format!("lent, and nothing on the phone can tell more: try it in the VM, then --confirm {group}")),
-        _ => (TestResult::Fail, GroupState { vm: String::new(), report: r.clone() }.text()),
+        _ => (TestResult::Fail, GroupState { vm: String::new(), report: r.clone(), trouble: false }.text()),
     }
 }
 

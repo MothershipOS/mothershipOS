@@ -5,11 +5,17 @@ DefaultDependencies=no
 After=local-fs.target systemd-modules-load.service
 Before=network.target
 Conflicts=tqftpserv.service
+# the default (5 starts in 10 s) would end a service that fails again and again: RestartSec is 1 s
+StartLimitBurst=20
 
 [Service]
 ExecStart=/usr/local/sbin/mship-modem
 Restart=on-failure
-RestartSec=2
+# Android 17's radio HAL waits 3 s for an answer
+RestartSec=1
+# the connections of the VMs' radios outlive a restart or a crash: Android 17's connects anew only when it wants something
+NotifyAccess=main
+FileDescriptorStoreMax=16
 
 [Install]
 WantedBy=multi-user.target

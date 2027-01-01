@@ -1,6 +1,6 @@
 //! mship-inputd: the VM input bridge (user mship). It lends the phone's touchscreen and buttons to a crosvm VM.
 //!
-//! `mship-inputd <vm dir> <touch evdev> <key evdev>[,<key evdev>...] [<power key evdev>]`
+//! `mship-inputd <vm dir> <touch evdev> <key evdev>[,<key evdev>...] [<power key evdev>[,<wake gesture evdev>] [<vibration motor evdev>]]`
 //!
 //! The devices come from mship_core::device (the launcher passes them): the volume keys' devices, which may carry
 //! other buttons too (e.g. the nio's gpio-keys has volume up and the assist key, volume down is the PMIC's resin).
@@ -21,6 +21,7 @@
 //! - `buttons on|off`: volume keys forwarded to / no longer forwarded to the VM
 //! - `pause|resume`: screen off: drop touches (no pocket input) without changing ownership
 //! - `power`: one power key press (mothershipd: the VM is shown but its guest stayed blanked)
+//! - `asleep`: the VM was put to sleep: its vibration ends
 //!
 //! How far touch and buttons got in the VM is in `<vm dir>/input.state` for mothershipd's handover states.
 //!
@@ -28,9 +29,14 @@
 //! again by its name (the new event node) and gets its grab back; until then it is left out (a dead fd would wake
 //! the loop for ever).
 //!
+//! The vibration motor (motor.rs, <vm dir>/vibrator.sock) goes the other way, from the VM, and isn't lent: every VM may
+//! use it.
+//!
 //! The way home (holding the assist key) is mothershipd's, not this bridge's. On a phone without a spare key it is both
 //! volume keys held: the VM then sees the first one released and nothing more until both are up (Android has an
 //! accessibility shortcut on the same pair).
+
+mod motor;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -507,7 +513,7 @@ impl Bridge {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 4 {
-        eprintln!("usage: mship-inputd <vm dir> <touch evdev> <key evdev>[,...] [<power key evdev>[,<wake gesture evdev>]]");
+        eprintln!("usage: mship-inputd <vm dir> <touch evdev> <key evdev>[,...] [<power key evdev>[,<wake gesture evdev>] [<vibration motor evdev>]]");
         std::process::exit(2);
     }
     let d = Path::new(&a[1]).to_path_buf();
@@ -516,6 +522,11 @@ fn main() {
         std::process::exit(1);
     });
     let socks = [listener(&d, "touch.sock").unwrap(), listener(&d, "keys.sock").unwrap()];
+    // without the motor the VM still runs
+    let mut motor = a.get(5).filter(|p| !p.is_empty()).and_then(|p| {
+        let node = motor::Node::new(p).inspect_err(|e| log(&format!("no vibration: {p}: {e}"))).ok()?;
+        Some((listener(&d, "vibrator.sock").unwrap(), motor::Motor::new(node)))
+    });
     let _ = std::fs::remove_file(d.join("input.ctl"));
     let ctl = UnixDatagram::bind(d.join("input.ctl")).unwrap();
     let mut b = Bridge {
@@ -548,6 +559,9 @@ fn main() {
         fds.extend(b.power.iter().map(Dev::fd));
         let listening: Vec<usize> = (0..2).filter(|k| b.conn[*k].is_none()).collect();
         fds.extend(listening.iter().map(|k| socks[*k].as_raw_fd()));
+        // its listener until crosvm is there, then the connection
+        let motor_fd = motor.as_ref().map_or(-1, |(l, m)| if m.connected() { m.fd() } else { l.as_raw_fd() });
+        fds.push(motor_fd);
         let mut pfds: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
         let timeout = if b.st.retry { 500 } else { -1 };
         unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
@@ -579,10 +593,25 @@ fn main() {
                 log(&format!("crosvm connected ({})", KIND[k]));
             }
         }
+        if ready(motor_fd)
+            && let Some((l, m)) = &mut motor
+        {
+            if m.connected() {
+                m.read();
+            } else if let Ok((c, _)) = l.accept() {
+                m.connect(c);
+                log("crosvm connected (vibrator)");
+            }
+        }
         if ready(ctl.as_raw_fd()) {
             let mut m = [0u8; 256];
             if let Ok(n) = ctl.recv(&mut m) {
-                b.control(&String::from_utf8_lossy(&m[..n]));
+                match (&m[..n], &mut motor) {
+                    // the VM was put to sleep: it can't end what it began
+                    (b"asleep", Some((_, motor))) => motor.stop(),
+                    (b"asleep", None) => {}
+                    (msg, _) => b.control(&String::from_utf8_lossy(msg)),
+                }
             }
         }
         if ready(b.touch.fd()) {

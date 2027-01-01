@@ -1,0 +1,30 @@
+{
+  "name": "simulated phone",
+  "simulated": true,
+  "reference": "Stock OS",
+  "sources": [
+    {"id": "speaker", "name": "Loudspeaker", "kind": "output", "node": "sim.speaker", "channels": ["left", "right"],
+     "marks": [{"name": "Stock OS", "source": "simulated: unknown"}, {"name": "full level", "value": 0, "source": "simulated"}]},
+    {"id": "earpiece", "name": "Earpiece", "kind": "output", "node": "sim.earpiece", "channels": ["left", "right"]},
+    {"id": "mic", "name": "Microphones", "kind": "mic", "node": "sim.mic", "channels": ["main", "second"]}
+  ],
+  "controls": [
+    {"name": "sim speaker", "label": "amplifier", "of": "speaker", "unit": "dB", "range": [0, 15],
+     "marks": [{"name": "Stock OS", "value": 15, "source": "simulated"}]},
+    {"name": "sim earpiece", "label": "amplifier", "of": "earpiece", "unit": "dB", "range": [0, 15],
+     "marks": [{"name": "Stock OS", "use": "music", "value": 15, "source": "simulated"}, {"name": "Stock OS", "use": "calls", "value": 7, "source": "simulated"}, {"name": "our limit", "value": 10, "source": "simulated"}]}
+  ],
+  "pcms": [{"path": "", "name": "Loudspeaker", "of": "speaker"}],
+  "amplifiers": {
+    "path": "", "hz": 25, "hz_max": 50,
+    "speakers": [
+      {"name": "Loudspeaker", "of": "speaker", "gain": 1, "sent": "loudspeaker_in_16th", "sent_factor": 16, "out": "loudspeaker_out",
+       "current": "loudspeaker_i", "voltage": "loudspeaker_v", "ampere": 1.5, "volt": 9.353, "volt_gain_db": 15, "least_ampere": 0.005,
+       "limits": {"level at its DSP": [{"value": -14, "name": "limiter starts, about", "source": "simulated"}],
+         "DSP output against input": [{"value": -1, "side": "below", "name": "limiter acts below", "source": "simulated"}],
+         "coil, warmer than at first (estimate)": [{"value": 75, "name": "coil limit", "source": "simulated"}],
+         "resistance": [{"warm": 75, "name": "coil limit, about", "source": "simulated"}]}}
+    ],
+    "values": [{"name": "Amplifier supply", "key": "boost_millivolts", "of": "speaker", "unit": "V", "step": 0.001, "limits": [{"value": 9.2, "name": "highest", "source": "simulated"}]}]
+  }
+}

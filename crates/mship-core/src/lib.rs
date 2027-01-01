@@ -30,6 +30,7 @@ pub mod status;
 pub mod sway;
 pub mod uevent;
 pub mod version;
+pub mod vibrator;
 pub mod vmdata;
 pub mod vmm;
 pub mod vmnet;

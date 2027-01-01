@@ -176,17 +176,17 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
     let params = vm.conf["boot"]["params"].as_str().unwrap_or("ro quiet splash");
     // boot.params may name the root device itself (root=...); else the disk's first partition
     let root = if params.split_whitespace().any(|p| p.starts_with("root=")) { String::new() } else { "root=/dev/vda1 ".into() };
-    for f in ["display.sock", "crosvm.sock", "sound.sock", "touch.sock", "keys.sock", "input.ctl"] {
+    for f in ["display.sock", "crosvm.sock", "sound.sock", "touch.sock", "keys.sock", "vibrator.sock", "input.ctl"] {
         let _ = std::fs::remove_file(d.join(f));
     }
     let _ = std::fs::remove_file(d.join(mship_core::device::DISPLAY_HELD)); // mothershipd writes it as it lends
     // touch + volume keys + power key, reach the VM only while it holds the panel
     let (touch, keys, pwr) = crate::input_devices();
     let log = log_file(&d, "inputd")?;
-    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&ds, &touch, &keys, &pwr])
+    vm.helpers.spawn("inputd", Command::new(INPUTD).args([&ds, &touch, &keys, &pwr, &crate::vibrator(&vm.conf)])
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
-    wait_for(&d.join("keys.sock"), 30);
-    let [touch_arg, keys_arg] = crate::input_args(&d, &crate::panel(), BUTTONS_NAME)?;
+    wait_for(&d.join("input.ctl"), 30); // its last socket
+    let input_args = crate::input_args(&d, &crate::panel(), BUTTONS_NAME)?;
     // the presenter shows the VM on the display its handles name (MSHIP_VM_DIR); copy: it scans out its own GPU
     // copy of each frame (the guest's flips complete at once and it would draw into the buffer still on screen)
     let log = log_file(&d, "display")?;
@@ -248,8 +248,8 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         // no display until the VM holds one (follow_display)
         "--gpu".into(), "backend=virglrenderer,context-types=virgl:virgl2:drm:cross-domain,egl=true,gles=true,no-display=true".into(),
         "--socket".into(), format!("{ds}/crosvm.sock"),
-        touch_arg, keys_arg,
     ];
+    args.extend(input_args);
     args.extend(net_args(vm)?);
     args.extend(vm.pool_args());
     args.extend(snd);

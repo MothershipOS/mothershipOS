@@ -48,7 +48,9 @@ registers or firmware.
 - **Assignment:** every exclusive group has one assigned owner, mothershipOS or one VM (a VM's page › Hardware,
   `/var/lib/mothership/config/hardware.json`). Assigned groups are lent automatically: `display` and `buttons`
   while the VM is shown (they move with the screen: holding the assist key, Show), every other group while it
-  runs, until taken back explicitly or the VM stops. A VM that starts gets the groups that go with its running as soon as
+  runs, until taken back explicitly or the VM stops. One taken back by hand (`mship handover take`) stays with mothershipOS
+  until it is given again (by name, or with everything assigned to the VM: Show, holding the assist key), its assignment
+  is set, or the VM stops. A VM that starts gets the groups that go with its running as soon as
   its VMM is up, whether it ever shows anything or not (`handover.give` with `"when": "running"`), and the rest at its
   first frame (`"when": "shown"`): the screen's groups and those with `needs_guest` (`usb`, `display-ext`). One a service
   refused has the reason in its state and is tried again at the first frame, or once after 15 s. Linux VMs
@@ -117,6 +119,11 @@ Every handle attachment goes through: `empty → attached → releasing → empt
   the panel's brightness isn't what the VM set. Buttons: `working` once a key went to the VM.
 - A service answers `state <vm> [arg]` with `{"state", "why"}` from what it saw itself, never from having answered `ok`.
   Where the guest's driver can't be seen before an app uses it (sound, cameras), `ready` means that the device is in the VM.
+  With `lent` it may add `lost`: what to tell the user if the guest's driver was connected before. mothershipd knows whether it
+  was since the VM started, and after 60 s without it, the VM awake, publishes `trouble: true` with that text as `why`, until the
+  driver is back, the group is taken back or the VM stops. It asks for that every 30 s until the
+  driver is connected, and not while the VM sleeps. The shell
+  shows it on the VM's page (Not working) and in the list of VMs.
   Sensors have no group and so none in `handover.states`; their service answers `state <vm>` for each VM with the slot.
 
 ## 2b. Handle descriptor and discovery
@@ -178,7 +185,7 @@ mothershipOS's code. A new device service shows up in the UI, assignable or shar
 a change anywhere else. When a service's file shows a new pid (a restart), mothershipd lends its groups again to the
 running VMs that have them, whether assigned or given by name (`mship handover give`). When a service appears, its groups
 go to the running VM that had them when it went away, else to the one they are assigned to (`display`/`buttons` only to
-the shown VM); a group whose service is gone is held by nobody until the service is back.
+the shown VM; none that was taken back from it by hand); a group whose service is gone is held by nobody until the service is back.
 
 Handles on the nio:
 
@@ -196,6 +203,7 @@ Handles on the nio:
 | `bt:hci0` | mship.bt | bluetooth | transport h4, features [br-edr, le], address (QCA6390) |
 | `usb:host` | mship.usb | usb | max_speed high (super is not offered), devices dynamic |
 | `alarm:0` | mship.alarm | — (shared) | accuracy_ms 1000, early_ms 3000, from_power_off false |
+| `vibrator:0` | mship.vibrator | — (shared) | amplitude, max_ms 10000 |
 | `battery:0` | mship.battery | — (shared, read-only) | present, technology Li-ion, charge_full_design_uah 5000000 |
 | `camera:all` | mship.camera | cameras | cameras: back (OV64B), back 2 (ultrawide OV16A10), front (OV16A1Q), front 2 (S5K4H7); 1280x720 each |
 | `modem:0` | mship.modem | cellular | at 3gpp-27.007, data ipv4, slots 2, voice signalling (SDX55) |
@@ -311,7 +319,8 @@ slot holding both band handles shows one interface with both bands.
 | `mship.alarm` 1.0 | PL031 real-time clock with a waking alarm | one alarm timer of the phone (its RTC) for the earliest alarm of the sleeping VMs | — (shared) | [works](contracts/mship.alarm-1.md) |
 | `mship.bt` 1.0 | H4 HCI over a virtio-console port (Cuttlefish `hvc5`, the stock HAL) | `HCI_CHANNEL_USER` socket on the controller | `HCI_Reset`, socket closed, Hardware Error event to the guest | works, [needs work](contracts/mship.bt-1.md) |
 | `mship.battery` 1.0 | goldfish battery → guest power_supply `battery` + `ac` (read-only, every VM) | kernel power_supply → `mship-battery` → crosvm power monitor | — (shared) | works, [needs work](contracts/mship.battery-1.md) |
-| `mship.backlight`, `mship.vibrator` | channel / virtio-input FF | backlight / FF evdev | — | not implemented |
+| `mship.vibrator` 1.0 | virtio-input device that takes "this strong, this long" | the motor's evdev with `FF_RUMBLE`, one effect per VM, added up by the kernel | — (shared); stops with the VM and with its sleep | not verified on a phone ([V1](contracts/mship.vibrator-1.md)) |
+| `mship.backlight` | channel | backlight | — | not implemented |
 | `mship.usb` 1.0 | virtual xHCI, one root port per device | usbdevfs fds (opened by the host) → crosvm USB passthrough | detach + device reset | works, [needs work](contracts/mship.usb-1.md) |
 | `mship.modem` 1.1 | AT channel (cuttlefish-arm64: vsock 9600, the stock RIL) + eth0 for data calls | WWAN AT port; data calls as QMI sessions routed to the VM's NIC | calls hung up, data calls ended, channel closed | works in PixelOS (registration, data, SMS, call signalling); no call audio ([V1](contracts/mship.modem-1.md)) |
 | `mship.camera` 1.0 | V4L2 capture devices (virtio-media), one per camera, NV12 / XR24, MMAP or the guest's DMABUFs | libcamera (software ISP on the GPU) → mship-vcam, rendered on the GPU into the guest's buffers | frames stop, black frame | Linux guests stream (V4L2, PipeWire); PixelOS previews, takes photos, records (hardware encoder) ([V1](contracts/mship.camera-1.md)) |
@@ -337,7 +346,7 @@ Each platform document lists exactly what the guest can rely on; each contract h
   battery, VM store).
 - Each device class is a device service with a control socket (`attach <vm> [handle]`, `detach <vm> [reason]`,
   `state <vm> [handle]`, `status`): `mship-wifi-bridge`, `mship-bt-bridge`, `mship-usb`, `mship-modem`, `mship-gnss`, `mship-nfc`, `mship-sensors`, `mship-camera`, `mship-audio`.
-  Display goes through sway's DRM lease and the VM's presenter, touch and keys through the VM's `mship-inputd`,
+  Display goes through sway's DRM lease and the VM's presenter, touch, keys and vibration through the VM's `mship-inputd`,
   `internet` through the host's NAT rules.
 - The handle registry (§2b): `crates/mothershipd/src/handles.rs`, topic `handles`, op `handles.list`, CLI
   `mship handles`.

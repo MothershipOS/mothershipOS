@@ -103,6 +103,15 @@ class Case(unittest.TestCase):
         self.put("port/etc/mothership/device.json", "{,}")
         self.assertIn("not JSON", T.port_answers(self.tree())[0])
 
+    def test_hardware_keys_are_the_same_everywhere(self):
+        top = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        with open(os.path.join(top, "crates/mship-check/src/list.rs")) as f:
+            rust = f.read().split("pub const HARDWARE: &[&str] = &[")[1].split("]")[0]
+        self.assertEqual(set(json.loads("[" + rust + "]")), set(T.HARDWARE))
+        with open(os.path.join(top, "handles.json")) as f:
+            used = {h["hardware"] for h in json.load(f).values() if isinstance(h, dict) and "hardware" in h}
+        self.assertLessEqual(used, set(T.HARDWARE))
+
     def test_handles(self):
         need = {"a:0": {"hardware": "audio", "config": "audio.json"}, "a:1": {"hardware": "audio"}, "g:0": {"hardware": "location"}, "t:0": {}, "k:0": {}}
         have = {"a:0": {"devices": ["x"]}, "a:1": {"devices": ["x"]}, "t:0": {"driver": "tt"}}

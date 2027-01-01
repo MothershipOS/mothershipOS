@@ -10,7 +10,7 @@ pub const PATH: &[&str] = &["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/
 pub const PROGRAMS: &[&str] = &[
     "amixer", "aplay", "awk", "bluetoothctl", "cat", "chmod", "chown", "chpasswd", "cp", "curl", "cut",
     "debugfs", "dnsmasq", "du", "e2fsck", "ethtool", "foot", "git", "grep", "gzip", "id", "ip", "iptables-legacy", "iw",
-    "journalctl", "logger", "loginctl", "mkdir", "mkswap", "mktemp", "modprobe", "mount", "nmcli", "pkill", "pw-cli", "pw-dump",
+    "journalctl", "logger", "loginctl", "mkdir", "mkswap", "mktemp", "modprobe", "mount", "nmcli", "pkill", "pw-cat", "pw-cli", "pw-dump",
     "pw-link", "pw-loopback", "python3", "resize.f2fs", "resize2fs", "resolvectl", "rm", "runuser", "sed", "sh",
     "sha256sum", "ssh-keygen", "sshd", "swayidle", "sync", "sysctl", "systemctl", "systemd-run", "tar", "tc",
     "timedatectl", "timeout", "truncate", "udevadm", "umount", "wget", "wpa_supplicant", "wpctl", "wvkbd-mobintl", "xz",

@@ -399,7 +399,8 @@ impl Shell {
         let h = self.home.borrow();
         let Some(h) = h.as_ref() else { return };
         h.vms.clear();
-        let own = self.handover().holders;
+        let handover = self.handover();
+        let own = &handover.holders;
         let power: PowerState = self.broker.state_as(Topic::Power);
         if self.broker.state(Topic::Vms).is_none() && !self.broker.connected() {
             h.vms.add(&row("mothershipd is not running", "VMs cannot be started or shown", None, false));
@@ -420,6 +421,8 @@ impl Shell {
             } else {
                 "stopped".into()
             };
+            // what is wrong is on its page
+            let sub = if v.running && !handover.troubles(&d).is_empty() { format!("{sub} · something stopped working: tap for more") } else { sub };
             let r = row(&v.name, &sub, Some(if v.manifest { "phone-symbolic" } else { "computer-symbolic" }), false);
             // a broken one too: its page is where it can be removed
             r.set_activatable(true);

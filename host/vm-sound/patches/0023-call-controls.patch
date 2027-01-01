@@ -1,0 +1,352 @@
+mothershipOS: control elements for phone calls (mship.audio 1.2), with MSHIP_SOUND_CONTROLS=1: "Capture Switch" (boolean)
+and "Voice Playback Volume" (0 to 100), through VIRTIO_SND_F_CTLS and the CTL_INFO, CTL_READ and CTL_WRITE requests. They
+change no stream: once the guest has set both, `$HOME/controls` holds them for the host (`mic=0|1 voice=0..100`), replaced
+by a rename before the guest's write returns.
+
+--- /dev/null
++++ b/src/controls.rs
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: Apache-2.0 or BSD-3-Clause
++//! mothershipOS: two control elements that say how the guest wants a phone call (mship.audio 1.2): the microphone
++//! ("Capture Switch") and the call's volume ("Voice Playback Volume", 0 to 100). They change nothing in the guest's own
++//! streams. Once the guest has set both, their values are in `$HOME/controls`: `mic=0|1 voice=0..100`.
++
++use std::{path::PathBuf, sync::Mutex};
++
++use vm_memory::{ByteValued, Le32};
++
++use crate::virtio_sound::VirtioSoundInfo;
++
++const TYPE_BOOLEAN: u32 = 0;
++const TYPE_INTEGER: u32 = 1;
++const ROLE_VOLUME: u32 = 1;
++const ROLE_MUTE: u32 = 2;
++/// read and write
++const ACCESS: u32 = 1 << 0 | 1 << 1;
++
++/// (name, role, type, highest value)
++const CONTROLS: [(&str, u32, u32, u32); 2] =
++    [("Capture Switch", ROLE_MUTE, TYPE_BOOLEAN, 1), ("Voice Playback Volume", ROLE_VOLUME, TYPE_INTEGER, 100)];
++
++/// struct virtio_snd_ctl_info; the value is a union as large as its integer64
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++#[repr(C)]
++pub struct VirtioSoundCtlInfo {
++    pub hdr: VirtioSoundInfo,
++    pub role: Le32,
++    pub kind: Le32,
++    pub access: Le32,
++    pub count: Le32,
++    pub index: Le32,
++    pub name: [[u8; 4]; 11],
++    pub padding: Le32,
++    pub min: Le32,
++    pub max: Le32,
++    pub step: Le32,
++    pub rest: [Le32; 3],
++}
++// SAFETY: The layout of the structure is fixed and can be initialized by
++// reading its content from byte array.
++unsafe impl ByteValued for VirtioSoundCtlInfo {}
++
++/// struct virtio_snd_ctl_value
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++#[repr(C)]
++pub struct VirtioSoundCtlValue {
++    pub integer: [Le32; 128],
++}
++// SAFETY: The layout of the structure is fixed and can be initialized by
++// reading its content from byte array.
++unsafe impl ByteValued for VirtioSoundCtlValue {}
++
++impl From<u32> for VirtioSoundCtlValue {
++    fn from(v: u32) -> Self {
++        let mut integer = [Le32::from(0); 128];
++        integer[0] = v.into();
++        Self { integer }
++    }
++}
++
++pub struct Controls {
++    /// None: not set by the guest yet
++    values: Mutex<[Option<u32>; CONTROLS.len()]>,
++    /// None: the launcher doesn't want them
++    file: Option<PathBuf>,
++}
++
++impl Controls {
++    /// MSHIP_SOUND_CONTROLS=1: the guest gets them.
++    pub fn from_env() -> Self {
++        let on = std::env::var("MSHIP_SOUND_CONTROLS").is_ok_and(|v| v == "1");
++        Self::new(std::env::var_os("HOME").filter(|_| on).map(|h| PathBuf::from(h).join("controls")))
++    }
++
++    pub fn new(file: Option<PathBuf>) -> Self {
++        if let Some(f) = &file {
++            let _ = std::fs::remove_file(f); // an earlier guest's
++        }
++        Self { values: Mutex::default(), file }
++    }
++
++    pub fn count(&self) -> u32 {
++        if self.file.is_some() { CONTROLS.len() as u32 } else { 0 }
++    }
++
++    pub fn info(&self, id: u32) -> Option<VirtioSoundCtlInfo> {
++        let (name, role, kind, max) = *CONTROLS.get(id as usize).filter(|_| id < self.count())?;
++        let mut i = VirtioSoundCtlInfo {
++            role: role.into(),
++            kind: kind.into(),
++            access: ACCESS.into(),
++            count: 1.into(),
++            max: max.into(),
++            step: 1.into(),
++            ..VirtioSoundCtlInfo::default()
++        };
++        for (n, b) in name.bytes().enumerate() {
++            i.name[n / 4][n % 4] = b;
++        }
++        Some(i)
++    }
++
++    pub fn read(&self, id: u32) -> Option<u32> {
++        (id < self.count()).then(|| self.values.lock().unwrap()[id as usize].unwrap_or(0))
++    }
++
++    /// None: no such control or value. The file is written when this returns.
++    pub fn write(&self, id: u32, v: u32) -> Option<std::io::Result<()>> {
++        let file = self.file.as_ref()?;
++        if v > CONTROLS.get(id as usize)?.3 {
++            return None;
++        }
++        let mut values = self.values.lock().unwrap();
++        values[id as usize] = Some(v);
++        let [Some(mic), Some(voice)] = *values else { return Some(Ok(())) };
++        // the host watches for the rename and never reads half a file
++        let new = file.with_extension("new");
++        let r = std::fs::write(&new, format!("mic={mic} voice={voice}\n")).and_then(|()| std::fs::rename(&new, file));
++        if r.is_err() {
++            // what the host has isn't what the guest wants any more
++            let _ = std::fs::remove_file(file);
++        }
++        Some(r)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_the_guests_wishes_reach_the_file() {
++        let dir = tempfile::tempdir().unwrap();
++        let f = dir.path().join("controls");
++        std::fs::write(&f, "mic=1 voice=100\n").unwrap();
++        let c = Controls::new(Some(f.clone()));
++        assert!(!f.exists());
++        assert_eq!((c.count(), c.read(0), c.read(1), c.read(2)), (2, Some(0), Some(0), None));
++        c.write(1, 40).unwrap().unwrap();
++        assert!(!f.exists()); // it said nothing about the microphone yet
++        c.write(0, 1).unwrap().unwrap();
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mic=1 voice=40\n");
++        c.write(0, 0).unwrap().unwrap();
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mic=0 voice=40\n");
++        assert!(c.write(0, 2).is_none() && c.write(1, 101).is_none() && c.write(2, 0).is_none());
++        assert_eq!((c.read(0), c.read(1)), (Some(0), Some(40)));
++        std::fs::remove_dir_all(dir.path()).unwrap();
++        assert!(c.write(0, 1).unwrap().is_err());
++    }
++
++    #[test]
++    fn test_layout() {
++        assert_eq!((size_of::<VirtioSoundCtlInfo>(), size_of::<VirtioSoundCtlValue>()), (96, 512));
++        assert_eq!((std::mem::offset_of!(VirtioSoundCtlInfo, name), std::mem::offset_of!(VirtioSoundCtlInfo, min)), (24, 72));
++        let c = Controls::new(None);
++        assert!(c.count() == 0 && c.info(0).is_none() && c.write(0, 1).is_none());
++        let c = Controls::new(Some("/nowhere/controls".into()));
++        assert_eq!(&c.info(1).unwrap().as_slice()[24..46], b"Voice Playback Volume\0");
++        assert!(c.info(2).is_none());
++    }
++}
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -30,6 +30,7 @@ use vmm_sys_util::{
+ 
+ use crate::{
+     audio_backends::{alloc_audio_backend, AudioBackend},
++    controls::{Controls, VirtioSoundCtlInfo, VirtioSoundCtlValue},
+     stream::{Error as StreamError, Request, Stream},
+     virtio_sound::*,
+     ControlMessageKind, Direction, Error, IOMessage, QueueIdx, Result, SoundConfig,
+@@ -72,6 +73,9 @@ fn post_event_to(vring: &VringRwLock, atomic_mem: &GuestMemoryAtomic<GuestMemory
+     true
+ }
+ 
++/// mothershipOS: MSHIP_SOUND_CONTROLS
++static CONTROLS: std::sync::LazyLock<Controls> = std::sync::LazyLock::new(Controls::from_env);
++
+ /// mothershipOS: the jacks from MSHIP_SOUND_JACKS, `<nid>:hp` or `<nid>:mic` separated by commas (nid = the stream
+ /// whose PCM the jack belongs to), as HDA pin configurations, so the guest's driver makes "Headphone" / "Mic" jacks
+ fn jacks_from_env() -> Vec<(VirtioSoundJackInfo, &'static str)> {
+@@ -392,6 +396,50 @@ impl VhostUserSoundThread {
+                         used_len += writer_content.bytes_written();
+                     }
+                 }
++                // mothershipOS: how the guest wants a phone call (controls.rs)
++                ControlMessageKind::CtlInfo => {
++                    let request = reader
++                        .read_obj::<VirtioSoundQueryInfo>()
++                        .map_err(|_| Error::DescriptorReadFailed)?;
++                    let (start, count) = (u32::from(request.start_id), u32::from(request.count));
++                    let infos: Option<Vec<VirtioSoundCtlInfo>> = start
++                        .checked_add(count)
++                        .filter(|end| *end <= CONTROLS.count())
++                        .and_then(|end| (start..end).map(|id| CONTROLS.info(id)).collect());
++                    match infos {
++                        Some(infos) => {
++                            for i in infos {
++                                writer_content.write_obj(i).map_err(|_| Error::DescriptorWriteFailed)?;
++                            }
++                            used_len += writer_content.bytes_written();
++                        }
++                        None => resp.code = VIRTIO_SND_S_BAD_MSG.into(),
++                    }
++                }
++                ControlMessageKind::CtlRead => {
++                    let id = reader.read_obj::<Le32>().map_err(|_| Error::DescriptorReadFailed)?;
++                    match CONTROLS.read(id.into()) {
++                        Some(v) => {
++                            writer_content
++                                .write_obj(VirtioSoundCtlValue::from(v))
++                                .map_err(|_| Error::DescriptorWriteFailed)?;
++                            used_len += writer_content.bytes_written();
++                        }
++                        None => resp.code = VIRTIO_SND_S_BAD_MSG.into(),
++                    }
++                }
++                ControlMessageKind::CtlWrite => {
++                    let id = reader.read_obj::<Le32>().map_err(|_| Error::DescriptorReadFailed)?;
++                    let v = reader.read_obj::<Le32>().map_err(|_| Error::DescriptorReadFailed)?;
++                    match CONTROLS.write(id.into(), v.into()) {
++                        Some(Ok(())) => {}
++                        Some(Err(err)) => {
++                            log::error!("controls: {err}");
++                            resp.code = VIRTIO_SND_S_IO_ERR.into();
++                        }
++                        None => resp.code = VIRTIO_SND_S_BAD_MSG.into(),
++                    }
++                }
+                 ControlMessageKind::JackRemap => {
+                     resp.code = VIRTIO_SND_S_NOT_SUPP.into();
+                 }
+@@ -711,7 +759,7 @@ impl VhostUserSoundBackend {
+                 jacks: Le32::from(jacks_no as u32),
+                 streams: Le32::from(streams_no as u32),
+                 chmaps: 1.into(),
+-                controls: 0.into(),
++                controls: CONTROLS.count().into(),
+             },
+             exit_event: EventFd::new(EFD_NONBLOCK).map_err(Error::EventFdCreate)?,
+             queue_size: config.queue_size,
+@@ -747,6 +795,7 @@ impl VhostUserBackend for VhostUserSoundBackend {
+             | (1 << VIRTIO_F_NOTIFY_ON_EMPTY)
+             | (1 << VIRTIO_RING_F_INDIRECT_DESC)
+             | (1 << VIRTIO_RING_F_EVENT_IDX)
++            | if CONTROLS.count() > 0 { 1 << VIRTIO_SND_F_CTLS } else { 0 }
+             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
+     }
+ 
+@@ -1190,6 +1239,44 @@ mod tests {
+         assert!(!post_event_to(&events, &mem, VIRTIO_SND_EVT_JACK_CONNECTED, 0)); // no buffer left: later
+     }
+ 
++    /// One control request through the queue; the response's bytes.
++    fn ctl_request(req: &[u8], len: usize) -> Vec<u8> {
++        std::env::set_var("HOME", std::env::temp_dir());
++        std::env::set_var("MSHIP_SOUND_CONTROLS", "1");
++        let streams = Arc::new(RwLock::new(vec![Stream::default()]));
++        let mut t = VhostUserSoundThread::new(Arc::default(), Arc::default(), vec![QueueIdx::Control], streams.clone(), 1).unwrap();
++        let backend = Arc::new(RwLock::new(alloc_audio_backend(BackendType::Null, streams).unwrap()));
++        let (vring, mem) = setup_descs(&[
++            RawDescriptor::from(SplitDescriptor::new(0x10_0000, req.len() as u32, 0, 0)),
++            RawDescriptor::from(SplitDescriptor::new(0x20_0000, len as u32, VRING_DESC_F_WRITE as u16, 0)),
++        ]);
++        mem.memory().write_slice(req, GuestAddress(0x10_0000)).unwrap();
++        t.mem = Some(mem.clone());
++        t.process_control(&vring, &backend).unwrap();
++        let mut b = vec![0; len];
++        mem.memory().read_slice(&mut b, GuestAddress(0x20_0000)).unwrap();
++        b
++    }
++
++    #[test]
++    fn test_call_controls() {
++        let req = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
++        let word = |b: &[u8], n: usize| u32::from_le_bytes(b[4 * n..4 * n + 4].try_into().unwrap());
++        let b = ctl_request(&req(&[VIRTIO_SND_R_CTL_INFO, 0, 2, 96]), 4 + 2 * 96);
++        assert_eq!(word(&b, 0), VIRTIO_SND_S_OK);
++        assert_eq!((&b[28..42], &b[124..145]), (&b"Capture Switch"[..], &b"Voice Playback Volume"[..]));
++        assert_eq!((word(&b, 1 + 24 + 19), word(&b, 1 + 24 + 2)), (100, 1)); // its highest value and type
++        let mut w = req(&[VIRTIO_SND_R_CTL_WRITE, 1, 55]);
++        w.resize(8 + 512, 0);
++        assert_eq!(word(&ctl_request(&w, 4), 0), VIRTIO_SND_S_OK);
++        let b = ctl_request(&req(&[VIRTIO_SND_R_CTL_READ, 1]), 4 + 512);
++        assert_eq!((word(&b, 0), word(&b, 1)), (VIRTIO_SND_S_OK, 55));
++        for bad in [vec![VIRTIO_SND_R_CTL_INFO, 1, 2, 96], vec![VIRTIO_SND_R_CTL_INFO, u32::MAX, 2, 96], vec![VIRTIO_SND_R_CTL_READ, 2],
++                    vec![VIRTIO_SND_R_CTL_WRITE, 0, 2]] {
++            assert_eq!(word(&ctl_request(&req(&bad), 4 + 512), 0), VIRTIO_SND_S_BAD_MSG, "{bad:?}");
++        }
++    }
++
+     #[test]
+     fn test_sound_backend() {
+         crate::init_logger();
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -39,6 +39,7 @@ pub fn init_logger() {
+ 
+ pub mod args;
+ pub mod audio_backends;
++pub mod controls;
+ pub mod device;
+ pub mod stream;
+ pub mod virtio_sound;
+@@ -215,6 +216,9 @@ pub enum ControlMessageKind {
+     PcmStart = 0x0104,
+     PcmStop = 0x0105,
+     ChmapInfo = 0x0200,
++    CtlInfo = 0x0300,
++    CtlRead = 0x0302,
++    CtlWrite = 0x0303,
+ }
+ 
+ impl TryFrom<Le32> for ControlMessageKind {
+@@ -231,6 +235,9 @@ impl TryFrom<Le32> for ControlMessageKind {
+             VIRTIO_SND_R_PCM_START => Self::PcmStart,
+             VIRTIO_SND_R_PCM_STOP => Self::PcmStop,
+             VIRTIO_SND_R_CHMAP_INFO => Self::ChmapInfo,
++            VIRTIO_SND_R_CTL_INFO => Self::CtlInfo,
++            VIRTIO_SND_R_CTL_READ => Self::CtlRead,
++            VIRTIO_SND_R_CTL_WRITE => Self::CtlWrite,
+             other => return Err(InvalidControlMessage(other)),
+         })
+     }
+--- a/src/virtio_sound.rs
++++ b/src/virtio_sound.rs
+@@ -27,6 +27,16 @@ pub const VIRTIO_SND_R_PCM_STOP: u32 = 0x0105;
+ 
+ pub const VIRTIO_SND_R_CHMAP_INFO: u32 = 0x0200;
+ 
++// control element request types
++
++pub const VIRTIO_SND_R_CTL_INFO: u32 = 0x0300;
++pub const VIRTIO_SND_R_CTL_READ: u32 = 0x0302;
++pub const VIRTIO_SND_R_CTL_WRITE: u32 = 0x0303;
++
++// feature: the device has control elements
++
++pub const VIRTIO_SND_F_CTLS: u32 = 0;
++
+ // jack event types
+ 
+ pub const VIRTIO_SND_EVT_JACK_CONNECTED: u32 = 0x1000;

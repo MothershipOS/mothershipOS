@@ -1,0 +1,22 @@
+[package]
+name = "scope"
+description = "audio-scope on the PC: takes the phone's stream, keeps ten minutes, writes logs, serves the page, answers agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "audio-scope"
+path = "src/main.rs"
+
+[dependencies]
+wire.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+flate2 = "1"
+crc32fast = "1"
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+tempfile = "3"

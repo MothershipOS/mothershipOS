@@ -34,10 +34,21 @@ fn builtins() -> Vec<Handle> {
         Handle::new("gpu:0", "mship.gpu", "GPU", "video-display-symbolic", Direction::Both, "").every_vm(None)
             .caps(json!({"context_types": ["drm", "cross-domain", "virgl"]})),
         crate::alarm::handle(),
+        vibrator(),
     ]
     .into_iter()
     .map(|h| h.by_port(mship_core::device::conf()))
     .collect()
+}
+
+/// The motor has no state to protect, and a call in a VM that isn't shown must be felt: every VM may use it.
+fn vibrator() -> Handle {
+    let h = Handle::new("vibrator:0", "mship.vibrator", "Vibration", "phone-symbolic", Direction::Out, "").every_vm(None)
+        .caps(json!({"amplitude": true, "max_ms": mship_core::vibrator::MAX_MS}));
+    match mship_core::device::vibrator() {
+        Some(_) => h,
+        None => h.absent("this phone's vibration motor isn't there"),
+    }
 }
 
 #[derive(Default)]

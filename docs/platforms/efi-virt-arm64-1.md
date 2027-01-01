@@ -36,6 +36,7 @@ power keys (`mship.keys`) are always there and get input while the VM holds the 
 | cameras | `mship.camera`: virtio-media devices after the decoder's |
 | network | one virtio-net card (`internet`, `crates/mship-core/src/vmnet.rs`): blank (no carrier) until the VM holds the shared internet (`mship.net-shared`: DHCP, NAT out of the phone's uplink) |
 | vsock | one vsock device; the host allocates the CID; `mship.power` on host port 7720 |
+| vibration | with the `vibrator` slot, on a phone with a motor: `mship.vibrator`, a virtio-input device |
 | clock | PL030 real-time clock; with the slot `mship.alarm` a PL031, whose alarm wakes the guest (its kernel needs `CONFIG_RTC_DRV_PL031`) |
 | console | virtio-console `hvc0` (the host keeps it as `serial.log`) |
 

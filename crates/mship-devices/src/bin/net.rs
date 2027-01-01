@@ -22,10 +22,13 @@ use serde_json::json;
 const CTL: &str = "/run/mothership/net.sock";
 /// legacy iptables (the kernel has no nf_tables)
 const IPT: &str = "iptables-legacy";
+/// other services change rules too: wait for the lock (seconds), or the rule is lost
+const IPT_WAIT: [&str; 2] = ["-w", "5"];
 const DNS: &str = "8.8.8.8,1.1.1.1";
 
 fn run(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd).args(args).output().is_ok_and(|o| o.status.success())
+    let wait: &[&str] = if cmd == IPT { &IPT_WAIT } else { &[] };
+    Command::new(cmd).args(wait).args(args).output().is_ok_and(|o| o.status.success())
 }
 
 fn pidfile(vm: &str) -> String {

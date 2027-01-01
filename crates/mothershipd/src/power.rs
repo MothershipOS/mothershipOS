@@ -60,6 +60,8 @@ const MAX_MSG: u32 = 64 * 1024;
 const CRITICAL_PCT: i64 = 2;
 /// The phone sleeps again this long after a wake that didn't turn the screen on, once every VM sleeps
 const AGAIN: Duration = Duration::from_secs(1);
+/// Clock readings that differ by more than this (ms): the phone was suspended in between.
+const SLEPT_MS: u64 = 20;
 /// A wake asked for a VM that still ran counts for a suspend this soon after it: the two crossed
 const CROSSED: Duration = Duration::from_secs(2);
 /// a phone about to suspend that has a VM to run: it wakes again this much later, in case it did suspend
@@ -280,6 +282,30 @@ fn suspended_ms() -> u64 {
     alarm::clock_ms(libc::CLOCK_BOOTTIME).saturating_sub(alarm::clock_ms(libc::CLOCK_MONOTONIC))
 }
 
+/// How long the phone stays awake with its screen off before it may be suspended.
+#[derive(Clone, Copy)]
+struct Rest {
+    since: Instant,
+    delay: Duration,
+    /// [`suspended_ms`] at that time
+    suspended: u64,
+}
+
+impl Rest {
+    fn new(delay: Duration) -> Self {
+        Self { since: Instant::now(), delay, suspended: suspended_ms() }
+    }
+
+    /// After a suspend that somebody else asked for, too, the phone stays awake for [`AGAIN`] at least: what blocks sleep
+    /// (the USB link) isn't back at the moment of the resume.
+    fn resumed(&mut self, suspended: u64, now: Instant) {
+        if suspended > self.suspended + SLEPT_MS {
+            let left = self.delay.saturating_sub(now.saturating_duration_since(self.since));
+            *self = Self { since: now, delay: left.max(AGAIN), suspended };
+        }
+    }
+}
+
 /// The interrupt that ended the last suspend: "35 pm8xxx_rtc_alarm".
 fn wake_irq() -> Option<String> {
     let n = rd("/sys/power/pm_wakeup_irq", "");
@@ -332,7 +358,7 @@ fn wait_suspended(before: u64) -> u64 {
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let ms = suspended_ms().saturating_sub(before);
-        if ms > 20 {
+        if ms > SLEPT_MS {
             return ms;
         }
         let state = std::process::Command::new("systemctl").args(["is-active", "systemd-suspend.service"]).output()
@@ -413,7 +439,7 @@ pub struct Power {
     slept: Condvar,
     state: Mutex<PowerState>,
     /// the phone's screen went off at, and how long after that it may suspend
-    off_since: Mutex<Option<(Instant, Duration)>>,
+    off_since: Mutex<Option<Rest>>,
     /// one freeze or thaw at a time
     gate: Mutex<()>,
     clock: alarm::Clock,
@@ -538,9 +564,9 @@ impl Power {
 
     /// When the pass has something to do without anything having changed: the sleep delay is over.
     pub fn due(&self) -> Option<Duration> {
-        let (off, delay) = (*self.off_since.lock().unwrap())?;
+        let Rest { since, delay, .. } = (*self.off_since.lock().unwrap())?;
         let allowed = self.state.lock().unwrap().sleep.allowed;
-        allowed.then(|| delay.saturating_sub(off.elapsed()).max(Duration::from_millis(500)))
+        allowed.then(|| delay.saturating_sub(since.elapsed()).max(Duration::from_millis(500)))
     }
 
     // ------------------------------------------------ the pass
@@ -600,11 +626,12 @@ impl Power {
             *off = None;
             return;
         }
-        let (since, delay) = *off.get_or_insert_with(|| (Instant::now(), Duration::from_secs(hpower::power_conf().sleep_delay)));
-        if !allowed || since.elapsed() < delay {
+        let rest = off.get_or_insert_with(|| Rest::new(Duration::from_secs(hpower::power_conf().sleep_delay)));
+        rest.resumed(suspended_ms(), Instant::now());
+        if !allowed || rest.since.elapsed() < rest.delay {
             return;
         }
-        *off = Some((Instant::now(), AGAIN)); // the next try, however this one ends
+        *off = Some(Rest::new(AGAIN)); // the next try, however this one ends
         drop(off);
         {
             // decided from a table that may be old by now: who was woken since, and is an alarm about to be due?
@@ -636,7 +663,7 @@ impl Power {
             0 => println!("did not suspend"),
             ms => println!("suspended {}.{:03} s, woken by {}", ms / 1000, ms % 1000, irq.as_deref().unwrap_or("?")),
         }
-        *self.off_since.lock().unwrap() = Some((Instant::now(), AGAIN));
+        *self.off_since.lock().unwrap() = Some(Rest::new(AGAIN));
         events::kick();
     }
 
@@ -834,6 +861,7 @@ impl Power {
             self.thaw_now(vm_name, WakeReason::Other);
             return fail(format!("crosvm suspend failed: {e}"));
         }
+        crate::handover::ctl(&d.to_string_lossy(), "asleep"); // it can't stop its vibration now
         vm_display(vm_name, false);
         let mut i = self.inner.lock().unwrap();
         i.display_off.insert(vm_name.into(), true);
@@ -984,6 +1012,24 @@ mod tests {
     fn vote(state: VoteState, may_sleep: bool, demand: &[(Resource, Level)]) -> Vote {
         Vote { state, may_sleep, demand: demand.iter().copied().collect(), reason: state_name(state), seq: 0,
                updated: None, source: "guest".into(), name: None }
+    }
+
+    /// The screen has been off for long when a suspend ends that mothershipd did not start: not suspended again at once.
+    #[test]
+    fn stays_awake_after_any_resume() {
+        let t = Instant::now();
+        let left = |r: &Rest, now: Instant| r.delay.saturating_sub(now.saturating_duration_since(r.since));
+        let s = Duration::from_secs;
+        let mut r = Rest { since: t, delay: s(10), suspended: 500 };
+        r.resumed(505, t + s(100));
+        assert_eq!(left(&r, t + s(100)), s(0), "no suspend: nothing starts again");
+        r.resumed(15_500, t + s(100));
+        assert_eq!(left(&r, t + s(100)), AGAIN);
+        r.resumed(15_500, t + s(101));
+        assert_eq!(left(&r, t + s(101)), s(0), "one resume counts once");
+        let mut r = Rest { since: t, delay: s(10), suspended: 500 };
+        r.resumed(15_500, t + s(4));
+        assert_eq!(left(&r, t + s(4)), s(6), "the rest of the delay stays");
     }
 
     #[test]

@@ -1,0 +1,200 @@
+mothershipOS: which kinds of sound play in the guest (mship.audio 1.2), with MSHIP_SOUND_CONTROLS=1: a third control
+element, "Playback Kinds" (0 to 15: 1 media, 2 notification, 4 alarm, 8 ringtone; several at once). Once the guest has set
+it, `$HOME/sounds` holds it for the host with how often each kind has started (`now=media,alarm media=1 notification=0
+alarm=2 ring=0`), replaced by a rename before the guest's write returns. Without that file the guest doesn't say what
+plays. `$HOME/controls` stays as it was.
+
+diff --git a/src/controls.rs b/src/controls.rs
+index 462553e..78a6377 100644
+--- a/src/controls.rs
++++ b/src/controls.rs
+@@ -2,8 +2,15 @@
+ //! mothershipOS: two control elements that say how the guest wants a phone call (mship.audio 1.2): the microphone
+ //! ("Capture Switch") and the call's volume ("Voice Playback Volume", 0 to 100). They change nothing in the guest's own
+ //! streams. Once the guest has set both, their values are in `$HOME/controls`: `mic=0|1 voice=0..100`.
++//!
++//! A third one, "Playback Kinds", says which kinds of sound play in the guest now (a bit for each of [`KINDS`]). Once the
++//! guest has set it, `$HOME/sounds` has `now=<kinds, with commas>` and how often each kind has started:
++//! `now=media,alarm alarm=2 media=1`. A sound that came and went between two looks shows in the counts.
+ 
+-use std::{path::PathBuf, sync::Mutex};
++use std::{
++    path::{Path, PathBuf},
++    sync::Mutex,
++};
+ 
+ use vm_memory::{ByteValued, Le32};
+ 
+@@ -11,14 +18,21 @@ use crate::virtio_sound::VirtioSoundInfo;
+ 
+ const TYPE_BOOLEAN: u32 = 0;
+ const TYPE_INTEGER: u32 = 1;
++const ROLE_UNDEFINED: u32 = 0;
+ const ROLE_VOLUME: u32 = 1;
+ const ROLE_MUTE: u32 = 2;
+ /// read and write
+ const ACCESS: u32 = 1 << 0 | 1 << 1;
+ 
+ /// (name, role, type, highest value)
+-const CONTROLS: [(&str, u32, u32, u32); 2] =
+-    [("Capture Switch", ROLE_MUTE, TYPE_BOOLEAN, 1), ("Voice Playback Volume", ROLE_VOLUME, TYPE_INTEGER, 100)];
++const CONTROLS: [(&str, u32, u32, u32); 3] = [
++    ("Capture Switch", ROLE_MUTE, TYPE_BOOLEAN, 1),
++    ("Voice Playback Volume", ROLE_VOLUME, TYPE_INTEGER, 100),
++    ("Playback Kinds", ROLE_UNDEFINED, TYPE_INTEGER, (1 << KINDS.len()) - 1),
++];
++const PLAYBACK: usize = 2;
++/// bit 0 first
++const KINDS: [&str; 4] = ["media", "notification", "alarm", "ring"];
+ 
+ /// struct virtio_snd_ctl_info; the value is a union as large as its integer64
+ #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+@@ -59,9 +73,16 @@ impl From<u32> for VirtioSoundCtlValue {
+     }
+ }
+ 
++#[derive(Default)]
++struct Values {
++    of: [Option<u32>; CONTROLS.len()],
++    /// how often each kind of sound has started
++    started: [u64; KINDS.len()],
++}
++
+ pub struct Controls {
+     /// None: not set by the guest yet
+-    values: Mutex<[Option<u32>; CONTROLS.len()]>,
++    values: Mutex<Values>,
+     /// None: the launcher doesn't want them
+     file: Option<PathBuf>,
+ }
+@@ -75,7 +96,9 @@ impl Controls {
+ 
+     pub fn new(file: Option<PathBuf>) -> Self {
+         if let Some(f) = &file {
+-            let _ = std::fs::remove_file(f); // an earlier guest's
++            // an earlier guest's
++            let _ = std::fs::remove_file(f);
++            let _ = std::fs::remove_file(f.with_file_name("sounds"));
+         }
+         Self { values: Mutex::default(), file }
+     }
+@@ -102,7 +125,7 @@ impl Controls {
+     }
+ 
+     pub fn read(&self, id: u32) -> Option<u32> {
+-        (id < self.count()).then(|| self.values.lock().unwrap()[id as usize].unwrap_or(0))
++        (id < self.count()).then(|| self.values.lock().unwrap().of[id as usize].unwrap_or(0))
+     }
+ 
+     /// None: no such control or value. The file is written when this returns.
+@@ -112,19 +135,32 @@ impl Controls {
+             return None;
+         }
+         let mut values = self.values.lock().unwrap();
+-        values[id as usize] = Some(v);
+-        let [Some(mic), Some(voice)] = *values else { return Some(Ok(())) };
+-        // the host watches for the rename and never reads half a file
+-        let new = file.with_extension("new");
+-        let r = std::fs::write(&new, format!("mic={mic} voice={voice}\n")).and_then(|()| std::fs::rename(&new, file));
+-        if r.is_err() {
+-            // what the host has isn't what the guest wants any more
+-            let _ = std::fs::remove_file(file);
++        let before = values.of[id as usize].replace(v);
++        if id as usize == PLAYBACK {
++            let has = |v: u32, n: usize| v & 1 << n != 0;
++            for (n, count) in values.started.iter_mut().enumerate() {
++                *count += (has(v, n) && !has(before.unwrap_or(0), n)) as u64;
++            }
++            let now: Vec<&str> = KINDS.into_iter().enumerate().filter(|(n, _)| has(v, *n)).map(|(_, k)| k).collect();
++            let counts: String = KINDS.iter().zip(values.started).map(|(k, n)| format!(" {k}={n}")).collect();
++            return Some(replace(&file.with_file_name("sounds"), &format!("now={}{counts}\n", now.join(","))));
+         }
+-        Some(r)
++        let [Some(mic), Some(voice), _] = values.of else { return Some(Ok(())) };
++        Some(replace(file, &format!("mic={mic} voice={voice}\n")))
+     }
+ }
+ 
++/// The host watches for the rename and never reads half a file.
++fn replace(file: &Path, text: &str) -> std::io::Result<()> {
++    let new = file.with_extension("new");
++    let r = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, file));
++    if r.is_err() {
++        // what the host has isn't what the guest says any more
++        let _ = std::fs::remove_file(file);
++    }
++    r
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -136,19 +172,44 @@ mod tests {
+         std::fs::write(&f, "mic=1 voice=100\n").unwrap();
+         let c = Controls::new(Some(f.clone()));
+         assert!(!f.exists());
+-        assert_eq!((c.count(), c.read(0), c.read(1), c.read(2)), (2, Some(0), Some(0), None));
++        assert_eq!((c.count(), c.read(0), c.read(1), c.read(3)), (3, Some(0), Some(0), None));
+         c.write(1, 40).unwrap().unwrap();
+         assert!(!f.exists()); // it said nothing about the microphone yet
+         c.write(0, 1).unwrap().unwrap();
+         assert_eq!(std::fs::read_to_string(&f).unwrap(), "mic=1 voice=40\n");
+         c.write(0, 0).unwrap().unwrap();
+         assert_eq!(std::fs::read_to_string(&f).unwrap(), "mic=0 voice=40\n");
+-        assert!(c.write(0, 2).is_none() && c.write(1, 101).is_none() && c.write(2, 0).is_none());
++        assert!(c.write(0, 2).is_none() && c.write(1, 101).is_none() && c.write(3, 0).is_none());
++        assert!(!dir.path().join("sounds").exists());
+         assert_eq!((c.read(0), c.read(1)), (Some(0), Some(40)));
+         std::fs::remove_dir_all(dir.path()).unwrap();
+         assert!(c.write(0, 1).unwrap().is_err());
+     }
+ 
++    #[test]
++    fn test_what_plays_reaches_the_host() {
++        let dir = tempfile::tempdir().unwrap();
++        let (f, s) = (dir.path().join("controls"), dir.path().join("sounds"));
++        std::fs::write(&s, "now=alarm media=0 notification=0 alarm=1 ring=0\n").unwrap();
++        let c = Controls::new(Some(f.clone()));
++        assert!(!s.exists());
++        let is = |v: u32, text: &str| {
++            c.write(2, v).unwrap().unwrap();
++            assert_eq!(std::fs::read_to_string(&s).unwrap(), format!("{text}\n"));
++        };
++        is(0, "now= media=0 notification=0 alarm=0 ring=0");
++        is(1, "now=media media=1 notification=0 alarm=0 ring=0");
++        is(7, "now=media,notification,alarm media=1 notification=1 alarm=1 ring=0");
++        is(5, "now=media,alarm media=1 notification=1 alarm=1 ring=0");
++        is(0, "now= media=1 notification=1 alarm=1 ring=0");
++        is(12, "now=alarm,ring media=1 notification=1 alarm=2 ring=1");
++        assert!(c.write(2, 16).is_none() && c.read(2) == Some(12));
++        assert!(!f.exists()); // it said nothing about calls
++        c.write(0, 1).unwrap().unwrap();
++        c.write(1, 40).unwrap().unwrap();
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mic=1 voice=40\n");
++    }
++
+     #[test]
+     fn test_layout() {
+         assert_eq!((size_of::<VirtioSoundCtlInfo>(), size_of::<VirtioSoundCtlValue>()), (96, 512));
+@@ -157,6 +218,7 @@ mod tests {
+         assert!(c.count() == 0 && c.info(0).is_none() && c.write(0, 1).is_none());
+         let c = Controls::new(Some("/nowhere/controls".into()));
+         assert_eq!(&c.info(1).unwrap().as_slice()[24..46], b"Voice Playback Volume\0");
+-        assert!(c.info(2).is_none());
++        assert_eq!(&c.info(2).unwrap().as_slice()[24..39], b"Playback Kinds\0");
++        assert!(c.info(3).is_none());
+     }
+ }
+diff --git a/src/device.rs b/src/device.rs
+index 0611495..b3c2e1a 100644
+--- a/src/device.rs
++++ b/src/device.rs
+@@ -1271,7 +1271,7 @@ mod tests {
+         assert_eq!(word(&ctl_request(&w, 4), 0), VIRTIO_SND_S_OK);
+         let b = ctl_request(&req(&[VIRTIO_SND_R_CTL_READ, 1]), 4 + 512);
+         assert_eq!((word(&b, 0), word(&b, 1)), (VIRTIO_SND_S_OK, 55));
+-        for bad in [vec![VIRTIO_SND_R_CTL_INFO, 1, 2, 96], vec![VIRTIO_SND_R_CTL_INFO, u32::MAX, 2, 96], vec![VIRTIO_SND_R_CTL_READ, 2],
++        for bad in [vec![VIRTIO_SND_R_CTL_INFO, 2, 2, 96], vec![VIRTIO_SND_R_CTL_INFO, u32::MAX, 2, 96], vec![VIRTIO_SND_R_CTL_READ, 3],
+                     vec![VIRTIO_SND_R_CTL_WRITE, 0, 2]] {
+             assert_eq!(word(&ctl_request(&req(&bad), 4 + 512), 0), VIRTIO_SND_S_BAD_MSG, "{bad:?}");
+         }

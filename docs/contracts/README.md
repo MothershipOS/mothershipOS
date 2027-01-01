@@ -29,4 +29,5 @@ that introduces the version ships.
 | [mship.sensors](mship.sensors-1.md) | accelerometer, gyroscope, magnetometer, proximity, light for every VM at once (virtio-console) |
 | [mship.power](mship.power-1.md) | the guest suspends itself, the host resumes it for what is for it; votes on sleep and clock floors |
 | [mship.alarm](mship.alarm-1.md) | a real-time clock whose alarm wakes the VM and the phone |
+| [mship.vibrator](mship.vibrator-1.md) | the vibration motor for every VM at once: how strong, how long (virtio-input) |
 | [mship.fingerprint](mship.fingerprint-1.md) | a fingerprint reader for one VM (enrol/match in the host's secure world, vsock 9700); non-crypto unlock |

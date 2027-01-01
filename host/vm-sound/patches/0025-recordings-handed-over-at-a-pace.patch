@@ -1,0 +1,145 @@
+mothershipOS: a recording's buffers are given back to the guest at a pace: half a period apart at least, and the guest's
+last one not before a whole period has passed. A guest that reads late finds the device with more in store, and the whole
+ring was filled within 2 ms. Linux's virtio_snd knows only a position in the ring: a whole lap looks like no progress to
+it, it never queues a buffer again, and the recording stands still until it is closed (Android's HAL goes on with zeros).
+In real time nothing waits, and playback isn't touched.
+
+diff --git a/src/audio_backends/alsa.rs b/src/audio_backends/alsa.rs
+index 52b63c1..fcbb5e3 100644
+--- a/src/audio_backends/alsa.rs
++++ b/src/audio_backends/alsa.rs
+@@ -469,6 +469,14 @@ fn due_as_silence(still: Duration, period: Duration, silent: Duration) -> bool {
+     still >= period + STANDSTILL && silent < SILENCE
+ }
+ 
++/// mothershipOS: how long the recording's next buffer has to wait, the last one having been handed over `since` ago. The
++/// guest's driver (Linux, virtio_snd) knows only a position in its ring: given a whole ring before it looked, it sees no
++/// progress, and never queues a buffer again. A device that has more in store (the guest was late) is caught up with at
++/// twice the speed, and the guest's last buffer is never given before a period has passed
++fn hand_over_in(since: Duration, period: Duration, left: usize) -> Duration {
++    (if left > 1 { period / 2 } else { period }).saturating_sub(since)
++}
++
+ /// mothershipOS: a recording goes on in real time while its device stands still (the phone's microphone is starting, or
+ /// PipeWire is getting over an overrun, which on a DSP is a new start): what is missing is silence
+ fn record_silence(p: &alsa::PCM, stream: &mut Stream, stream_id: usize) {
+@@ -488,6 +496,7 @@ fn record_silence(p: &alsa::PCM, stream: &mut Stream, stream_id: usize) {
+             log::error!("Could not write silence to the guest: {err}");
+         }
+         stream.requests.pop_front();
++        stream.handed_over = Instant::now();
+         stream.moved += period; // the next one is due a period later: real time
+         stream.silent += period;
+     }
+@@ -561,6 +570,7 @@ fn read_samples_io(
+     let bytes_read = p.frames_to_bytes(frames_read.try_into().unwrap());
+     if request.pos >= request.len() || bytes_read == 0 {
+         stream.requests.pop_front();
++        stream.handed_over = Instant::now();
+     }
+ 
+     match p.state() {
+@@ -592,6 +602,19 @@ fn alsa_worker(
+             };
+             // Run this loop till the stream's buffer vector is empty:
+             'empty_buffers: while has_buffers() {
++                if matches!(direction, Direction::Input) {
++                    let wait = {
++                        let lck = pcm.lock().unwrap();
++                        let l = streams.read().unwrap();
++                        let st = &l[stream_id];
++                        st.requests.front().map_or(Duration::ZERO, |r| hand_over_in(st.handed_over.elapsed(), plays(&lck, r.len()), st.requests.len()))
++                    };
++                    if !wait.is_zero() {
++                        // without a lock; short, so that a stop is seen
++                        sleep(wait.min(Duration::from_millis(5)));
++                        continue 'empty_buffers;
++                    }
++                }
+                 // When we return from a read/write attempt and there is still space in the
+                 // stream's buffers, get the ALSA file descriptors and poll them till the host
+                 // sound device tells us there is more available data.
+@@ -921,6 +944,62 @@ mod tests {
+     use super::{test_utils::setup_alsa_conf, *};
+     use crate::{stream::PcmParams, virtio_sound::*};
+ 
++    #[test]
++    fn test_hand_over_in() {
++        let ms = Duration::from_millis;
++        assert_eq!(hand_over_in(ms(0), ms(20), 4), ms(10));
++        assert_eq!(hand_over_in(ms(0), ms(20), 1), ms(20));
++        assert!(hand_over_in(ms(10), ms(20), 2).is_zero() && hand_over_in(ms(20), ms(20), 1).is_zero());
++        // in real time nobody waits: a buffer is full a period after the one before
++        assert!((1..=4).all(|left| hand_over_in(ms(20), ms(20), left).is_zero()));
++    }
++
++    /// The guest as Linux's virtio_snd and Android's reader are: a ring of 4 periods whose position the driver looks at some
++    /// time after a buffer came, and a reader that takes a whole ring every `reads` ms. The device records on all the while and
++    /// keeps what isn't fetched (up to 4 periods). How many periods the guest got in `time` ms, and the longest time without one.
++    fn recorded(paced: bool, looks: u64, reads: u64, time: u64) -> (usize, u64) {
++        let (ring, period) = (4_usize, 20);
++        // given to the guest, seen by its driver, read by its program; in the device
++        let (mut given, mut seen, mut read, mut stored) = (0, 0, 0, 0);
++        let (mut last, mut look, mut longest) = (0, None, 0);
++        for now in 1..time {
++            if now % period == 0 {
++                stored = (stored + 1).min(4);
++            }
++            while stored > 0 && given - read < ring {
++                let wait = hand_over_in(Duration::from_millis(now - last), Duration::from_millis(period), ring - (given - read));
++                if paced && !wait.is_zero() {
++                    break;
++                }
++                longest = longest.max(now - last);
++                (stored, given, last) = (stored - 1, given + 1, now);
++                look = look.or(Some(now + looks));
++            }
++            if look.is_some_and(|t| now >= t) {
++                look = None;
++                seen += (given - seen) % ring; // a whole lap is no progress
++            }
++            if now % reads == 0 && seen - read >= ring {
++                read = seen;
++            }
++        }
++        (given, longest.max(time - last))
++    }
++
++    #[test]
++    fn test_a_guest_slower_than_real_time() {
++        // slower and slower readers, up to twice too slow; a driver that looks at once, or half a period late
++        for reads in [80, 85, 100, 107, 130, 160] {
++            for looks in [0, 1, 5, 9] {
++                let (given, longest) = recorded(true, looks, reads, 60_000);
++                let possible = 60_000 / (reads as usize).max(80) * 4;
++                assert!(given * 10 >= possible * 8 && longest <= 2 * reads + 40, "{given} of {possible}, {longest} ms without, reads {reads} looks {looks}");
++            }
++        }
++        // and as it was: it stands still for ever
++        assert!(recorded(false, 1, 107, 60_000).1 > 50_000);
++    }
++
+     #[test]
+     fn test_due_as_silence() {
+         let ms = Duration::from_millis;
+diff --git a/src/stream.rs b/src/stream.rs
+index 2d33dc7..2fa05a0 100644
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -204,6 +204,8 @@ pub struct Stream {
+     pub moved: std::time::Instant,
+     /// mothershipOS: how long a recording has had silence in place of what its device didn't deliver
+     pub silent: std::time::Duration,
++    /// mothershipOS: when a recording's buffer was last given back to the guest
++    pub handed_over: std::time::Instant,
+ }
+ 
+ impl Default for Stream {
+@@ -222,6 +224,7 @@ impl Default for Stream {
+             written: 0,
+             moved: std::time::Instant::now(),
+             silent: std::time::Duration::ZERO,
++            handed_over: std::time::Instant::now(),
+         }
+     }
+ }

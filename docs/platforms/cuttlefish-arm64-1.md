@@ -34,6 +34,6 @@ implements it with crosvm; the VMM is not part of the contract.
 | battery | `mship.battery`: one goldfish battery (device tree `google,goldfish-battery`, at MMIO 0x20e9000 with the current crosvm and device set). Also how the host shuts Android down: the battery reads 0 %, discharging, no charger |
 | USB | `mship.usb`: crosvm's xHCI controller on PCI (root hubs `usb1`/`usb2`); devices hotplugged by the host |
 | GPU / display | `mship.gpu`, `mship.display` |
-| input | `mship.touch`, `mship.keys` |
+| input | `mship.touch`, `mship.keys`; with the `vibrator` slot `mship.vibrator` |
 
 **History:** 1.0 (2026.1) initial.

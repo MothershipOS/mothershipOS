@@ -532,6 +532,13 @@ pub struct HandoverState {
     pub states: BTreeMap<String, crate::handle::GroupState>,
 }
 
+impl HandoverState {
+    /// What worked in this VM and doesn't any more, for the user: (group, why). Empty again once it works.
+    pub fn troubles(&self, vm: &str) -> Vec<(&str, &str)> {
+        self.states.iter().filter(|(_, s)| s.trouble && s.vm == vm).map(|(g, s)| (g.as_str(), s.report.why.as_str())).collect()
+    }
+}
+
 /// Topic `handles` / `handles.list`: every handle mothershipOS knows (discovered from the device services and its own),
 /// and the groups the user assigns, in display order.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

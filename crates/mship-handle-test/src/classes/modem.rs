@@ -19,6 +19,8 @@ const CTL: &str = "/run/mothership/modem.sock";
 const LOG: &str = "journalctl -u mship-modem";
 const DIALECT: &str = "mship-devices modem/radio.rs";
 const GROUP: &str = "cellular";
+/// the modem's data device: an external modem's (PCIe/MHI), or the IPA's for one in the SoC
+const DATA_PATHS: &[&str] = &["mhi_hwip0", "rmnet_ipa0"];
 /// the simulator's "not available"
 const NA: i64 = 0x7fff_ffff;
 
@@ -73,15 +75,16 @@ fn may_lend(p: &mut dyn Phone) -> Result<(), Outcome> {
 
 fn hardware(ctx: &mut dyn Ctx, p: &mut dyn Phone) -> Run {
     behind(ctx, p)?;
-    if !p.list("/sys/class/net").contains(&"mhi_hwip0".to_string()) {
-        return fail("the modem has no data path: no network device mhi_hwip0", "dmesg (mhi_net), modem/main.rs, DATA_DEV");
-    }
+    let net = p.list("/sys/class/net");
+    let Some(path) = DATA_PATHS.iter().find(|d| net.iter().any(|n| n == *d)) else {
+        return fail(format!("the modem has no data path: no network device {}", DATA_PATHS.join(" or ")), "dmesg (mhi_net, ipa), modem/endpoint.rs");
+    };
     let r = p.qmi_read(DMS, 0x0025).or_else(|e| fail(format!("the modem does not say who it is: {e}"), LOG))?;
     let imei = r.get(&0x11).map(|v| v.iter().filter(|c| c.is_ascii_digit()).count()).unwrap_or(0);
     if imei < 14 {
         return fail(format!("the modem's IMEI has {imei} digits: its NV is empty or not served"), "/var/lib/mothership/modem/efs-backup, the port's modem notes");
     }
-    Ok(format!("AT port {}, data path mhi_hwip0, an IMEI of {imei} digits over QMI", at_ports(p)[0]))
+    Ok(format!("AT port {}, data path {path}, an IMEI of {imei} digits over QMI", at_ports(p)[0]))
 }
 
 fn caps(ctx: &mut dyn Ctx, p: &mut dyn Phone) -> Run {

@@ -40,13 +40,14 @@ pub const CONTRACTS: Table = &[
     ("mship.usb", &[Entry::new("1.0", "2026.1")]),
     ("mship.modem", &[Entry::new("1.1", "2026.1")]),
     ("mship.camera", &[Entry::new("1.0", "2026.1")]),
-    ("mship.audio", &[Entry::new("1.1", "2026.1")]),
+    ("mship.audio", &[Entry::new("1.2", "2026.1")]),
     ("mship.gnss", &[Entry::new("1.0", "2026.1")]),
     ("mship.sensors", &[Entry::new("1.0", "2026.1")]),
     ("mship.nfc", &[Entry::new("1.0", "2026.1")]),
     ("mship.fingerprint", &[Entry::new("1.0", "2026.1")]),
     ("mship.power", &[Entry::new("1.1", "2026.1")]),
     ("mship.alarm", &[Entry::new("1.0", "2026.1")]),
+    ("mship.vibrator", &[Entry::new("1.0", "2026.1")]),
 ];
 
 pub const PLATFORMS: Table = &[
