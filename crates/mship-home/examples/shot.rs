@@ -18,7 +18,7 @@ use mship_liquid::offscreen::Offscreen;
 use mship_liquid::scene::Scene;
 use mship_liquid::theme::Theme;
 
-const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "add", "power", "toast"];
+const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast"];
 
 /// What the finger and the keyboard do, and when (s).
 enum Do {
@@ -82,6 +82,10 @@ fn scene(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "all-states" => ("states", vec![], 2.5),
         "vm-page" => ("3", vec![edit()], 6.0),
         "rename" => ("3", vec![edit(), (2.0, Do::Tap(Act::Page("name"))), (2.5, Do::Type(" at home"))], 5.0),
+        "vm-off" => ("3", vec![(0.8, Do::Tap(Act::Edit("sailfish".into())))], 3.0),
+        "vm-long" => ("long", vec![(0.8, Do::Tap(Act::Edit("long".into())))], 3.0),
+        "rename-long" => ("long", vec![(0.8, Do::Tap(Act::Edit("accents".into()))), (2.0, Do::Tap(Act::Page("name"))), (2.5, Do::Type(" à la maison"))], 5.5),
+        "remove" => ("3", vec![(0.8, Do::Tap(Act::Edit("sailfish".into()))), (2.0, Do::Tap(Act::Page("remove")))], 4.5),
         "add" => ("8", vec![(0.8, Do::Tap(Act::Add))], 3.0),
         "power" => ("3", vec![(0.8, Do::Swipe(vec2(54.0, 0.0), Vec2::default(), 0.8))], 3.0),
         "toast" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into())))], 6.5),
@@ -174,8 +178,8 @@ fn shot(a: &Args, name: &str, out: &Path, gpu: &mut Offscreen) -> Result<(), Str
     let mut last = (Scene::default(), 0.0);
     run(a, sim, plan, end, |s, now| {
         last = (s.clone(), now);
-        // the letters only flow in frames that are drawn
-        gpu.draw(s, &Theme::default(), now).map(|_| ())
+        // the letters only flow in frames that are drawn: the last second is enough
+        if now < end - 1.0 { Ok(()) } else { gpu.draw(s, &Theme::default(), now).map(|_| ()) }
     })?;
     while gpu.draw(&last.0, &Theme::default(), last.1)? {
         last.1 += 1.0 / 60.0;

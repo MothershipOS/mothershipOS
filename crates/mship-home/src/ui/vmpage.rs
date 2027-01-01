@@ -8,7 +8,7 @@ use mship_core::vmconf::{NAME_MAX, check_name};
 use mship_core::vmdata::size_text;
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, rect, vec2};
-use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Material, Picture, Shape};
+use mship_liquid::scene::{Face, Ink, Item, Picture};
 use serde_json::Value;
 
 use super::Wish;
@@ -65,18 +65,11 @@ fn moved_down(ls: Vec<Line>, y: f32) -> Vec<Line> {
     ls.into_iter().map(|l| Line { pos: vec2(l.pos.x, l.pos.y + y), ..l }).collect()
 }
 
-/// A vessel of glass with liquid in it up to `level` (0..1). Its surface moves only while the level does.
+/// A bar filled up to `level` (0..1), round at both ends also when there is next to nothing in it.
 pub(super) fn level(cx: &Cx, out: &mut Out, r: Rect, level: f32, color: Color) {
     let t = cx.theme;
-    let material = Material { shadow: 0.0, glow_size: 0.0, thickness: 5.0, bevel: 6.0, ..t.glass.asleep };
-    let level = level.clamp(0.0, 1.0);
-    out.items.push(Item::Glass(Glass {
-        shapes: vec![Shape { rect: r, radius: (r.h / 2.0).min(18.0), tint: CLEAR }],
-        melt: 0.0,
-        material,
-        press: None,
-        fill: Some(Fill { level, color, phase: level * 20.0, wave: t.motion.wave_height.min(r.h * 0.12) }),
-    }));
+    out.solid(r, r.h / 2.0, t.text.bright.alpha(0.12));
+    out.solid(Rect { w: (r.w * level.clamp(0.0, 1.0)).max(r.h), ..r }, r.h / 2.0, color);
 }
 
 /// A card that things stand on.
@@ -342,7 +335,7 @@ impl VmPage {
         let percent = |p: Option<f32>| p.map_or("–".to_string(), |p| format!("{p:.0}%"));
         let tiles = [
             ("CPU", percent(u.cpu), u.cpu.map_or(0.0, |p| p / 400.0)),
-            ("memory", u.mem.map_or("–".to_string(), |m| format!("{:.1} GB", m / 1024.0)), u.mem.map_or(0.0, |m| m / full)),
+            ("Memory", u.mem.map_or("–".to_string(), |m| format!("{:.1} GB", m / 1024.0)), u.mem.map_or(0.0, |m| m / full)),
             ("GPU", percent(u.gpu), u.gpu.map_or(0.0, |p| p / 100.0)),
         ];
         let (gap, h) = (8.0, 84.0);
@@ -416,7 +409,7 @@ impl VmPage {
         let title = format!("Remove {}?", self.name(v));
         let inner = |y: f32| rect(at.x + 8.0, y, at.w - 16.0, 0.0);
         y += centred(cx, out, "remove-title", &title, inner(y), Face::Bold, t.text.name_dot, t.text.bright, 6) + 12.0;
-        let what = "deleted for good with its apps, files and accounts. This can't be undone.";
+        let what = "It is deleted for good, with its apps, files and accounts. This can't be undone.";
         y += centred(cx, out, "remove-what", what, inner(y), Face::Regular, t.text.body_dot, t.text.dim, 5) + 16.0;
         let free = self.size.map_or("…".to_string(), |b| format!("{} come free", size_text(b)));
         y += centred(cx, out, "remove-free", &free, inner(y), Face::Bold, t.text.body_dot, t.text.normal, 1) + 24.0;
@@ -467,6 +460,10 @@ impl Page for VmPage {
 
         let mut y = at.y + 4.0;
         y += self.header(cx, out, v, rect(at.x, y, at.w, 0.0)) + 20.0;
+        // only the name while it is typed: with the keyboard there is little room
+        if self.edit.is_some() {
+            return y - 12.0 - at.y;
+        }
         y += self.actions(cx, out, v, rect(at.x, y, at.w, 0.0));
         let h = self.wrong(cx, out, v, rect(at.x, y + 12.0, at.w, 0.0));
         if h > 0.0 {

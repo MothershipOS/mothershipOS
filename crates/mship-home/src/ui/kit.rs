@@ -208,12 +208,14 @@ pub fn button(cx: &Cx, out: &mut Out, r: Rect, symbol: &str, word: &str, tone: T
     let t = cx.theme;
     let hit = rect(r.x, r.center().y - r.h.max(t.layout.touch_min) / 2.0, r.w, r.h.max(t.layout.touch_min));
     let r = scaled(r, cx.give(&act));
+    // red on the green glass would be brown: it gets a red one
+    let glass = if tone == Tone::Danger { Material { tint: t.glass.failed.tint, glow: t.glass.failed.glow, saturation: 0.3, ..t.glass.button } } else { t.glass.button };
     let (tint, color) = match tone {
         Tone::Main => (t.text.normal.alpha(0.28), t.text.bright),
         Tone::Plain => (CLEAR, t.text.normal),
-        Tone::Danger => (t.text.error.alpha(0.22), t.text.error),
+        Tone::Danger => (t.text.error.alpha(0.16), t.text.error),
     };
-    out.glass(r, r.h / 2.0, tint, t.glass.button, cx.press(&act));
+    out.glass(r, r.h / 2.0, tint, glass, cx.press(&act));
     let l = Line::new(&cx.m, word, vec2(0.0, 0.0), Face::Bold, t.text.body_dot);
     let s = if symbol.is_empty() { 0.0 } else { 20.0 };
     let gap = if symbol.is_empty() || word.is_empty() { 0.0 } else { 8.0 };
