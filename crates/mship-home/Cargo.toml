@@ -13,3 +13,10 @@ serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 log.workspace = true
+# the window (backend/)
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-egl = "0.32"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+khronos-egl = { version = "6", features = ["static"] }
+xkbcommon = { version = "0.8", features = ["wayland"] }

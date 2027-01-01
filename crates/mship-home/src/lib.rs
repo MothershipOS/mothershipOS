@@ -5,7 +5,9 @@
 //! - [`input`]: fingers and keys
 //! - [`ui`]: the screens: model and input in, a [`mship_liquid::scene::Scene`] out; knows neither GL nor Wayland
 //! - [`backend`]: who owns the surface and the event loop
+//! - [`args`]: the command line
 
+pub mod args;
 pub mod backend;
 pub mod broker;
 pub mod daemon;

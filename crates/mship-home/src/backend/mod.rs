@@ -1,1 +1,252 @@
-//! Who owns the surface and the event loop.
+//! Who owns the surface and the event loop. [`wayland`]: a window, under sway on the phone and on a PC's desktop.
+//!
+//! What every backend shares is [`Stage`]: the UI, its renderer, the theme's file, the clock, and what the UI wishes for.
+
+mod egl;
+mod finger;
+mod keys;
+mod outside;
+mod pace;
+pub mod wayland;
+
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use mship_liquid::render::Renderer;
+use mship_liquid::scene::Scene;
+use mship_liquid::theme::{Theme, Watch};
+
+use crate::daemon::Daemon;
+use crate::input::Input;
+use crate::ui::{App, Screen, Wall, Wish};
+use outside::Pages;
+use pace::{Do, Pace};
+
+pub struct Options {
+    /// the user's theme, followed while we run; the built-in one where it says nothing, or isn't there
+    pub theme: Option<PathBuf>,
+    /// the window's size on a PC; a phone's compositor says it itself
+    pub size: (u32, u32),
+    /// px hidden at the top (a camera cutout)
+    pub inset: u32,
+}
+
+/// Counted for the log (`MSHIP_LOG=debug`): at rest nothing of it grows.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Count {
+    /// turns of the event loop
+    turns: u64,
+    /// questions to the UI
+    asked: u64,
+    drawn: u64,
+}
+
+struct Stage {
+    app: App,
+    theme: Theme,
+    watch: Option<Watch>,
+    renderer: Option<Renderer>,
+    pace: Pace,
+    start: Instant,
+    /// the time the UI knows: only forward
+    told: f64,
+    scene: Option<Scene>,
+    screen: Screen,
+    pages: Pages,
+    /// the on-screen keyboard as the UI wants it
+    keyboard: bool,
+    count: Count,
+    said: (f64, Count),
+}
+
+impl Stage {
+    fn new(daemon: Box<dyn Daemon>, o: &Options) -> Stage {
+        // watched first, then read: a change in between isn't lost
+        let watch = o.theme.as_ref().and_then(|p| Watch::new(p).map_err(|e| log::warn!("theme {}: {e}: changes show at the next start", p.display())).ok());
+        let theme = o.theme.as_ref().and_then(|p| match std::fs::read_to_string(p) {
+            Ok(text) => parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                log::warn!("theme {}: {e}", p.display());
+                None
+            }
+        });
+        let theme = theme.unwrap_or_default();
+        Stage {
+            app: App::new(daemon, theme.clone()),
+            theme,
+            watch,
+            renderer: None,
+            pace: Pace::new(),
+            start: Instant::now(),
+            told: 0.0,
+            scene: None,
+            screen: Screen { px: (0, 0), top_inset_px: o.inset },
+            pages: Pages::default(),
+            keyboard: false,
+            count: Count::default(),
+            said: (0.0, Count::default()),
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// Everything a frame needs on the GPU, before the first one is seen. The context is current.
+    fn prepare(&mut self, gl: impl FnMut(&str) -> *const std::ffi::c_void, px: (u32, u32)) -> Result<(), String> {
+        let t = Instant::now();
+        let mut r = Renderer::new(gl)?;
+        r.warm_up(&self.theme, px)?;
+        self.renderer = Some(r);
+        log::debug!("renderer ready in {} ms", t.elapsed().as_millis());
+        Ok(())
+    }
+
+    fn resize(&mut self, px: (u32, u32)) {
+        if self.screen.px != px {
+            self.screen.px = px;
+            self.pace.spoil();
+        }
+    }
+
+    /// `at`: when it happened, if the system says so.
+    fn input(&mut self, i: Input, at: f64) {
+        self.told = self.told.max(at.min(self.now()));
+        self.app.input(i, self.told);
+        self.pace.wake();
+    }
+
+    /// Ask the UI if it is time, do what it wishes. `can`: the screen takes a picture.
+    fn turn(&mut self, can: bool) -> Do {
+        let now = self.now();
+        if self.app.daemon().due().is_some_and(|t| t <= now) {
+            self.pace.wake();
+        }
+        // without a size there is nothing to lay out
+        if self.screen.px.0 == 0 || !self.pace.due(can, now) {
+            return Do::Nothing;
+        }
+        self.told = self.told.max(now);
+        self.count.asked += 1;
+        let f = self.app.frame(self.screen, self.told, wall());
+        let changed = self.scene.as_ref() != Some(&f.scene);
+        if changed {
+            self.scene = Some(f.scene);
+        }
+        for w in self.app.wishes() {
+            match w {
+                Wish::Keyboard(show) => {
+                    self.keyboard = show;
+                    outside::keyboard(show);
+                }
+                Wish::Page(p) => self.pages.open(&p),
+            }
+        }
+        self.pace.asked(can, changed, f.next, now)
+    }
+
+    /// The last scene into the current surface.
+    fn draw(&mut self) -> Result<(), String> {
+        let (Some(r), Some(s)) = (self.renderer.as_mut(), self.scene.as_ref()) else { return Ok(()) };
+        let flowing = r.draw(s, &self.theme, 0, self.screen.px, self.told)?;
+        self.pace.drawn(flowing);
+        self.count.drawn += 1;
+        Ok(())
+    }
+
+    /// The window has the focus again: whoever had it may have changed the on-screen keyboard.
+    fn focused(&self) {
+        outside::keyboard(self.keyboard);
+    }
+
+    /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, a page's end, or the
+    /// time. What of `fds` is ready comes back.
+    fn sleep(&mut self, can: bool, more: Option<f64>, fds: &[(BorrowedFd, i16)]) -> Result<Vec<bool>, String> {
+        let now = self.now();
+        let daemon = self.app.daemon();
+        let left = [self.pace.sleep(can && self.screen.px.0 > 0, now), daemon.due().map(|t| t - now), more.map(|t| t - now)];
+        let left = left.into_iter().flatten().reduce(f64::min).map(|t| t.max(0.0));
+        let own = [daemon.fd(), self.watch.as_ref().map(Watch::fd)];
+        let mut p: Vec<libc::pollfd> = fds.iter().map(|(fd, events)| pollfd(Some(*fd), *events)).collect();
+        p.extend(own.map(|fd| pollfd(fd, libc::POLLIN)));
+        p.extend(self.pages.fds().map(|fd| pollfd(Some(fd), libc::POLLIN)));
+        self.say(now, left);
+        poll(&mut p, left)?;
+        self.count.turns += 1;
+        let ready = |p: &libc::pollfd| p.revents != 0;
+        let (given, own) = p.split_at(fds.len());
+        if ready(&own[0]) {
+            self.pace.wake();
+        }
+        if ready(&own[1])
+            && let Some(theme) = self.watch.as_mut().and_then(Watch::changed).and_then(|t| parse(&t))
+        {
+            self.app.set_theme(theme.clone());
+            self.theme = theme;
+            self.pace.spoil();
+        }
+        if own[2..].iter().any(ready) {
+            self.pages.reap();
+        }
+        Ok(given.iter().map(ready).collect())
+    }
+
+    /// Before a longer sleep: what was done since the last one.
+    fn say(&mut self, now: f64, left: Option<f64>) {
+        if log::log_enabled!(log::Level::Debug) && left.is_none_or(|t| t > 0.1) && self.count != self.said.1 {
+            let (t, c) = self.said;
+            let sleep = left.map_or("until something comes".into(), |t| format!("{t:.1} s"));
+            log::debug!(
+                "{now:.2}: {} turns, {} questions, {} pictures in {:.2} s; sleeping {sleep}",
+                self.count.turns - c.turns,
+                self.count.asked - c.asked,
+                self.count.drawn - c.drawn,
+                now - t
+            );
+            self.said = (now, self.count);
+        }
+    }
+}
+
+fn parse(text: &str) -> Option<Theme> {
+    match Theme::parse(text) {
+        Ok((t, messages)) => {
+            messages.iter().for_each(|m| log::warn!("theme: {m}"));
+            Some(t)
+        }
+        // half a file while an editor writes it: the look stays
+        Err(e) => {
+            log::warn!("theme: {e}");
+            None
+        }
+    }
+}
+
+fn pollfd(fd: Option<BorrowedFd>, events: i16) -> libc::pollfd {
+    // a negative one is skipped
+    libc::pollfd { fd: fd.map_or(-1, |f| f.as_raw_fd()), events, revents: 0 }
+}
+
+fn poll(p: &mut [libc::pollfd], left: Option<f64>) -> Result<(), String> {
+    let t = left.map(|t| libc::timespec { tv_sec: t as libc::time_t, tv_nsec: (t.fract() * 1e9) as _ });
+    let r = unsafe { libc::ppoll(p.as_mut_ptr(), p.len() as _, t.as_ref().map_or(std::ptr::null(), |t| t), std::ptr::null()) };
+    let e = std::io::Error::last_os_error();
+    if r < 0 {
+        p.iter_mut().for_each(|p| p.revents = 0);
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("waiting for events: {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn wall() -> Wall {
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let t = d.as_secs() as libc::time_t;
+    // localtime, not localtime_r: it looks whether the time zone was changed in the settings
+    let tm = unsafe { libc::localtime(&t).as_ref().copied() };
+    let (hour, minute, second) = tm.map_or((0, 0, 0), |t| (t.tm_hour, t.tm_min, t.tm_sec.min(59)));
+    Wall { hour: hour as u8, minute: minute as u8, left_s: 60.0 - second as f64 - d.subsec_nanos() as f64 / 1e9 }
+}
