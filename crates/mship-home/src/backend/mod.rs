@@ -172,7 +172,9 @@ impl Stage {
         let mut p: Vec<libc::pollfd> = fds.iter().map(|(fd, events)| pollfd(Some(*fd), *events)).collect();
         p.extend(own.map(|fd| pollfd(fd, libc::POLLIN)));
         p.extend(self.pages.fds().map(|fd| pollfd(Some(fd), libc::POLLIN)));
-        self.say(now, left);
+        if can {
+            self.say(now, left);
+        }
         poll(&mut p, left)?;
         self.count.turns += 1;
         let ready = |p: &libc::pollfd| p.revents != 0;
