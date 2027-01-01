@@ -1,11 +1,21 @@
-//! What the UI knows, from mothershipd's topics.
+//! What the UI knows, from mothershipd's topics ([`Feed`] puts it together).
 
+use std::collections::{BTreeMap, HashMap};
+
+use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, Topic, VmInfo, VmList, VoteState};
+use mship_core::status::{HostStatus, WifiStatus};
 use mship_liquid::scene::Image;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+/// where the VMs' folders are
+pub const VMS: &str = "/var/lib/mothership/vms";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
     /// false: mothershipd isn't there, nothing can be started
     pub connected: bool,
+    /// always in the same order: a pill stays where the user knows it
     pub vms: Vec<Vm>,
     pub status: Status,
     /// installs from the store in progress
@@ -14,6 +24,12 @@ pub struct Model {
     pub updates: usize,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
+}
+
+impl Model {
+    pub fn vm(&self, id: &str) -> Option<&Vm> {
+        self.vms.iter().find(|v| v.id == id)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +41,8 @@ pub struct Vm {
     /// its package's name (what an emptied name goes back to)
     pub package_name: String,
     pub state: State,
+    /// also true in a few states that don't say so: one that failed to stop, one that stops
+    pub running: bool,
     /// it has the phone's screen, or the external one
     pub shown: bool,
     pub image: Option<Image>,
@@ -33,6 +51,8 @@ pub struct Vm {
     pub update: Option<String>,
     /// false: its vm.json is missing or broken, it can only be removed
     pub intact: bool,
+    /// the most RAM it gets, None: shares all there is
+    pub memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -66,4 +86,274 @@ pub struct Install {
     pub progress: Option<f32>,
     pub detail: String,
     pub failed: bool,
+}
+
+/// What mothershipd said last, and what has to be remembered to understand it.
+#[derive(Default)]
+pub struct Feed {
+    connected: bool,
+    power: PowerState,
+    vms: Vec<VmInfo>,
+    handover: HandoverState,
+    handles: HandleList,
+    host: Option<HostStatus>,
+    store: StoreStatus,
+    /// names and icons from the store's list, by id
+    shop: HashMap<String, (String, Option<String>)>,
+    clock12: bool,
+    /// the power key's count; the first value is only where it stands
+    menus: Option<u64>,
+    /// why a VM didn't start, until it is started again
+    failed: HashMap<String, String>,
+    /// asked for a moment ago, until mothershipd says so itself: a pill answers the finger at once
+    asked: HashMap<String, State>,
+}
+
+fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
+    serde_json::from_value(v).inspect_err(|e| log::warn!("mothershipd: {e}")).ok()
+}
+
+impl Feed {
+    /// True: the power key was held.
+    pub fn topic(&mut self, t: Topic, v: Value) -> bool {
+        match t {
+            Topic::Power => self.power = parse(v).unwrap_or_default(),
+            Topic::Handover => self.handover = parse(v).unwrap_or_default(),
+            Topic::Handles => self.handles = parse(v).unwrap_or_default(),
+            Topic::Host => self.host = parse(v).or(self.host.take()),
+            Topic::Vms => {
+                if let Some(l) = parse::<VmList>(v) {
+                    self.vms(l.vms);
+                }
+            }
+            Topic::Keys => {
+                let Some(n) = v["power_menu"].as_u64() else { return false };
+                return self.menus.replace(n).is_some_and(|l| n > l);
+            }
+            Topic::Cpu => {}
+        }
+        false
+    }
+
+    fn vms(&mut self, mut new: Vec<VmInfo>) {
+        // a start that ends without the VM running is the only sign of most failures
+        for v in &new {
+            let started = self.vms.iter().any(|o| o.vm == v.vm && o.busy.as_deref() == Some("starting"));
+            if v.running || v.busy.is_some() {
+                self.failed.remove(&v.vm);
+            } else if started {
+                self.failed.entry(v.vm.clone()).or_insert_with(|| "it didn't start".into());
+            }
+        }
+        self.failed.retain(|id, _| new.iter().any(|v| v.vm == *id));
+        self.asked.clear();
+        new.sort_by_key(|v| (!v.manifest, v.vm.clone()));
+        self.vms = new;
+    }
+
+    pub fn connected(&mut self, on: bool) {
+        // everything is unknown again; what the store said stays true
+        let (store, shop) = (std::mem::take(&mut self.store), std::mem::take(&mut self.shop));
+        *self = Feed { connected: on, store, shop, clock12: self.clock12, ..Default::default() };
+    }
+
+    pub fn store(&mut self, s: StoreStatus) {
+        self.store = s;
+    }
+
+    pub fn shop(&mut self, l: mship_core::api::StoreList) {
+        self.shop = l.vms.into_iter().map(|v| (v.id, (v.name, v.icon))).collect();
+    }
+
+    pub fn clock24(&mut self, on: bool) {
+        self.clock12 = !on;
+    }
+
+    pub fn ask(&mut self, vm: &str, s: State) {
+        self.failed.remove(vm);
+        self.asked.insert(vm.into(), s);
+    }
+
+    /// The request was refused (`why`), or answered without anything having changed.
+    pub fn answered(&mut self, vm: &str, why: Option<String>) {
+        let was = self.asked.remove(vm);
+        if let Some(why) = why
+            && was != Some(State::Stopping)
+        {
+            self.failed.insert(vm.into(), why);
+        }
+    }
+
+    fn state(&self, v: &VmInfo) -> State {
+        match v.busy.as_deref() {
+            Some("starting") => return State::Starting,
+            Some("stopping") => return State::Stopping,
+            Some(b) => return State::Busy(b.into()),
+            None => {}
+        }
+        if let Some(s) = self.asked.get(&v.vm) {
+            return s.clone();
+        }
+        let asleep = self.power.participants.get(&v.vm).is_some_and(|e| e.state == VoteState::Suspended);
+        match (v.running, self.failed.get(&v.vm), v.last_stop.as_deref()) {
+            (_, None, Some("failed")) => State::Failed("it didn't stop".into()),
+            (true, ..) if asleep => State::Asleep,
+            (true, ..) => State::Running,
+            (_, Some(why), _) => State::Failed(why.clone()),
+            (.., Some("killed")) => State::Failed("it hung and was killed".into()),
+            _ => State::Off,
+        }
+    }
+
+    pub fn model(&self) -> Model {
+        let has = |h: &str, id: &str| self.handover.holders.get(h).is_some_and(|o| o.rsplit('/').next() == Some(id));
+        let label = |g: &str| self.handles.groups.iter().find(|i| i.name == g).map_or(g, |i| i.label.as_str()).to_string();
+        let vms = self.vms.iter().map(|v| {
+            let id = v.vm.as_str();
+            let icon = self.shop.get(id).and_then(|(_, i)| i.as_deref()).map(std::path::Path::new);
+            Vm {
+                id: id.into(),
+                name: if v.name.trim().is_empty() { id.into() } else { v.name.clone() },
+                package_name: v.package_name.clone().unwrap_or_else(|| v.name.clone()),
+                state: self.state(v),
+                running: v.running,
+                shown: v.running && (has("display", id) || has("display-ext", id)),
+                image: Some(crate::icons::vm(id, None, icon, Some(&std::path::Path::new(VMS).join(id)))),
+                troubles: if v.running { self.handover.troubles(id).iter().map(|(g, why)| (label(g), why.to_string())).collect() } else { vec![] },
+                update: self.store.updates.iter().any(|u| u == id).then(|| self.store.available.get(id).cloned().unwrap_or_default()),
+                intact: v.manifest,
+                memory_mb: v.memory_mb,
+            }
+        });
+        let name = |id: &str| {
+            let own = self.vms.iter().find(|v| v.vm == id).map(|v| v.name.clone());
+            own.or_else(|| self.shop.get(id).map(|s| s.0.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| id.into())
+        };
+        let installs = self.store.jobs.iter().map(|(id, j)| Install {
+            id: id.clone(),
+            name: name(id),
+            progress: (j.phase == "downloading" && j.total > 0).then(|| (j.done as f32 / j.total as f32).clamp(0.0, 1.0)),
+            detail: if j.phase == "downloading" { "downloading".into() } else { j.detail.clone() },
+            failed: j.phase == "failed",
+        });
+        let host = self.host.as_ref();
+        let battery = host.map(|h| &h.battery).filter(|b| b.present);
+        let screen_off = self.power.participants.get("mothershipOS").is_some_and(|v| v.state == VoteState::ScreenOff);
+        Model {
+            connected: self.connected,
+            vms: vms.collect(),
+            status: Status {
+                battery: battery.and_then(|b| b.capacity).map(|c| c.clamp(0, 100) as u32),
+                charging: battery.is_some_and(|b| b.status.as_deref() == Some("Charging")),
+                wifi: host.and_then(|h| bars(&h.wifi)),
+                clock24: !self.clock12,
+            },
+            installs: installs.collect(),
+            updates: self.store.updates.len(),
+            seen: !screen_off && self.handover.holders.get("display").is_none_or(|h| h == "host"),
+        }
+    }
+}
+
+fn bars(w: &WifiStatus) -> Option<u8> {
+    (w.owner == "host" && w.state == "connected").then(|| match w.signal.unwrap_or(-60) {
+        -58.. => 4,
+        -67.. => 3,
+        -75.. => 2,
+        -83.. => 1,
+        _ => 0,
+    })
+}
+
+/// The VMs that run, by name: who is shut down first.
+pub fn running(m: &Model) -> Vec<&str> {
+    m.vms.iter().filter(|v| v.running).map(|v| v.name.as_str()).collect()
+}
+
+/// For tests and pictures: topic `power` with these VMs asleep.
+pub fn asleep(ids: &[&str]) -> Value {
+    let vote = serde_json::json!({"state": "suspended", "may_sleep": true, "demand": {}, "reason": "", "updated": null, "source": "guest"});
+    let p: BTreeMap<&str, &Value> = ids.iter().map(|i| (*i, &vote)).collect();
+    let mut v = serde_json::to_value(PowerState::default()).unwrap_or_default();
+    v["participants"] = serde_json::to_value(p).unwrap_or_default();
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn vm(id: &str, running: bool, busy: Option<&str>, last: Option<&str>) -> Value {
+        json!({"vm": id, "name": id.to_uppercase(), "manifest": true, "running": running, "busy": busy, "last_stop": last,
+               "display_mode": null, "output": "", "workspace": 1, "memory_mb": null})
+    }
+
+    fn state(f: &Feed) -> State {
+        f.model().vms[0].state.clone()
+    }
+
+    #[test]
+    fn a_start_that_ends_without_the_vm_running_failed_until_the_next_one() {
+        let mut f = Feed::default();
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None)]}));
+        assert_eq!(state(&f), State::Off);
+        f.ask("a", State::Starting);
+        assert_eq!(state(&f), State::Starting);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, Some("starting"), None)]}));
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None)]}));
+        assert!(matches!(state(&f), State::Failed(_)));
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, Some("starting"), None)]}));
+        assert_eq!(state(&f), State::Starting);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None)]}));
+        assert_eq!(state(&f), State::Running);
+        f.topic(Topic::Power, asleep(&["a"]));
+        assert_eq!(state(&f), State::Asleep);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, Some("failed"))]}));
+        assert!(matches!(state(&f), State::Failed(_)) && f.model().vms[0].running);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, Some("killed"))]}));
+        assert!(matches!(state(&f), State::Failed(_)));
+    }
+
+    #[test]
+    fn a_refused_start_says_why_and_a_refused_stop_leaves_it_running() {
+        let mut f = Feed::default();
+        f.topic(Topic::Vms, json!({"vms": [vm("a", false, None, None), vm("b", true, None, None)]}));
+        f.ask("a", State::Starting);
+        f.answered("a", Some("no memory".into()));
+        assert_eq!(state(&f), State::Failed("no memory".into()));
+        f.ask("b", State::Stopping);
+        f.answered("b", Some("no".into()));
+        assert_eq!(f.model().vms[1].state, State::Running);
+    }
+
+    #[test]
+    fn the_order_stays_whatever_runs() {
+        let mut f = Feed::default();
+        let ids = |f: &Feed| f.model().vms.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+        f.topic(Topic::Vms, json!({"vms": [vm("b", true, None, None), vm("a", false, None, None)]}));
+        let was = ids(&f);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None), vm("b", false, None, None)]}));
+        assert_eq!(ids(&f), was);
+    }
+
+    #[test]
+    fn the_power_keys_first_count_opens_nothing() {
+        let mut f = Feed::default();
+        assert!(!f.topic(Topic::Keys, json!({"power_menu": 3})));
+        assert!(!f.topic(Topic::Keys, json!({"power_menu": 3})));
+        assert!(f.topic(Topic::Keys, json!({"power_menu": 4})));
+    }
+
+    #[test]
+    fn seen_unless_a_vm_has_the_display_or_the_screen_is_off() {
+        let mut f = Feed::default();
+        assert!(f.model().seen);
+        f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None)]}));
+        f.topic(Topic::Handover, json!({"holders": {"display": "/var/lib/mothership/vms/a"}, "assoc": {}}));
+        assert!(!f.model().seen && f.model().vms[0].shown);
+        f.topic(Topic::Handover, json!({"holders": {"display": "host"}, "assoc": {}}));
+        assert!(f.model().seen);
+    }
 }

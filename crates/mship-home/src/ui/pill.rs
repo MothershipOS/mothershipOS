@@ -1,0 +1,303 @@
+//! A VM's pill: its look for each state, and the way from one look to the next.
+
+use mship_liquid::anim::Spring;
+use mship_liquid::geom::{Color, Rect, Vec2, vec2};
+use mship_liquid::scene::{Fill, Glass, Ink, Item, Layer, Material, Next, Picture, Shape};
+use mship_liquid::theme::Theme;
+
+use super::kit::{Act, Cx, Out, mix, mix_rect, scaled, smooth};
+use super::layout;
+use crate::model::{State, Vm};
+
+/// Everything of a pill that has a value in every state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    glass: Material,
+    icon_saturation: f32,
+    icon_opacity: f32,
+    name: Color,
+    state: Color,
+    glow: f32,
+    wet: f32,
+    /// the launch drop's tint and its symbol
+    drop: Color,
+    symbol: Color,
+    /// the liquid in it
+    fill: Color,
+}
+
+impl Look {
+    fn of(v: &Vm, t: &Theme) -> Look {
+        let (g, x, i) = (&t.glass, &t.text, &t.icon);
+        let on = Look {
+            glass: g.on,
+            icon_saturation: 1.0,
+            icon_opacity: 1.0,
+            name: x.bright,
+            state: x.normal,
+            glow: x.glow,
+            wet: 1.0,
+            drop: x.normal.alpha(0.30),
+            symbol: i.symbol_on,
+            fill: x.normal.alpha(0.0),
+        };
+        let off = Look {
+            glass: g.off,
+            icon_saturation: i.off_saturation,
+            icon_opacity: i.off_opacity,
+            name: x.off,
+            state: x.off.alpha(0.8),
+            glow: 0.0,
+            wet: 0.0,
+            drop: i.symbol_off.alpha(0.12),
+            symbol: i.symbol_off,
+            fill: x.off.alpha(0.0),
+        };
+        let asleep = Look {
+            glass: g.asleep,
+            icon_saturation: i.asleep_saturation,
+            icon_opacity: i.asleep_opacity,
+            name: x.normal,
+            state: x.dim,
+            glow: x.glow * 0.3,
+            wet: 0.6,
+            drop: x.dim.alpha(0.22),
+            symbol: i.symbol_on.mix(i.symbol_off, 0.4),
+            fill: x.normal.alpha(0.0),
+        };
+        match &v.state {
+            _ if !v.intact => Look { glass: g.failed, state: x.error, ..off },
+            State::Running if !v.troubles.is_empty() => Look { state: x.warn, ..on },
+            State::Running => on,
+            State::Asleep => asleep,
+            State::Off => off,
+            State::Starting => Look { fill: x.normal.alpha(0.42), name: x.normal, icon_saturation: 0.7, icon_opacity: 0.8, ..on },
+            State::Stopping => Look { fill: x.off.alpha(0.35), state: x.off, icon_opacity: 0.7, ..asleep },
+            State::Busy(_) => Look { fill: x.warn.alpha(0.25), state: x.warn, ..asleep },
+            State::Failed(_) => {
+                let name = x.error.mix(x.bright, 0.45);
+                Look { glass: g.failed, icon_saturation: 0.35, icon_opacity: 0.7, name, state: x.error, glow: x.glow * 0.4, wet: 0.7, drop: x.error.alpha(0.2), symbol: i.symbol_on, fill: x.error.alpha(0.0) }
+            }
+        }
+    }
+
+    fn mix(self, o: Look, t: f32) -> Look {
+        Look {
+            glass: self.glass.mix(o.glass, t),
+            icon_saturation: mix(self.icon_saturation, o.icon_saturation, t),
+            icon_opacity: mix(self.icon_opacity, o.icon_opacity, t),
+            name: self.name.mix(o.name, t),
+            state: self.state.mix(o.state, t),
+            glow: mix(self.glow, o.glow, t),
+            wet: mix(self.wet, o.wet, t),
+            drop: self.drop.mix(o.drop, t),
+            symbol: self.symbol.mix(o.symbol, t),
+            fill: self.fill.mix(o.fill, t),
+        }
+    }
+}
+
+/// What the state line says.
+pub fn words(v: &Vm) -> String {
+    match &v.state {
+        _ if !v.intact => "damaged".into(),
+        State::Off => "off".into(),
+        State::Starting => "starting…".into(),
+        State::Running if !v.troubles.is_empty() => format!("{}: trouble", v.troubles[0].0),
+        State::Running if v.shown => "has the screen".into(),
+        State::Running => "running".into(),
+        State::Asleep => "asleep".into(),
+        State::Stopping => "stopping…".into(),
+        State::Busy(b) => format!("{b}…"),
+        State::Failed(why) => why.clone(),
+    }
+}
+
+/// What the launch drop does, and its symbol; None: nothing now.
+pub fn launch(v: &Vm) -> Option<(&'static str, Act)> {
+    let id = v.id.clone();
+    match &v.state {
+        _ if !v.intact => None,
+        State::Starting | State::Stopping | State::Busy(_) => None,
+        State::Asleep => Some(("wake", Act::Wake(id))),
+        _ if v.running => Some(("show", Act::Show(id))),
+        _ => Some(("play", Act::Start(id))),
+    }
+}
+
+fn flows(s: &State) -> bool {
+    matches!(s, State::Starting | State::Stopping | State::Busy(_))
+}
+
+pub struct Pill {
+    pub id: String,
+    /// its place in the list (dp), before scrolling
+    pub y: Spring,
+    /// 0: not there yet
+    pub there: Spring,
+    from: Look,
+    look: Look,
+    /// 0..1 on the way from `from` to `look`
+    t: f32,
+    state: State,
+    /// when that state began
+    since: f64,
+    symbol: &'static str,
+    old_symbol: &'static str,
+    /// 1: the launch drop hangs on the pill, 0: it is one with it
+    drop: Spring,
+    level: f32,
+    phase: f32,
+}
+
+impl Pill {
+    /// `born`: it grows in (else it has always been there).
+    pub fn new(v: &Vm, t: &Theme, y: f32, born: bool, now: f64) -> Pill {
+        let look = Look::of(v, t);
+        let symbol = launch(v).map_or("play", |l| l.0);
+        Pill {
+            id: v.id.clone(),
+            y: Spring::at(y),
+            there: if born { Spring { value: 0.0, velocity: 0.0, target: 1.0 } } else { Spring::at(1.0) },
+            from: look,
+            look,
+            t: 1.0,
+            state: v.state.clone(),
+            since: now,
+            symbol,
+            old_symbol: symbol,
+            drop: Spring::at(if launch(v).is_some() { 1.0 } else { 0.0 }),
+            level: if flows(&v.state) { 0.5 } else { 0.0 },
+            phase: 0.0,
+        }
+    }
+
+    fn now(&self) -> Look {
+        self.from.mix(self.look, smooth(self.t))
+    }
+
+    pub fn material(&self) -> Material {
+        self.now().glass
+    }
+
+    /// Towards what the VM is now.
+    pub fn update(&mut self, v: &Vm, t: &Theme, now: f64) {
+        let look = Look::of(v, t);
+        let symbol = launch(v).map_or(self.symbol, |l| l.0);
+        if look != self.look || symbol != self.symbol {
+            (self.from, self.look, self.t) = (self.now(), look, 0.0);
+            (self.old_symbol, self.symbol) = (self.symbol, symbol);
+        }
+        if std::mem::discriminant(&self.state) != std::mem::discriminant(&v.state) {
+            self.since = now;
+            if matches!(v.state, State::Starting) {
+                self.level = 0.0;
+            }
+        }
+        self.state = v.state.clone();
+        self.drop.target = if launch(v).is_some() { 1.0 } else { 0.0 };
+    }
+
+    /// Where the liquid stands: nobody knows how long a start takes, so it rises ever slower.
+    fn liquid(&mut self, cx: &Cx, color: Color) -> Option<Fill> {
+        let s = (cx.now - self.since) as f32;
+        let want = match self.state {
+            State::Starting => 0.10 + 0.82 * (1.0 - (-s / 5.0).exp()),
+            State::Stopping => 0.08 + 0.84 * (-s / 3.0).exp(),
+            State::Busy(_) => 0.5,
+            State::Running | State::Asleep => 1.08,
+            _ => 0.0,
+        };
+        if color.a < 0.004 {
+            self.level = want;
+            return None;
+        }
+        self.level += (want - self.level) * (1.0 - (-cx.dt * 5.0).exp());
+        self.phase = (self.phase + cx.dt * cx.theme.motion.wave_speed) % std::f32::consts::TAU;
+        Some(Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
+    }
+
+    /// `lift`: how much of it is gone because its page grows out of it.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, lift: f32) {
+        let t = cx.theme;
+        if self.t < 1.0 {
+            self.t = (self.t + cx.dt / t.motion.state_time.max(0.01)).min(1.0);
+            out.due(Next::Now);
+        }
+        if flows(&self.state) {
+            out.due(Next::Now);
+        }
+        let k = self.now();
+        let drop = out.spring(cx, &mut self.drop, t.motion.spring_time, t.motion.spring_damping * 0.8);
+        let there = out.spring(cx, &mut self.there, t.motion.spring_time, t.motion.spring_damping);
+        let fill = self.liquid(cx, k.fill);
+        if r.bottom() < -20.0 || r.y > cx.m.size.y + 20.0 {
+            return;
+        }
+
+        let open = Act::Edit(v.id.clone());
+        let p = layout::pill(&cx.m, t, r, &v.name, &words(v));
+        let size = cx.give(&open) * mix(0.85, 1.0, there);
+        let alpha = (there * (1.0 - lift)).clamp(0.0, 1.0);
+        let moved = size != 1.0 || alpha != 1.0;
+        if moved {
+            // a layer grows around the screen's middle: put the pill's middle back
+            let mid = cx.m.size * 0.5;
+            out.push(Layer { scale: size, offset: (r.center() - mid) * (1.0 - size), opacity: alpha, ..Layer::default() });
+        }
+
+        // the body takes the drop in, and gives it back
+        let whole = Rect { w: r.w, ..p.body };
+        let inner = Rect::round(vec2(r.right() - r.h / 2.0, r.center().y), p.launch.w * 0.8);
+        let body = mix_rect(whole, p.body, drop.clamp(0.0, 1.0));
+        let (act, press) = match launch(v) {
+            Some((_, a)) => (Some(a.clone()), cx.press(&a)),
+            None => (None, None),
+        };
+        let squeeze = 1.0 - 0.10 * press.map_or(0.0, |p| p.1);
+        let round = scaled(mix_rect(inner, p.launch, drop), squeeze);
+        let clear = k.drop.alpha(drop.clamp(0.0, 1.0));
+        let shape = |rect: Rect, radius: f32, tint: Color| Shape { rect, radius, tint };
+        out.items.push(Item::Glass(Glass {
+            shapes: vec![
+                shape(body, t.layout.pill_radius.min(r.h / 2.0), super::kit::CLEAR),
+                shape(round, round.w / 2.0, clear),
+                shape(p.edit, p.edit.w / 2.0, k.drop.alpha(0.5)),
+            ],
+            melt: t.motion.melt_distance,
+            material: k.glass,
+            press: press.or(cx.press(&open)),
+            fill,
+        }));
+
+        if let Some(image) = &v.image {
+            out.items.push(Item::Picture(Picture { image: image.clone(), rect: p.icon, opacity: k.icon_opacity, saturation: k.icon_saturation, tint: None }));
+        }
+        let ink = |color: Color| Ink { color, glow: k.glow, wet: k.wet };
+        out.lines("name", &v.id, &p.name, ink(k.name));
+        out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state) });
+
+        let s = smooth(self.t);
+        let seen = ((drop - 0.35) / 0.65).clamp(0.0, 1.0);
+        let at: Vec2 = round.center();
+        let side = p.launch.w * 0.40 * squeeze;
+        if self.old_symbol != self.symbol {
+            out.symbol(self.old_symbol, scaled(Rect::round(at, side), 1.0 - 0.4 * s), k.symbol, (1.0 - s) * seen);
+            out.symbol(self.symbol, scaled(Rect::round(at, side), 0.6 + 0.4 * s), k.symbol, s * seen);
+        } else {
+            out.symbol(self.symbol, Rect::round(at, side), k.symbol, seen);
+        }
+        out.symbol("edit", scaled(p.edit, 0.5), k.symbol, 0.85);
+        if moved {
+            out.pop();
+        }
+
+        if lift < 0.5 {
+            out.hit(r, false, open.clone());
+            out.hit(p.edit_touch, true, open);
+            if let Some(a) = act {
+                out.hit(p.launch, true, a);
+            }
+        }
+    }
+}

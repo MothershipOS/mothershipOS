@@ -1,0 +1,140 @@
+//! The home screen: status line, title, the pills, the two round buttons.
+
+use mship_liquid::geom::{Rect, Vec2, rect, vec2};
+use mship_liquid::scene::{Face, Ink, Layer, Next};
+
+use super::Wall;
+use super::kit::{Act, Cx, Out, button, round_button};
+use super::layout::{self, Line};
+use super::pill::Pill;
+use super::scroll::Scroll;
+use crate::model::Model;
+
+#[derive(Default)]
+pub struct Home {
+    pub pills: Vec<Pill>,
+    pub scroll: Scroll,
+    /// the first list is simply there; later ones grow in
+    filled: bool,
+}
+
+pub fn clock(w: Wall, h24: bool) -> String {
+    if h24 { format!("{:02}:{:02}", w.hour, w.minute) } else { format!("{}:{:02}", (w.hour + 11) % 12 + 1, w.minute) }
+}
+
+fn summary(m: &Model) -> String {
+    let n = m.vms.len();
+    let on = m.vms.iter().filter(|v| v.running).count();
+    let mut s = match n {
+        _ if !m.connected => return "mothershipd isn't running".into(),
+        0 => return "no VMs yet".into(),
+        1 => format!("1 VM, {}", if on == 1 { "running" } else { "off" }),
+        _ => format!("{n} VMs, {}", if on == 0 { "all off".into() } else { format!("{on} running") }),
+    };
+    match m.updates {
+        0 => {}
+        1 => s += ", 1 update",
+        u => s += &format!(", {u} updates"),
+    }
+    s
+}
+
+impl Home {
+    /// Pills for the VMs there are now.
+    pub fn sync(&mut self, cx: &Cx) {
+        let l = layout::home(&cx.m, cx.theme, cx.model.vms.len());
+        self.pills.retain(|p| cx.model.vm(&p.id).is_some());
+        for (i, v) in cx.model.vms.iter().enumerate() {
+            let y = l.pills[i].y;
+            match self.pills.iter_mut().find(|p| p.id == v.id) {
+                Some(p) => {
+                    p.update(v, cx.theme, cx.now);
+                    p.y.target = y;
+                }
+                None => self.pills.push(Pill::new(v, cx.theme, y, self.filled, cx.now)),
+            }
+        }
+        self.filled |= cx.model.connected;
+        self.scroll.max = l.scroll;
+    }
+
+    pub fn place(&self, cx: &Cx, id: &str) -> Option<Rect> {
+        let p = self.pills.iter().find(|p| p.id == id)?;
+        let l = &cx.theme.layout;
+        Some(rect(l.margin, p.y.value - self.scroll.pos, cx.m.size.x - 2.0 * l.margin, l.pill_height))
+    }
+
+    /// `lifted`: the VM whose page grows out of its pill, and how far.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, wall: Wall, lifted: Option<(&str, f32)>) {
+        let (t, m) = (cx.theme, &cx.m);
+        let l = layout::home(m, t, cx.model.vms.len());
+        self.scroll.step(cx.dt, t.motion.scroll_friction);
+        if self.scroll.moving() {
+            out.due(Next::Now);
+        }
+        let up = vec2(0.0, -self.scroll.pos);
+
+        let scrolls = l.scroll > 0.0 || self.scroll.pos != 0.0;
+        if scrolls {
+            // fades out below the status line, and below the screen's edge where nobody sees it
+            let top = l.status.y + 4.0;
+            let f = 30.0;
+            out.push(Layer { clip: Some(rect(0.0, top, m.size.x, m.size.y - top + f * 0.5)), feather: f, ..Layer::default() });
+        }
+        let title = Line::new(m, "mothershipOS", l.title + up, Face::Bold, t.text.title_dot);
+        out.line("title", "", &title, cx.ink(t.text.bright));
+        let sub = Line::new(m, &summary(cx.model), l.subtitle + up, Face::Regular, t.text.body_dot);
+        out.line("subtitle", "", &sub, Ink { color: t.text.dim, glow: 0.0, wet: 0.6 });
+
+        for p in &mut self.pills {
+            let Some(v) = cx.model.vm(&p.id) else { continue };
+            let y = out.spring(cx, &mut p.y, t.motion.spring_time, 1.0);
+            let r = rect(t.layout.margin, y, m.size.x - 2.0 * t.layout.margin, t.layout.pill_height).moved(up);
+            let lift = lifted.filter(|(id, _)| *id == p.id).map_or(0.0, |(_, k)| k);
+            p.draw(cx, out, v, r, lift);
+        }
+        if cx.model.vms.is_empty() && cx.model.connected {
+            let r = rect(l.empty.x, l.empty.y, l.empty.w, 84.0);
+            button(cx, out, r.moved(up), "plus", "Add your first VM", super::kit::Tone::Main, Act::Add);
+        }
+        if scrolls {
+            out.pop();
+        }
+
+        self.status(cx, out, l.status, wall);
+        round_button(cx, out, l.settings, "settings", Act::Settings);
+        round_button(cx, out, l.add, "plus", Act::Add);
+    }
+
+    /// From the right: time, battery, Wi-Fi.
+    fn status(&self, cx: &Cx, out: &mut Out, r: Rect, wall: Wall) {
+        let (t, s) = (cx.theme, &cx.model.status);
+        let ink = t.text.bright;
+        let mid = r.center().y;
+        let line = Line::new(&cx.m, &clock(wall, s.clock24), Vec2::default(), Face::Regular, t.text.body_dot);
+        let mut x = r.right() - line.size.x;
+        out.line("clock", "", &Line { pos: vec2(x, mid - line.size.y / 2.0), ..line }, cx.ink(ink));
+        if let Some(b) = s.battery {
+            // lying, like Android's: a shell, what is in it, its pole
+            let (w, h) = (26.0, 13.0);
+            x -= 10.0 + w + 2.5;
+            let shell = rect(x, mid - h / 2.0, w, h);
+            let color = if s.charging { t.text.normal } else if b <= 15 { t.text.error } else { ink };
+            out.solid(shell, 4.0, ink.alpha(0.28));
+            out.solid(rect(shell.right() + 1.0, mid - 2.5, 1.8, 5.0), 0.9, ink.alpha(0.45));
+            let inner = shell.grown(-1.5);
+            out.solid(Rect { w: (inner.w * b as f32 / 100.0).max(3.0), ..inner }, 2.7, color);
+            let text = Line::new(&cx.m, &format!("{b}"), Vec2::default(), Face::Small, t.text.small_dot);
+            x -= text.size.x + 6.0;
+            out.line("battery", "", &Line { pos: vec2(x, mid - text.size.y / 2.0), ..text }, Ink { color: ink, glow: 0.0, wet: 0.5 });
+            if s.charging {
+                x -= 13.0;
+                out.symbol("bolt", rect(x, mid - 7.0, 14.0, 14.0), t.text.normal, 1.0);
+            }
+        }
+        if let Some(w) = s.wifi {
+            x -= 8.0 + 17.0;
+            out.symbol(&format!("wifi-{}", w.min(4)), rect(x, mid - 8.5, 17.0, 17.0), ink, 1.0);
+        }
+    }
+}
