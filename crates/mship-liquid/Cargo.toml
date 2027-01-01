@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "mship-liquid-bench"
+path = "src/bin/bench.rs"
+
 [dependencies]
 libc.workspace = true
 log.workspace = true
