@@ -1,0 +1,255 @@
+//! What the renderer draws, looked at pixel by pixel. Needs a GPU (or MSHIP_SOFTWARE_GL=1); without one each test says so and passes.
+
+use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
+use mship_liquid::offscreen::Offscreen;
+use mship_liquid::sample::{self, Look};
+use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
+use mship_liquid::theme::Theme;
+
+const PX: (u32, u32) = (786, 800);
+/// two px a dp
+const SIZE: Vec2 = vec2(393.0, 400.0);
+
+fn gpu(px: (u32, u32)) -> Option<Offscreen> {
+    Offscreen::new(px).map_err(|e| println!("skipped: {e}")).ok()
+}
+
+fn scene(items: Vec<Item>) -> Scene {
+    Scene { size: SIZE, items, ..Default::default() }
+}
+
+/// The scene once all its text rests.
+fn rest(o: &mut Offscreen, s: &Scene, t: &Theme, now: &mut f64) -> Vec<u8> {
+    for _ in 0..200 {
+        *now += 0.1;
+        if !o.draw(s, t, *now).unwrap() {
+            return o.pixels();
+        }
+    }
+    panic!("the text never rests");
+}
+
+fn at(v: &[u8], x: f32, y: f32) -> [i32; 3] {
+    let i = ((y * 2.0) as usize * PX.0 as usize + (x * 2.0) as usize) * 4;
+    [v[i] as i32, v[i + 1] as i32, v[i + 2] as i32]
+}
+
+/// how many pixels in `r` (dp) differ by more than `by`
+fn differ(a: &[u8], b: &[u8], r: Rect, by: i32) -> usize {
+    let mut n = 0;
+    for y in 0..(r.h * 2.0) as usize {
+        for x in 0..(r.w * 2.0) as usize {
+            let (x, y) = (r.x + x as f32 / 2.0, r.y + y as f32 / 2.0);
+            let (p, q) = (at(a, x, y), at(b, x, y));
+            n += (0..3).any(|i| (p[i] - q[i]).abs() > by) as usize;
+        }
+    }
+    n
+}
+
+fn glass(theme: &Theme, r: Rect) -> Glass {
+    Glass { shapes: vec![Shape { rect: r, radius: 20.0, tint: Color::hex(0) }], melt: 0.0, material: theme.glass.on, press: None, fill: None }
+}
+
+fn word(text: &str, dot: f32, face: Face) -> Text {
+    Text { id: 7, text: text.into(), pos: vec2(30.0, 60.0), face, dot, ink: Ink { color: Color::hex(0x7dffb0ff), glow: 0.5, wet: 1.0 } }
+}
+
+#[test]
+fn every_item_is_seen_where_it_should_be_and_nowhere_else() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let empty = rest(&mut o, &scene(vec![]), &t, &mut now);
+    assert!(empty.chunks(4).any(|p| p[1] > 20), "no background");
+    let r = rect(100.0, 100.0, 120.0, 60.0);
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2 1"><rect width="2" height="1" fill="white"/></svg>"#;
+    let picture = Picture { image: sample::image("test", svg), rect: r, opacity: 1.0, saturation: 1.0, tint: Some(Color::hex(0xff0000ff)) };
+    let items = [
+        Item::Glass(glass(&t, r)),
+        Item::Solid(Solid { rect: r, radius: 4.0, color: Color::hex(0x2040ffff) }),
+        Item::Picture(picture),
+        Item::Text(Text { pos: vec2(100.0, 100.0), ..word("MMMM", 2.5, Face::Bold) }),
+    ];
+    for i in items {
+        let v = rest(&mut o, &scene(vec![i.clone()]), &t, &mut now);
+        assert!(differ(&v, &empty, r, 24) > 200, "nothing of {i:?}");
+        assert_eq!(differ(&v, &empty, rect(0.0, 250.0, 390.0, 140.0), 2), 0, "{i:?} far from its place");
+        // the layers: moved, clipped away, faded out
+        let moved = Layer { offset: vec2(0.0, 200.0), ..Default::default() };
+        let v = rest(&mut o, &scene(vec![Item::Push(moved), i.clone(), Item::Pop]), &t, &mut now);
+        assert!(differ(&v, &empty, r.moved(vec2(0.0, 200.0)), 24) > 200 && differ(&v, &empty, rect(0.0, 0.0, 390.0, 200.0), 2) == 0, "{i:?} not moved");
+        for gone in [Layer { clip: Some(rect(0.0, 0.0, 393.0, 50.0)), ..Default::default() }, Layer { opacity: 0.0, ..Default::default() }] {
+            let v = rest(&mut o, &scene(vec![Item::Push(gone), i.clone(), Item::Pop]), &t, &mut now);
+            assert_eq!(differ(&v, &empty, rect(0.0, 0.0, 390.0, 390.0), 0), 0, "{i:?} seen in {gone:?}");
+        }
+    }
+}
+
+#[test]
+fn a_feathered_clip_fades_its_edge() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let layer = Layer { clip: Some(rect(0.0, 100.0, 393.0, 200.0)), feather: 40.0, ..Default::default() };
+    let s = scene(vec![Item::Push(layer), Item::Solid(Solid { rect: rect(0.0, 0.0, 393.0, 400.0), radius: 0.0, color: Color::hex(0xffffffff) }), Item::Pop]);
+    let v = rest(&mut o, &s, &t, &mut 0.0);
+    let column: Vec<i32> = [99.0, 102.0, 120.0, 139.0, 200.0, 261.0, 280.0, 298.0, 301.0].map(|y| at(&v, 200.0, y)[0]).into();
+    assert!(column[..5].is_sorted() && column[4..].iter().rev().is_sorted() && column[4] == 255 && column[1] < 40 && (100..160).contains(&column[2]), "{column:?}");
+}
+
+#[test]
+fn a_vm_that_is_off_is_grey() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let n = sample::LOOKS.iter().position(|l| l.2 == Look::Off).unwrap();
+    let mut items = vec![];
+    sample::pill(&t, n, 100.0, &mut items);
+    let v = rest(&mut o, &scene(items), &t, &mut 0.0);
+    for y in (110..200).step_by(3) {
+        for x in (80..310).step_by(3) {
+            let p = at(&v, x as f32, y as f32);
+            assert!(p.iter().max().unwrap() - p.iter().min().unwrap() < 20, "{x} {y} {p:?}");
+        }
+    }
+}
+
+#[test]
+fn a_scene_that_rests_asks_for_no_frame_and_is_the_same_again() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let home = sample::home(&t, PX, 3, 0.0, "21:07");
+    for s in [home.clone(), sample::sheet(&t, home, 1.0)] {
+        assert!(o.draw(&s, &t, now).unwrap(), "new text doesn't flow");
+        let a = rest(&mut o, &s, &t, &mut now);
+        now += 7.0;
+        assert!(!o.draw(&s, &t, now).unwrap());
+        assert!(a == o.pixels(), "the second picture differs");
+        let passes = &o.renderer.stats().passes;
+        assert!(passes.len() == 1 && passes[0].name == "screen", "{passes:?}");
+    }
+}
+
+#[test]
+fn letters_keep_their_holes_and_their_strokes() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let empty = rest(&mut o, &scene(vec![]), &t, &mut now);
+    for face in [Face::Small, Face::Regular, Face::Bold] {
+        for dot in [1.5, 4.0] {
+            for c in ['e', 'a', '8', 'o', 'B', 'g'] {
+                let mut w = word(&c.to_string(), dot, face);
+                w.ink.glow = 0.0;
+                let v = rest(&mut o, &scene(vec![Item::Text(w.clone())]), &t, &mut now);
+                let g = mship_liquid::font::glyph(face, c);
+                let left = mship_liquid::font::place(&c.to_string(), face).0[0].1;
+                let light = |x: i32, y: i32| {
+                    let p = vec2(w.pos.x + ((left + x) as f32 + 0.5) * dot, w.pos.y + (y as f32 + 0.5) * dot);
+                    at(&v, p.x, p.y)[1] - at(&empty, p.x, p.y)[1]
+                };
+                let on = |x: i32, y: i32| x >= 0 && y >= 0 && g.on(x as u32, y as u32);
+                for y in 0..g.h as i32 {
+                    for x in 0..g.w as i32 {
+                        if on(x, y) {
+                            assert!(light(x, y) > 60, "{face:?} {c} at {dot}: the stroke is broken at {x} {y}");
+                        } else if (-1..=1).all(|d| !on(x + d, y)) && [-1, 1].iter().all(|d| !on(x, y + d)) {
+                            assert!(light(x, y) < 40, "{face:?} {c} at {dot}: closed at {x} {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_text_ends_like_a_new_one() {
+    let t = Theme::default();
+    for (a, b) in [("09:59", "10:00"), ("off", "starting\u{2026}"), ("PixelOS 17", "Work"), ("", "x"), ("x", "")] {
+        let (Some(mut o), Some(mut p)) = (gpu(PX), gpu(PX)) else { return };
+        let mut now = 0.0;
+        let [sa, sb] = [a, b].map(|w| scene(vec![Item::Text(word(w, 2.5, Face::Bold))]));
+        rest(&mut o, &sa, &t, &mut now);
+        // changed back and again on the way
+        now += 0.1;
+        assert!(o.draw(&sb, &t, now).unwrap() || b.is_empty(), "{a} -> {b} doesn't flow");
+        for s in [&sa, &sb] {
+            now += 0.1;
+            o.draw(s, &t, now).unwrap();
+        }
+        let changed = rest(&mut o, &sb, &t, &mut now);
+        let new = rest(&mut p, &sb, &t, &mut 0.0);
+        assert_eq!(differ(&changed, &new, rect(0.0, 0.0, 393.0, 400.0), 2), 0, "{a} -> {b}");
+    }
+}
+
+#[test]
+fn a_page_below_a_sheet_follows_what_happens_on_it() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let sheet = |c: u32| {
+        let below = Item::Solid(Solid { rect: rect(40.0, 40.0, 300.0, 300.0), radius: 0.0, color: Color::hex(c) });
+        let over = Item::Glass(glass(&t, rect(100.0, 100.0, 180.0, 180.0)));
+        scene(vec![below, Item::Backdrop { blur: 1.0, dim: Color::hex(0) }, over])
+    };
+    let red = rest(&mut o, &sheet(0xff0000ff), &t, &mut now);
+    let blue = rest(&mut o, &sheet(0x0000ffff), &t, &mut now);
+    for (x, y) in [(190.0, 190.0), (60.0, 190.0)] {
+        let (r, b) = (at(&red, x, y), at(&blue, x, y));
+        assert!(r[0] > r[2] + 40 && b[2] > b[0] + 40, "{x} {y}: {r:?} {b:?}");
+    }
+}
+
+#[test]
+fn no_shader_is_made_after_the_warm_up() {
+    let px = (1080, 2160);
+    let Some(mut o) = gpu(px) else { return };
+    let t = Theme::default();
+    o.renderer.warm_up(&t, px).unwrap();
+    for i in 0..80 {
+        let open = (i as f32 / 20.0 - 1.0).clamp(0.0, 1.0);
+        let mut s = sample::home(&t, px, 8, i as f32, if i % 40 < 20 { "09:59" } else { "10:00" });
+        if open > 0.0 {
+            s = sample::sheet(&t, s, open);
+        }
+        o.draw(&s, &t, i as f64 / 60.0).unwrap();
+        assert_eq!(o.renderer.stats().programs, 0, "frame {i}");
+    }
+}
+
+#[test]
+fn odd_sizes_and_values_dont_matter() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let (zero, nan) = (rect(50.0, 50.0, 0.0, 0.0), f32::NAN);
+    let mut thin = glass(&t, rect(20.0, 20.0, 200.0, 0.5));
+    thin.fill = Some(Fill { level: 2.0, color: Color::hex(!0), phase: 1e9, wave: 0.0 });
+    let mut many = glass(&t, rect(20.0, 20.0, 50.0, 50.0));
+    many.shapes = vec![many.shapes[0]; 30];
+    many.press = Some((vec2(0.0, 0.0), 5.0));
+    let bare = Glass { shapes: vec![], ..many.clone() };
+    let broken = Picture { image: sample::image("broken", "<svg"), rect: rect(0.0, 0.0, 30.0, 30.0), opacity: 1.0, saturation: 1.0, tint: None };
+    let items = vec![
+        Item::Pop,
+        Item::Glass(glass(&t, zero)),
+        Item::Glass(thin),
+        Item::Glass(many),
+        Item::Glass(bare),
+        Item::Glass(glass(&t, rect(nan, 0.0, nan, 10.0))),
+        Item::Solid(Solid { rect: zero, radius: 3.0, color: Color::hex(!0) }),
+        Item::Solid(Solid { rect: rect(0.0, 0.0, 1e9, 1e9), radius: 1e9, color: Color::hex(0xffffff10) }),
+        Item::Picture(broken),
+        Item::Text(word(&"long ".repeat(3000), 1.0, Face::Small)),
+        Item::Text(word("\u{1F600}\n\t", 0.0, Face::Small)),
+        Item::Push(Layer { scale: 0.0, ..Default::default() }),
+        Item::Text(word("none", 1.0, Face::Small)),
+        Item::Backdrop { blur: 7.0, dim: Color::hex(!0) },
+    ];
+    for now in [0.0, 1.0, 2.0] {
+        o.draw(&scene(items.clone()), &t, now).unwrap();
+    }
+    o.draw(&Scene::default(), &t, 3.0).unwrap();
+    o.renderer.draw(&scene(items), &t, 0, (0, 0), 4.0).unwrap();
+}
