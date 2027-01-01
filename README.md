@@ -23,9 +23,9 @@
 | Touch | Works | Works |
 | Wi-Fi | Works, but see below | Works |
 | Bluetooth | Works | Works |
-| Mobile data, SMS | Works | Needs work |
-| Sound of calls | Not implemented | Not implemented |
-| Speaker, microphones | Works | Not implemented |
+| Mobile data, SMS | Works | Works |
+| Calls with sound | Not implemented | Works, but see below |
+| Speaker, microphones | Works | Works |
 | Cameras | Works | Works |
 | Video decoding | Works | Not verified |
 | Charging | Works | Needs work |
@@ -40,6 +40,8 @@
 | Battery use asleep | Needs work | Needs work |
 
 - **Broken:** when the nio's Wi-Fi firmware crashes, Wi-Fi is gone until a restart.
+- **Needs work:** the Mi MIX 2S has no proximity sensor and no headset in calls yet; waking on a call or an SMS and emergency
+  calls are not tested.
 - **Needs work:** asleep, neither phone's chip reaches its deepest sleep state.
 - **Not implemented:** a release ([what is missing](docs/compat.md)).
 
