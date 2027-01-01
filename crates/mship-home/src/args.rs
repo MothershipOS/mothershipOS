@@ -22,6 +22,8 @@ pub struct Args {
     pub theme: Option<PathBuf>,
     pub size: Option<(u32, u32)>,
     pub inset: Option<u32>,
+    /// the panel itself, without a compositor (only in a build with the feature `drm`)
+    pub drm: bool,
     pub help: bool,
 }
 
@@ -46,6 +48,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let v = need("a number of pixels")?;
                 a.inset = Some(v.parse().ok().filter(|n| *n <= 1000).ok_or(format!("{v} is no number of pixels"))?);
             }
+            "--drm" if cfg!(feature = "drm") => a.drm = true,
             "--help" | "-h" => a.help = true,
             _ => return Err(format!("{name} is unknown (mship-home --help)")),
         }
@@ -80,7 +83,7 @@ mod tests {
         assert_eq!(args(""), Ok(Args::default()));
         assert_eq!(args("--sim").unwrap().sim.as_deref(), Some("3"));
         let a = args("--sim=states --theme my.toml --size=360x720 --inset 60").unwrap();
-        assert_eq!(a, Args { sim: Some("states".into()), theme: Some("my.toml".into()), size: Some((360, 720)), inset: Some(60), help: false });
+        assert_eq!(a, Args { sim: Some("states".into()), theme: Some("my.toml".into()), size: Some((360, 720)), inset: Some(60), ..Args::default() });
         // what follows --sim is no scene
         assert!(args("--sim states").unwrap_err().starts_with("states is unknown"));
     }
@@ -91,6 +94,9 @@ mod tests {
         assert_eq!(args("--size 0x0").unwrap_err(), "0x0 is no size: 432x864 would be one");
         assert_eq!(args("--inset -3").unwrap_err(), "-3 is no number of pixels");
         assert_eq!(args("--theme").unwrap_err(), "--theme needs a file");
+        if !cfg!(feature = "drm") {
+            assert_eq!(args("--drm").unwrap_err(), "--drm is unknown (mship-home --help)");
+        }
         assert_eq!(args("--help=3").unwrap_err(), "--help takes no value");
     }
 

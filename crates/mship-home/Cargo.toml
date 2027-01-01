@@ -20,3 +20,10 @@ wayland-egl = "0.32"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 khronos-egl = { version = "6", features = ["static"] }
 xkbcommon = { version = "0.8", features = ["wayland"] }
+# the panel without a compositor (backend/drm.rs, docs/sway-plan.md)
+drm = { version = "0.14", optional = true }
+gbm = { version = "0.18", default-features = false, features = ["drm-support"], optional = true }
+
+[features]
+# a prototype, in no image: `mship-home --drm`
+drm = ["dep:drm", "dep:gbm"]

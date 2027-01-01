@@ -42,7 +42,12 @@ fn main() -> ExitCode {
         Some(scene) => Box::new(Sim::new(scene)),
         None => Box::new(Broker::new(mship_core::api::SOCKET)),
     };
-    match wayland::run(daemon, &args::options(&a)) {
+    let o = args::options(&a);
+    #[cfg(feature = "drm")]
+    let r = if a.drm { mship_home::backend::drm::run(daemon, &o) } else { wayland::run(daemon, &o) };
+    #[cfg(not(feature = "drm"))]
+    let r = wayland::run(daemon, &o);
+    match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("mship-home: {e}");

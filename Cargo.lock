@@ -1373,6 +1373,8 @@ dependencies = [
 name = "mship-home"
 version = "2026.1.0"
 dependencies = [
+ "drm",
+ "gbm",
  "khronos-egl",
  "libc",
  "log",

@@ -1,7 +1,10 @@
-//! Who owns the surface and the event loop. [`wayland`]: a window, under sway on the phone and on a PC's desktop.
+//! Who owns the surface and the event loop. [`wayland`]: a window, under sway on the phone and on a PC's desktop. `drm`
+//! (a prototype, off): the panel itself, without a compositor.
 //!
 //! What every backend shares is [`Stage`]: the UI, its renderer, the theme's file, the clock, and what the UI wishes for.
 
+#[cfg(feature = "drm")]
+pub mod drm;
 mod egl;
 mod finger;
 mod keys;
