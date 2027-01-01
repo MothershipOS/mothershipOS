@@ -636,8 +636,10 @@ impl Look<'_> {
         (0..spare).for_each(|_| _ = u.put(&[0.0]));
         let bevel = (m.bevel * s).min(thin).max(1.0);
         let (shadow, glow) = around(m, s);
+        // over a page: never sharper than that page is
+        let page = if p.depth > 0 { self.backdrops[p.depth - 1].1 } else { 0.0 };
         u.put(&[(g.melt * 2.0 * s).max(0.01)]).rgba(m.tint).rgba(p.under);
-        u.put(&[m.thickness * s, bevel, (bevel * 3.5).min(thin).max(1.0), 0.08 + 0.5 * (bevel / thin).powi(2), (m.frost.max(p.frost) * 3.0).clamp(0.0, 3.0), m.dispersion, m.rim, m.gloss, m.saturation]);
+        u.put(&[m.thickness * s, bevel, (bevel * 3.5).min(thin).max(1.0), 0.08 + 0.5 * (bevel / thin).powi(2), (m.frost.max(p.frost).max(page) * 3.0).clamp(0.0, 3.0), m.dispersion, m.rim, m.gloss, m.saturation]);
         u.rgba(m.glow).put(&[glow, m.shadow, shadow.max(1.0)]).put(&self.light()).rgb(self.light_color()).rgba(dim).put(&[p.opacity]).put(&p.fade);
         match g.press {
             Some((at, k)) => u.put(&[p.point(at).x, p.point(at).y, k, 30.0 * s]),
