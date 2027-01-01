@@ -1,6 +1,6 @@
 //! The way home: holding the home key (device.json home_key, default KEY_SEARCH: the nio's assist key) for 3 s switches
 //! the panel between mothershipOS and the VM: a VM shown -> its screen hardware back to mothershipOS; mothershipOS
-//! shown -> lent to the running VM (on the terminals' workspace: back to the shell first). A short press does nothing.
+//! shown -> lent to the running VM (on the terminals' or the pages' workspace: back to the home screen first). A short press does nothing.
 //! A phone without a spare key: volume up and volume down held together for 1 s (mship-inputd keeps the pair from the VM).
 //!
 //! The keys are read here, not grabbed (sway leaves them unbound; grabbing their devices would also take the volume
@@ -18,8 +18,14 @@ use crate::session;
 
 const EV_KEY: u16 = 1;
 
+/// mothershipOS has the screen and shows something over its home screen: a terminal, or a page of the GTK shell that
+/// mship-home opened (sway.conf). A VM's own workspace (2, 3) is none of them.
+fn over_home(holder: Option<&str>, workspace: impl FnOnce() -> Option<String>) -> bool {
+    holder.is_none_or(|h| h == "host") && workspace().is_some_and(|w| w == "terminal" || w == "page")
+}
+
 fn home(handover: &Handover) {
-    if handover.holders().get("display").is_none_or(|h| h == "host") && session::focused_workspace().as_deref() == Some("terminal") {
+    if over_home(handover.holders().get("display").map(String::as_str), session::focused_workspace) {
         session::sway(&["workspace", "number", "1"]);
         return;
     }
@@ -162,6 +168,20 @@ mod tests {
         h.event(at(25_000), DOWN, 1);
         h.event(at(27_000), UP, 0);
         assert!(!h.fired(at(29_000)));
+    }
+
+    #[test]
+    fn home_from_a_terminal_or_a_page_is_the_home_screen() {
+        let on = |w: &str| Some(w.to_string());
+        for w in ["terminal", "page"] {
+            assert!(over_home(Some("host"), || on(w)) && over_home(None, || on(w)));
+            // a VM has the screen: its hardware comes back, whatever workspace lies behind
+            assert!(!over_home(Some("/var/lib/mothership/vms/a"), || on(w)));
+        }
+        // the home screen itself, a VM as a window, no answer from sway: the screen changes hands as before
+        for w in [on("1"), on("2"), on("3"), None] {
+            assert!(!over_home(Some("host"), || w));
+        }
     }
 
     #[test]

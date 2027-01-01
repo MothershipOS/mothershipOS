@@ -11,8 +11,9 @@ use mship_core::sway::Sway;
 
 use crate::Res;
 
-/// the shell's window (its app_id is the program's name; the GTK application id as a fallback)
-const SHELL: &[&str] = &["mship-shell", "os.mothership.Shell"];
+/// the home screen's window, whichever of the two sway.conf starts (GTK's app_id is the program's name; the GTK application
+/// id as a fallback)
+const SHELL: &[&str] = &["mship-shell", "os.mothership.Shell", "mship-home"];
 
 pub fn fade_out() -> Res<()> {
     backlight::fade(0, 450).map_err(|e| format!("backlight: {e}"))
@@ -36,4 +37,22 @@ pub fn fade_in() -> Res<()> {
     }
     // the compositor stopped while the screen was off: its new session starts with it on
     backlight::unblank_dark().and_then(|_| backlight::fade(backlight::saved(), 600)).map_err(|e| format!("backlight: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn either_home_screen_ends_the_dark() {
+        let tree = |id: &str, visible: bool| json!({"nodes": [{"nodes": [{"app_id": null, "nodes": []}, {"app_id": id, "visible": visible}]}]});
+        for id in ["mship-shell", "mship-home"] {
+            assert!(shown(&tree(id, true), SHELL) && !shown(&tree(id, false), SHELL), "{id}");
+        }
+        // a page or a terminal alone is no home screen
+        for id in ["mship-shell-page", "mship-home-x", "foot"] {
+            assert!(!shown(&tree(id, true), SHELL), "{id}");
+        }
+    }
 }
