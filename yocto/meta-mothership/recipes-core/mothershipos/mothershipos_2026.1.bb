@@ -1,13 +1,15 @@
 SUMMARY = "mothershipOS: the host daemon, the device services, the shell and the VM launcher"
 require mothershipos.inc
 inherit systemd useradd features_check
+# mship-home draws with Skia
+inherit mothership-skia
 REQUIRED_DISTRO_FEATURES = "wayland opengl systemd"
 
 DEPENDS = "gtk4 libadwaita libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus gdk-pixbuf glib-2.0-native"
 
 SBIN = "mothershipd mship-system mship-audio mship-battery mship-bt-bridge mship-camera mship-fingerprint mship-gnss mship-modem mship-nfc \
         mship-net mship-sensors mship-usb mship-wifi-bridge"
-BIN = "mship mship-shell mship-launch mship-presenter mship-inputd"
+BIN = "mship mship-shell mship-home mship-launch mship-presenter mship-inputd"
 CARGO_BUILD_FLAGS += "${@' '.join('--bin ' + b for b in (d.getVar('SBIN') + ' ' + d.getVar('BIN')).split())}"
 
 # the session's user, the VMs' too; kvm: /dev/kvm and /dev/vhost-vsock

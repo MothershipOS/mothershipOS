@@ -280,6 +280,7 @@ pub const CHECKS: &[Check] = &[
 
     // ------------------------------------------------ the phone itself
     check("phone", "phone.shell", "mothershipOS's screen", "The screen stays empty.", Exec("/usr/local/bin/mship-shell", &[])),
+    check("phone", "phone.home", "The new home screen", "Only the old one can be used.", Exec("/usr/local/bin/mship-home", &[])).soft(),
     check("phone", "phone.command", "The mship command", "The screen never switches off by itself, and nothing works from a terminal.", Exec("/usr/local/bin/mship", &[])).soft(),
     check("phone", "phone.idle", "Switching the screen off when unused", "The screen stays on until the power button is pressed.", Program("swayidle")).soft(),
     check("phone", "phone.keyboard", "The on-screen keyboard", "Nothing can be typed in terminals.", Program("wvkbd-mobintl")).soft(),
