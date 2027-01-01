@@ -174,6 +174,9 @@ fn ink(g: Glyph) -> Option<(i32, i32)> {
     (all != 0).then(|| (left as i32, (32 - all.leading_zeros() - all.trailing_zeros()) as i32))
 }
 
+/// Letters whose left side bends away from an r or f before them: with the usual gap a hole would be seen there.
+const ROUND: &str = "acdegoqs";
+
 /// Where the next letter goes, one letter after another. Letters are as wide as their ink; digits all as wide as the widest, so
 /// that a clock or a percentage stays still.
 struct Pen {
@@ -183,12 +186,14 @@ struct Pen {
     x: i32,
     /// where the line ends: after the last ink or space
     end: i32,
+    /// the last letter has nothing but an arm at its right (r, f): a round one may come closer
+    arm: bool,
 }
 
 impl Pen {
     fn new(face: Face) -> Pen {
         let digit = ('0'..='9').filter_map(|c| ink(glyph(face, c))).map(|i| i.1).max().unwrap_or(0);
-        Pen { face, digit, x: 0, end: 0 }
+        Pen { face, digit, x: 0, end: 0, arm: false }
     }
 
     /// The x of the letter's cell.
@@ -196,10 +201,15 @@ impl Pen {
         let (gap, space) = spacing(self.face);
         let Some((left, mut w)) = ink(glyph(self.face, c)) else {
             let at = self.x;
+            self.arm = false;
             self.x += space;
             self.end = self.x;
             return at;
         };
+        if self.arm && ROUND.contains(c) {
+            self.x -= 1;
+        }
+        self.arm = self.face != Face::Small && matches!(c, 'r' | 'f');
         let mut at = self.x - left;
         if c.is_ascii_digit() {
             at += (self.digit - w) / 2;
@@ -418,7 +428,9 @@ mod tests {
                 for b in printable() {
                     let text = String::from_iter([a, b]);
                     let ink = ink_of(&text, face);
-                    let apart = ink[0].iter().all(|p| ink[1].iter().all(|q| q.0 - p.0 > 2));
+                    let close = face != Face::Small && matches!(a, 'r' | 'f') && ROUND.contains(b);
+                    let gap = if close { 1 } else { 2 };
+                    let apart = ink[0].iter().all(|p| ink[1].iter().all(|q| q.0 - p.0 > gap));
                     assert!(apart, "{face:?} {text}");
                 }
                 if let Some(left) = ink_of(&a.to_string(), face)[0].iter().map(|p| p.0).min() {
