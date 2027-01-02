@@ -233,6 +233,11 @@ impl App {
                 }
             }
             Input::Wheel(_, d) => self.scroll().wheel(d),
+            Input::Stroke(s) => {
+                if let Some(i) = s.plain() {
+                    self.input(i, now);
+                }
+            }
             Input::Key(Key::Back) => self.back(now),
             i => {
                 let mut fx = Fx::default();

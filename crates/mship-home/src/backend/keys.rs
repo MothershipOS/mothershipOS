@@ -1,9 +1,9 @@
-//! Keys as [`Input`], by the keymap the compositor sends (xkbcommon): a PC's keyboard, and wvkbd, which is a virtual one
-//! that changes its keymap as it likes. Repeating a held key is the client's work in Wayland.
+//! Keys as [`Input::Stroke`], by a keymap (xkbcommon): the compositor's in a window on a PC. Repeating a held key is our work.
+//! Nothing here knows Wayland.
 
 use xkbcommon::xkb::{self, Keycode, Keysym, compose, keysyms as k};
 
-use crate::input::{Input, Key};
+use crate::input::{Input, Key, Mods, Stroke};
 
 pub struct Keyboard {
     context: xkb::Context,
@@ -65,8 +65,10 @@ impl Keyboard {
         let code = Keycode::new(key + 8);
         let s = self.state.as_ref()?;
         let sym = s.key_get_one_sym(code);
-        let command = [xkb::MOD_NAME_CTRL, xkb::MOD_NAME_ALT, xkb::MOD_NAME_LOGO].iter().any(|m| s.mod_name_is_active(*m, xkb::STATE_MODS_EFFECTIVE));
-        let mut text = s.key_get_utf8(code);
+        let on = |m: &str| s.mod_name_is_active(m, xkb::STATE_MODS_EFFECTIVE);
+        let mods = Mods { ctrl: on(xkb::MOD_NAME_CTRL), alt: on(xkb::MOD_NAME_ALT), shift: on(xkb::MOD_NAME_SHIFT), logo: on(xkb::MOD_NAME_LOGO) };
+        // not the key's own text: with Ctrl that is a control character
+        let mut text = xkb::keysym_to_utf8(sym).trim_end_matches('\0').to_string();
         if let Some(c) = &mut self.compose
             && c.feed(sym) == compose::FeedResult::Accepted
         {
@@ -83,7 +85,7 @@ impl Keyboard {
                 compose::Status::Nothing => {}
             }
         }
-        let input = translate(sym, &text, command)?;
+        let input = Input::Stroke(translate(sym, &text, mods)?);
         if self.rate > 0.0 && s.get_keymap().key_repeats(code) {
             self.held = Some(Held { key, input: input.clone(), at: now + self.delay });
         }
@@ -111,23 +113,32 @@ impl Keyboard {
     }
 }
 
-/// `command`: Ctrl, Alt or the logo key is held: a shortcut, no text.
-fn translate(sym: Keysym, text: &str, command: bool) -> Option<Input> {
+/// What a key means. None: nothing by itself (Shift, a key for the volume).
+pub fn translate(sym: Keysym, text: &str, mods: Mods) -> Option<Stroke> {
     let key = match sym.raw() {
-        k::KEY_Return | k::KEY_KP_Enter => Key::Enter,
+        k::KEY_Return | k::KEY_KP_Enter | k::KEY_ISO_Enter => Key::Enter,
         k::KEY_BackSpace => Key::Backspace,
+        // Shift+Tab is a key of its own
+        k::KEY_Tab | k::KEY_KP_Tab | k::KEY_ISO_Left_Tab => Key::Tab,
         k::KEY_Delete | k::KEY_KP_Delete => Key::Delete,
+        k::KEY_Insert | k::KEY_KP_Insert => Key::Insert,
         k::KEY_Left | k::KEY_KP_Left => Key::Left,
         k::KEY_Right | k::KEY_KP_Right => Key::Right,
+        k::KEY_Up | k::KEY_KP_Up => Key::Up,
+        k::KEY_Down | k::KEY_KP_Down => Key::Down,
         k::KEY_Home | k::KEY_KP_Home => Key::Home,
         k::KEY_End | k::KEY_KP_End => Key::End,
-        k::KEY_Escape | k::KEY_XF86Back => Key::Back,
+        k::KEY_Prior | k::KEY_KP_Prior => Key::PageUp,
+        k::KEY_Next | k::KEY_KP_Next => Key::PageDown,
+        f @ k::KEY_F1..=k::KEY_F12 => Key::F((f - k::KEY_F1 + 1) as u8),
+        k::KEY_Escape => Key::Escape,
+        k::KEY_XF86Back => Key::Back,
         _ => {
-            let typed = !command && !text.is_empty() && !text.chars().any(char::is_control);
-            return typed.then(|| Input::Text(text.into()));
+            let typed = !text.is_empty() && !text.chars().any(char::is_control);
+            return typed.then(|| Stroke::text(text, mods));
         }
     };
-    Some(Input::Key(key))
+    Some(Stroke::key(key, mods))
 }
 
 #[cfg(test)]
@@ -137,6 +148,15 @@ mod tests {
     const A: u32 = 30;
     const SHIFT: u32 = 42;
     const BACKSPACE: u32 = 14;
+    const TAB: u32 = 15;
+
+    fn text(s: &str) -> Option<Input> {
+        Some(Input::Stroke(Stroke::text(s, Mods::default())))
+    }
+
+    fn pressed(k: Key) -> Option<Input> {
+        Some(Input::Stroke(Stroke::key(k, Mods::default())))
+    }
 
     /// None: this machine has no keyboard layouts (a build container)
     fn keyboard() -> Option<Keyboard> {
@@ -149,15 +169,23 @@ mod tests {
     #[test]
     fn letters_are_text_and_the_rest_are_keys() {
         let Some(mut kb) = keyboard() else { return };
-        assert_eq!(kb.key(A, true, 0.0), Some(Input::Text("a".into())));
-        assert_eq!(kb.key(BACKSPACE, true, 0.0), Some(Input::Key(Key::Backspace)));
-        assert_eq!(kb.key(1, true, 0.0), Some(Input::Key(Key::Back)));
+        assert_eq!(kb.key(A, true, 0.0), text("a"));
+        assert_eq!(kb.key(BACKSPACE, true, 0.0), pressed(Key::Backspace));
+        assert_eq!(kb.key(1, true, 0.0), pressed(Key::Escape));
         assert_eq!(kb.key(SHIFT, true, 0.0), None);
         kb.mods(1, 0, 0, 0);
-        assert_eq!(kb.key(A, true, 0.0), Some(Input::Text("A".into())));
-        // Ctrl+A is no text, and no control character either
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(kb.key(A, true, 0.0), Some(Input::Stroke(Stroke::text("A", shift))));
+        assert_eq!(kb.key(TAB, true, 0.0), Some(Input::Stroke(Stroke::key(Key::Tab, shift))));
+        // Ctrl+A is its letter, no control character
         kb.mods(4, 0, 0, 0);
-        assert_eq!(kb.key(A, true, 0.0), None);
+        assert_eq!(kb.key(A, true, 0.0), Some(Input::Stroke(Stroke::text("a", Mods { ctrl: true, ..Mods::default() }))));
+        kb.mods(0, 0, 0, 0);
+        assert_eq!((kb.key(68, true, 0.0), kb.key(103, true, 0.0)), (pressed(Key::F(10)), pressed(Key::Up)));
+        // the keypad's digits are text only while Num Lock is on
+        assert_eq!(kb.key(72, true, 0.0), pressed(Key::Up));
+        kb.mods(0, 0, 16, 0);
+        assert_eq!(kb.key(72, true, 0.0), text("8"));
     }
 
     #[test]
@@ -167,7 +195,7 @@ mod tests {
         kb.key(A, true, 1.0);
         assert_eq!(kb.due(), Some(1.5));
         assert_eq!(kb.repeated(1.4), None);
-        assert_eq!(kb.repeated(1.5), Some(Input::Text("a".into())));
+        assert_eq!(kb.repeated(1.5), text("a"));
         // a long pause: one letter, then the normal pace
         assert!(kb.repeated(9.0).is_some() && kb.repeated(9.01).is_none());
         // another key let go changes nothing, its own ends it

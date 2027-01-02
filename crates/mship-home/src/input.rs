@@ -12,7 +12,9 @@ pub enum Input {
     Cancel,
     /// a mouse wheel on the PC: where, and dp down
     Wheel(Vec2, f32),
-    /// typed text, from any keyboard
+    /// a key of any keyboard, a real one or the one on the screen: [`Stroke::plain`] is what it means but in a terminal
+    Stroke(Stroke),
+    /// typed text
     Text(String),
     Key(Key),
 }
@@ -22,10 +24,79 @@ pub enum Key {
     Enter,
     Backspace,
     Delete,
+    Insert,
+    Tab,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
-    /// Escape, or the phone's back
+    PageUp,
+    PageDown,
+    /// F1 is 1
+    F(u8),
+    /// only in a [`Stroke`]: elsewhere it is [`Key::Back`]
+    Escape,
+    /// the phone's back
     Back,
+}
+
+/// Held, or latched on the screen's keyboard, while another key is pressed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub alt: bool,
+    /// already in the text of a letter; for the other keys
+    pub shift: bool,
+    /// the key with the logo
+    pub logo: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Typed {
+    /// what the key writes, without what Ctrl and Alt make of it
+    Text(String),
+    Key(Key),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stroke {
+    pub typed: Typed,
+    pub mods: Mods,
+}
+
+impl Stroke {
+    pub fn text(s: impl Into<String>, mods: Mods) -> Stroke {
+        Stroke { typed: Typed::Text(s.into()), mods }
+    }
+
+    pub fn key(k: Key, mods: Mods) -> Stroke {
+        Stroke { typed: Typed::Key(k), mods }
+    }
+
+    /// Text and keys as fields and pages know them. None: a shortcut, which writes nothing.
+    pub fn plain(self) -> Option<Input> {
+        let command = self.mods.ctrl || self.mods.alt || self.mods.logo;
+        match self.typed {
+            Typed::Text(_) if command => None,
+            Typed::Text(t) => Some(Input::Text(t)),
+            Typed::Key(Key::Escape) => Some(Input::Key(Key::Back)),
+            Typed::Key(k) => Some(Input::Key(k)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcut_writes_nothing_and_escape_goes_back() {
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert_eq!(Stroke::text("c", ctrl).plain(), None);
+        assert_eq!(Stroke::text("C", Mods { shift: true, ..Mods::default() }).plain(), Some(Input::Text("C".into())));
+        assert_eq!(Stroke::key(Key::Escape, Mods::default()).plain(), Some(Input::Key(Key::Back)));
+        assert_eq!(Stroke::key(Key::Left, ctrl).plain(), Some(Input::Key(Key::Left)));
+    }
 }
