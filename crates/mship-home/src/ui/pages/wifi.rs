@@ -28,6 +28,11 @@ const PASSWORD_MAX: usize = 64;
 const RADIO: Act = Act::Page("radio");
 const SCAN: Act = Act::Page("scan");
 const LEAVE: Act = Act::Page("leave");
+/// agreed to, on the question
+const RADIO_OFF: Act = Act::Page("radio-off");
+const LEAVE_YES: Act = Act::Page("leave-yes");
+/// asked before what cuts the phone's own way in
+const CUTS: &str = "SSH is reachable over this Wi-Fi and will stop. The USB cable still works.";
 const TAKE: Act = Act::Page("take");
 // the password's sheet
 const EYE: Act = Act::Page("eye");
@@ -77,17 +82,18 @@ pub(super) fn sentence(e: &str) -> String {
         None => e,
     };
     let e = e.trim().trim_end_matches('.');
+    let stop = if e.ends_with(['?', '!']) { "" } else { "." };
     let mut c = e.chars();
     match c.next() {
-        Some(first) if !e.starts_with("mothership") => format!("{}{}.", first.to_uppercase(), c.as_str()),
-        _ => format!("{e}."),
+        Some(first) if !e.starts_with("mothership") => format!("{}{}{stop}", first.to_uppercase(), c.as_str()),
+        _ => format!("{e}{stop}"),
     }
 }
 
 fn why(e: &str) -> String {
     let has = |s: &str| e.contains(s);
     if has("Secrets were required") || has("psk: property is invalid") || has("wep-key") {
-        "Wrong password.".into()
+        "Wrong password?".into()
     } else if has("No network with SSID") {
         "It's out of reach.".into()
     } else if has("interrupted") {
@@ -339,6 +345,25 @@ impl Wifi {
 
     fn connected(s: &WifiStatus) -> Option<&str> {
         s.ssid.as_deref().filter(|_| s.state == "connected")
+    }
+
+    /// The phone may be worked on from elsewhere: SSH is open on the Wi-Fi it is connected to.
+    fn way_in(cx: &Cx, s: &WifiStatus) -> bool {
+        Self::connected(s).is_some() && cx.model.host.as_ref().is_none_or(|h| h.ssh.enabled && h.ssh.listen == "all")
+    }
+
+    fn switch(&mut self, on: bool, fx: &mut Fx) {
+        if self.radio.is_none() {
+            (self.radio, self.radio_why) = (Some(on), None);
+            fx.ask(Op::WifiRadio { on }, "radio");
+        }
+    }
+
+    fn leave(&mut self, fx: &mut Fx) {
+        if !self.leaving {
+            (self.leaving, self.leave_why) = (true, None);
+            fx.ask(Op::WifiDisconnect, "leave");
+        }
     }
 
     fn scan(&mut self, fx: &mut Fx) {
@@ -653,12 +678,36 @@ impl Page for Wifi {
             self.scan(fx);
         } else if *a == RADIO && self.radio.is_none() {
             let Some(s) = self.state(cx) else { return };
-            let on = !s.radio;
-            (self.radio, self.radio_why) = (Some(on), None);
-            fx.ask(Op::WifiRadio { on }, "radio");
+            let (on, way_in) = (!s.radio, Self::way_in(cx, s));
+            if !on && way_in {
+                fx.sheet(Question {
+                    symbol: "wifi-4",
+                    title: "Switch Wi-Fi off?".into(),
+                    text: CUTS.into(),
+                    verb: "Switch off",
+                    tone: Tone::Main,
+                    act: RADIO_OFF,
+                });
+            } else {
+                self.switch(on, fx);
+            }
+        } else if *a == RADIO_OFF {
+            self.switch(false, fx);
         } else if *a == LEAVE && !self.leaving {
-            (self.leaving, self.leave_why) = (true, None);
-            fx.ask(Op::WifiDisconnect, "leave");
+            let Some(s) = self.state(cx) else { return };
+            match Self::connected(s).filter(|_| Self::way_in(cx, s)) {
+                Some(ssid) => fx.sheet(Question {
+                    symbol: "unlink",
+                    title: format!("Disconnect from {ssid}?"),
+                    text: CUTS.into(),
+                    verb: "Disconnect",
+                    tone: Tone::Main,
+                    act: LEAVE_YES,
+                }),
+                None => self.leave(fx),
+            }
+        } else if *a == LEAVE_YES {
+            self.leave(fx);
         } else if *a == TAKE && !self.taking {
             (self.taking, self.take_why) = (true, None);
             fx.ask(Op::HandoverTake { items: vec!["internet".into()] }, "take");
@@ -765,7 +814,7 @@ impl Page for Wifi {
                             (f.busy, f.why) = (false, Some(e.clone()));
                         }
                         self.failed = Some((ssid, e));
-                        // NetworkManager keeps what it tried, as saved
+                        // an older mothershipd leaves what it tried saved: ask what it knows now
                         self.next = None;
                     }
                 }
@@ -821,9 +870,10 @@ pub fn shots() -> Vec<Shot> {
         shot("page-wifi-connecting").then(5.0, Do::Tap(net("Cafe Aurora"))).end(6.0),
         shot("page-wifi-forget").then(5.0, up(600.0)).then(6.5, Do::Tap(Act::Of("forget", "Cabin".into()))),
         shot("page-wifi-lent").sim(lent()),
-        shot("page-wifi-off").then(5.0, Do::Tap(RADIO)),
+        shot("page-wifi-ask").then(5.0, Do::Tap(RADIO)),
+        shot("page-wifi-off").then(5.0, Do::Tap(RADIO)).then(6.5, Do::Tap(Act::Page("yes"))).end(9.0),
         shot("page-wifi-offline").sim(Sim::new("offline")),
-        shot("page-wifi-errors").sim(Sim::new("errors")).then(5.0, Do::Tap(RADIO)),
+        shot("page-wifi-errors").sim(Sim::new("errors")).then(5.0, Do::Tap(RADIO)).then(6.5, Do::Tap(Act::Page("yes"))).end(9.0),
         shot("page-wifi-slow").sim(Sim::new("slow")),
         shot("page-wifi-down").sim(Sim::new("down")),
     ]
@@ -923,7 +973,7 @@ mod tests {
         r.tap(CONNECT);
         assert_eq!(connects(&r), [("Rooftop".to_string(), 8)]);
         r.pass(6.0);
-        assert!(r.sheet() && r.says("Wrong password."), "{:?}", r.texts());
+        assert!(r.sheet() && r.says("Wrong password?"), "{:?}", r.texts());
         // nothing of it is left in the field
         assert!(!r.has(CONNECT) && !r.texts().iter().any(|t| t == "•"));
         r.write("password");
@@ -984,7 +1034,21 @@ mod tests {
     #[test]
     fn the_switch_and_disconnect_send_their_requests() {
         let mut r = open("3");
+        // SSH is open on this Wi-Fi: both ask first
         r.tap(LEAVE);
+        r.pass(1.0);
+        assert!(r.sheet() && r.says("Disconnect from Home?") && !r.sent().contains(&Op::WifiDisconnect), "{:?}", r.texts());
+        r.tap(Act::Page("no"));
+        r.pass(1.0);
+        assert!(!r.sheet() && !r.sent().contains(&Op::WifiDisconnect));
+        r.tap(RADIO);
+        r.pass(1.0);
+        assert!(r.says("Switch Wi-Fi off?") && !r.sent().contains(&Op::WifiRadio { on: false }));
+        r.tap(Act::Page("no"));
+        r.pass(1.0);
+        r.tap(LEAVE);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
         r.pass(1.0);
         assert!(r.sent().contains(&Op::WifiDisconnect) && r.says("Not connected") && r.has(net("Home")), "{:?}", r.texts());
         r.tap(RADIO);
@@ -1024,6 +1088,8 @@ mod tests {
         assert!(r.says("Couldn't look for networks") && reasons(&mut r) == 1, "{:?}", r.texts());
         r.tap(RADIO);
         r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(1.0);
         // and now below the switch too, which is on again
         assert!(!r.says("turning") && reasons(&mut r) == 2 && r.app.toast.is_none(), "{:?}", r.texts());
         r.tap(forget("Cabin"));
@@ -1035,8 +1101,9 @@ mod tests {
 
     #[test]
     fn errors_become_sentences() {
-        assert_eq!(why("Connection activation failed: Secrets were required, but not provided."), "Wrong password.");
-        assert_eq!(why("802-11-wireless-security.psk: property is invalid."), "Wrong password.");
+        assert_eq!(why("Connection activation failed: Secrets were required, but not provided."), "Wrong password?");
+        assert_eq!(why("802-11-wireless-security.psk: property is invalid."), "Wrong password?");
+        assert_eq!(why("Wrong password?"), "Wrong password?");
         assert_eq!(why("Hint: use 'journalctl -xe x' to get more details."), "That didn't work. The saved password may be old.");
         assert_eq!(why("Read-only file system (os error 30)"), "Read-only file system.");
     }

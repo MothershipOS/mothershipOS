@@ -83,17 +83,17 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Wi-Fi
 
-- [x] Switch "Wi-Fi" | `wifi.radio on=true/false` → WifiStatus; shows `radio` | settings.rs:264,296 | off-limits while lent; a failure shows as a toast and the 4 s poll corrects the switch; new: ui/pages/wifi.rs, shows what was asked while at work, goes back and says why under the switch
+- [x] Switch "Wi-Fi" | `wifi.radio on=true/false` → WifiStatus; shows `radio` | settings.rs:264,296 | off-limits while lent; a failure shows as a toast and the 4 s poll corrects the switch; new: ui/pages/wifi.rs, shows what was asked while at work, goes back and says why under the switch; off asks first when SSH is open on the connected Wi-Fi
 - [x] Connected: SSID, `ip · N dBm · 2.4 GHz/5 GHz` | `wifi.status` `state="connected"`, `ssid, ip, signal, freq` (MHz > 4900 = 5 GHz) | settings.rs:146 | BUG: 6 GHz is called 5 GHz; unknown signal reads `0 dBm`; new: ui/pages/wifi.rs, 6 GHz from 5925 MHz; an unknown signal is not said
 - [x] Not connected: `Not connected` and NetworkManager's state word | `wifi.status` `state` | settings.rs:153 | new: ui/pages/wifi.rs, the state word only where it says more than the title
-- [x] Disconnect button (only when connected) | `wifi.disconnect` | settings.rs:267,307 | new: ui/pages/wifi.rs
+- [x] Disconnect button (only when connected) | `wifi.disconnect` | settings.rs:267,307 | new: ui/pages/wifi.rs, asks first when SSH is open on it
 - [x] Banner `Wi-Fi is lent to <name>. Take it back to change networks.` with "Take back" | `owner!="host"`; `handover.take items=["internet"]` | settings.rs:142,281 | toast `Wi-Fi is back with mothershipOS`; switch, current row, networks disabled meanwhile, saved ones not. BUG: networks aren't rescanned after; new: ui/pages/wifi.rs, a card with "Take back"; no scan while lent, scans once it is back
 - [x] Networks, scanned on opening and by the header's Scan button | `wifi.scan` → `[{ssid,signal,security,band,active,saved}]` | settings.rs:174,271 | `Scanning…`; error is a toast, old list stays; connected first then signal, one per SSID (mothershipd). No text for an empty list; new: ui/pages/wifi.rs, the round button in the bar; says so when none is found; the connected one is on top, not in the list
 - [x] Per network: `connected · ` if active, `band · security or "open" · strength`, signal icon | signal %: 76+ excellent, 51..75 good, 26..50 ok, else weak | settings.rs:186 | the active one can't be tapped; new: ui/pages/wifi.rs, also "saved"; an open one says "not encrypted"
 - [x] Tap a saved network: joins without asking | `wifi.connect ssid=<s> password=""` | settings.rs:208 | a changed password can only be entered after Forget; new: ui/pages/wifi.rs, after it failed, a tap asks for the password again
 - [x] Tap a secured network: dialog with SSID, `Password (WPA2)`, field, Cancel / Connect; Enter connects | `wifi.connect ssid, password` | settings.rs:212 | field focused at once; it has a show/hide eye; no length check; new: ui/pages/wifi.rs, a sheet; Connect from 8 letters (WEP 5); it stays with the reason when wrong; the password is not kept
 - [ ] Tap an open network: `Open network: traffic is not encrypted. Connect?` | `wifi.connect ssid, password=""` | settings.rs:212 | never joined without confirming; new: ui/pages/wifi.rs, left out on purpose: one tap joins, the row says "open, not encrypted" before
-- [x] Toasts `Connecting to X…`, `Connected to X` (then rescan), `X: <error>` | - | settings.rs:246 | up to 30 s in mothershipd; `Wi-Fi is lent to …; take it back first`; new: ui/pages/wifi.rs, "connecting…" in the row, toast only for success, the reason in the row or on the sheet
+- [x] Toasts `Connecting to X…`, `Connected to X` (then rescan), `X: <error>` | - | settings.rs:246 | up to 30 s in mothershipd; `Wi-Fi is lent to …; take it back first`; new: ui/pages/wifi.rs, "connecting…" in the row, toast only for success, the reason in the row or on the sheet; a failed new connect is not left saved (mothershipd)
 - [x] Saved networks: name, `connected` on the current one, Forget | `wifi.status` `saved[]`; `wifi.forget ssid=<name>` | settings.rs:157,164 | no question asked; no text when none; shown also out of range; new: ui/pages/wifi.rs, asks before forgetting; says so when there is none
 - [x] Status live | `wifi.status` every 4 s | settings.rs:317 | BUG: a failing poll toasts every 4 s; new: ui/pages/wifi.rs, every 4 s while the page is seen; a failing one is said once at the top
 
@@ -114,7 +114,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## SSH
 
-- [x] Switch "SSH server" `OpenSSH, port 22` | `ssh.set key="enabled" value="on"/"off"` → SshStatus | settings.rs:367,399 | BUG: a failed `ssh.set` leaves any of these switches in the wrong position; new: ui/pages/ssh.rs, a refused change goes back and says why there; warns in words when open to the network with a password
+- [x] Switch "SSH server" `OpenSSH, port 22` | `ssh.set key="enabled" value="on"/"off"` → SshStatus | settings.rs:367,399 | BUG: a failed `ssh.set` leaves any of these switches in the wrong position; new: ui/pages/ssh.rs, a refused change goes back and says why there; warns in words when open to the network with a password; switching it off asks first
 - [x] "Reachable from": `USB only` / `USB and Wi-Fi` | `ssh.set key="listen" value="usb"/"all"` | settings.rs:368,407 | disabled while the server is off; new: ui/pages/ssh.rs, dimmed while off
 - [x] "Password login" `off = public keys only` | `ssh.set key="password-auth" value="on"/"off"` | settings.rs:369 | disabled while off; new: ui/pages/ssh.rs
 - [x] "Root login" `root can log in with a key (never a password)` | `ssh.set key="root-login" value="on"/"off"` | settings.rs:370 | disabled while off; new: ui/pages/ssh.rs
