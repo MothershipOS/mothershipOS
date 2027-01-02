@@ -154,6 +154,8 @@ struct Finger {
 
 /// this far (dp) and a tap is a scroll
 const SLOP: f32 = 9.0;
+/// what confirms something stood still, and no finger was down, for this long (s) before a touch counts
+const SURE_S: f64 = 0.5;
 /// this far (dp), and a sheet on its way is the finger's
 const CATCH: f32 = 3.0;
 /// a swipe to the right from here (dp from the left edge) goes back
@@ -217,6 +219,10 @@ pub struct App {
     /// what lies below a sheet: drawn once, at rest, when the sheet comes, and kept until it is gone
     below: Option<Below>,
     toast: Option<Toast>,
+    /// what confirms something, where it is, and since when it stands there
+    sures: Vec<(Act, Rect, f64)>,
+    /// when the last finger went up
+    lifted: f64,
     hits: Vec<Hit>,
     finger: Option<Finger>,
     presses: Vec<Press>,
@@ -283,6 +289,8 @@ impl App {
             secret: false,
             below: None,
             toast: None,
+            sures: vec![],
+            lifted: f64::MIN,
             hits: vec![],
             finger: None,
             presses: vec![],
@@ -466,6 +474,12 @@ impl App {
         }
     }
 
+    /// A touch of `act` is meant: always, but for what confirms something.
+    fn sure(&self, act: &Act, now: f64) -> bool {
+        let still = self.sures.iter().find(|s| s.0 == *act).map(|s| s.2);
+        still.is_none_or(|t| now >= t.max(self.lifted) + SURE_S)
+    }
+
     fn down(&mut self, p: Vec2, now: f64) {
         if self.sheet.as_ref().is_some_and(|s| s.flies(p)) {
             self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Catch, track: [(now, p)].into() });
@@ -473,6 +487,11 @@ impl App {
         }
         let caught = self.scroll().hold();
         let hit = self.hits.iter().rev().find(|h| h.at(p)).cloned();
+        // perhaps the second of the taps that opened the question: it is no answer, and not kept for later
+        if hit.as_ref().is_some_and(|h| !self.sure(&h.act, now)) {
+            self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Done, track: [(now, p)].into() });
+            return;
+        }
         // a question on a pill: a touch anywhere else takes it back
         if !matches!(&hit, Some(Hit { act: Act::AskStop(id) | Act::Stop(id), .. }) if self.home.asks(id)) {
             self.home.unask();
@@ -556,6 +575,7 @@ impl App {
     }
 
     fn up(&mut self, p: Vec2, now: f64) {
+        self.lifted = now;
         let Some(f) = self.finger.take() else { return };
         let tap = f.mode == Mode::Tap;
         self.release(tap);
@@ -1170,6 +1190,13 @@ impl App {
         let next = out.next.unwrap_or(Next::Idle);
         self.moving = next == Next::Now;
         self.hits = out.hits;
+        // since when each stands where it is
+        let old = std::mem::take(&mut self.sures);
+        for a in out.sures {
+            let Some(r) = self.hits.iter().rev().find(|h| h.act == a).map(|h| h.rect) else { continue };
+            let since = old.iter().find(|o| o.0 == a && o.1 == r).map_or(now, |o| o.2);
+            self.sures.push((a, r, since));
+        }
         let scrolled = self.home.scroll.pos + self.pages.iter().map(Full::parallax).sum::<f32>();
         let parallax = -scrolled * self.theme.background.parallax;
         Frame { scene: Some(Scene { size: self.metrics.size, parallax, tilt: Vec2::default(), items: out.items }), next }

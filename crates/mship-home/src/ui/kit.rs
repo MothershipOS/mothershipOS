@@ -113,10 +113,18 @@ pub struct Out {
     pub before: Option<String>,
     /// a password can be read
     pub secret: bool,
+    /// what confirms something: a touch counts only after a moment without a finger ([`Out::sure`])
+    pub sures: Vec<Act>,
     pub next: Option<Next>,
 }
 
 impl Out {
+    /// `act` answers a question: it takes no tap of those that opened the question, nor one right behind them. The touch
+    /// has to begin when the place stood still and no finger was down for a moment.
+    pub fn sure(&mut self, act: &Act) {
+        self.sures.push(act.clone());
+    }
+
     /// A frame is due again.
     pub fn due(&mut self, n: Next) {
         self.next = Some(self.next.map_or(n, |o| o.sooner(n)));

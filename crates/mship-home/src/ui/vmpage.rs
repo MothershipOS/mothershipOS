@@ -445,9 +445,17 @@ impl VmPage {
             None => {}
         }
         y += 8.0;
-        let w = (at.w - 12.0) / 2.0;
-        button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
-        button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), symbol, word, tone, Act::Page(yes));
+        out.sure(&Act::Page(yes));
+        // not where the row was that asked: that one is the sheet's last, there Cancel is now
+        if asks == Asks::Remove {
+            button(cx, out, rect(at.x, y, at.w, 56.0), symbol, word, tone, Act::Page(yes));
+            y += 56.0 + 24.0;
+            button(cx, out, rect(at.x, y, at.w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
+        } else {
+            let w = (at.w - 12.0) / 2.0;
+            button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
+            button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), symbol, word, tone, Act::Page(yes));
+        }
         y + 56.0 + 4.0 - at.y
     }
 
@@ -768,6 +776,38 @@ mod tests {
         assert!(r.app.sheet.is_none() && r.says("Removing Sailfish OS"));
         r.pass(3.0);
         assert!(r.says("Sailfish OS is removed") && r.app.model.vm("sailfish").is_none());
+    }
+
+    /// However fast it is tapped, and wherever in the row: the taps that ask are no answer.
+    #[test]
+    fn taps_on_remove_or_repair_never_confirm_it() {
+        for (ask, yes) in [("remove", "remove-yes"), ("repair", "repair-yes")] {
+            for (across, down) in [(0.05, 0.1), (0.5, 0.5), (0.8, 0.9), (0.95, 0.1)] {
+                for (gap, taps) in [(0.05, 3), (0.1, 3), (0.2, 3), (0.3, 3), (0.4, 3), (0.5, 2), (0.7, 2)] {
+                    let mut r = Run::vm("3", "sailfish");
+                    r.pass(2.0);
+                    let row = r.at(&Act::Page(ask));
+                    let p = vec2(row.x + row.w * across, row.y + row.h * down);
+                    for _ in 0..taps {
+                        r.app.input(Input::Down(p), r.now);
+                        r.pass(0.03);
+                        r.app.input(Input::Up(p), r.now);
+                        r.pass(gap - 0.03);
+                    }
+                    r.pass(5.0);
+                    let done = r.asked_for(|o| matches!(o, Op::VmRemove { .. } | Op::VmRepair { .. }));
+                    assert!(done == 0 && r.app.model.vm("sailfish").is_some(), "{ask} at {across} {down}, {taps} taps every {gap} s");
+                }
+            }
+            // and it isn't where the row was
+            let mut r = Run::vm("3", "sailfish");
+            r.pass(2.0);
+            let row = r.at(&Act::Page(ask));
+            r.touch_at(row.center());
+            r.pass(1.0);
+            let b = r.find(&Act::Page(yes)).unwrap().rect;
+            assert!(b.bottom() <= row.y || b.y >= row.bottom(), "{ask}: {row:?} {b:?}");
+        }
     }
 
     #[test]

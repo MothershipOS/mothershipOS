@@ -185,6 +185,10 @@ impl Run {
     /// Tap it, scrolled into view first.
     pub fn tap(&mut self, a: Act) {
         let p = self.at(&a).center();
+        // somebody who read the question first
+        if self.app.sures.iter().any(|s| s.0 == a) {
+            self.pass(0.6);
+        }
         self.touch_at(p);
     }
 

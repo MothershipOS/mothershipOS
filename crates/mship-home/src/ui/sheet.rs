@@ -212,7 +212,8 @@ impl Sheet {
         out.push(layer(comes));
         let (hits, items) = (out.hits.len(), out.items.len());
         let h = self.page.draw(cx, out, rect(r.x + SIDE, r.y + HEAD - self.scroll.pos, wide, 0.0));
-        if up {
+        // nothing is touched that is on its way: after a question turned in, other things lie under the finger
+        if up && self.old.is_none() && self.height.as_ref().is_some_and(|s| s.resting() && (s.target() - h).abs() <= 0.01) {
             self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
         } else {
             out.hits.truncate(hits);
