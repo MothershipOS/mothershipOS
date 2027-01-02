@@ -100,6 +100,16 @@ fn holder<'a>(h: &'a HandoverState, group: &str) -> Option<&'a str> {
     h.holders.get(group).and_then(|o| o.rsplit('/').next()).filter(|o| *o != "host")
 }
 
+/// Does giving it away cut who works on the phone over Wi-Fi? While a VM uses a band, mship-wifi keeps the phone's own Wi-Fi
+/// disconnected. (The shared internet leaves it alone.)
+fn cuts(cx: &Cx, group: &str) -> bool {
+    group.starts_with("wifi-") && cx.model.host.as_ref().is_none_or(|h| h.wifi.state == "connected" && h.ssh.enabled && h.ssh.listen == "all")
+}
+
+fn cut(vm: &str) -> String {
+    format!("SSH is reachable over this Wi-Fi and stops once {vm} uses it. The USB cable still works.")
+}
+
 // ------------------------------------------------ moving
 
 /// mothershipd's news may come a moment after its answer.
@@ -623,7 +633,10 @@ impl Page for VmHardware {
                     Some(o) if !mine => fx.sheet(Question {
                         symbol: symbol(g),
                         title: format!("Take it from {}?", person(cx, o)),
-                        text: format!("{}: {} is using it right now and loses it at once.", short(group), person(cx, o)),
+                        text: {
+                            let text = format!("{}: {} is using it right now and loses it at once.", short(group), person(cx, o));
+                            if cuts(cx, g) { format!("{text} {}", cut(&v.name)) } else { text }
+                        },
                         verb: "Take it",
                         tone: Tone::Main,
                         act: Act::Of("take", g.clone()),
@@ -636,6 +649,14 @@ impl Page for VmHardware {
                         verb: "Take it",
                         tone: Tone::Main,
                         act: Act::Of("back", g.clone()),
+                    }),
+                    _ if !mine && cuts(cx, g) => fx.sheet(Question {
+                        symbol: symbol(g),
+                        title: format!("Give {} to {}?", short(group), v.name),
+                        text: cut(&v.name),
+                        verb: "Give it",
+                        tone: Tone::Main,
+                        act: Act::Of("take", g.clone()),
                     }),
                     _ => {
                         self.touched = Some((g.clone(), cx.now));
@@ -669,7 +690,8 @@ impl Page for VmHardware {
                     return;
                 }
                 let taken: Vec<&&GroupInfo> = missing.iter().filter(|g| used(&g.name).is_some()).collect();
-                if *a == PHONE && !taken.is_empty() {
+                let cuts = missing.iter().any(|g| cuts(cx, &g.name));
+                if *a == PHONE && (cuts || !taken.is_empty()) {
                     let mut who: Vec<&str> = taken.iter().filter_map(|g| used(&g.name)).map(|o| person(cx, o)).collect();
                     who.sort();
                     who.dedup();
@@ -678,13 +700,17 @@ impl Page for VmHardware {
                     return fx.sheet(Question {
                         symbol: "phone",
                         title: format!("Make {} the phone?", v.name),
-                        text: format!("{} {uses} {} right now and {loses} that at once.", and(&who), and(&what)),
+                        text: {
+                            let text = if who.is_empty() { String::new() } else { format!("{} {uses} {} right now and {loses} that at once. ", and(&who), and(&what)) };
+                            if cuts { text + &cut(&v.name) } else { text.trim_end().into() }
+                        },
                         verb: "Give it all",
                         tone: Tone::Main,
                         act: Act::Page("phone-yes"),
                     });
                 }
-                self.phone = Some(true);
+                // while it was asked it may have got the last of it
+                self.phone = (!missing.is_empty()).then_some(true);
                 missing.into_iter().for_each(|g| self.mover.send(&g.name, &self.id, fx));
             }
             _ => {}
@@ -782,6 +808,48 @@ mod tests {
         r.tap(Act::Page("yes"));
         r.pass(8.0);
         assert!(moved(&r).len() > before && of(&r, "pixelos").is_empty(), "{:?}", of(&r, "pixelos"));
+    }
+
+    #[test]
+    fn giving_the_wifi_away_says_that_ssh_over_it_stops() {
+        let mut r = vm("3", "pixelos");
+        for g in ["wifi-5g", "wifi-2g"] {
+            r.tap(tile_act(g));
+            r.pass(1.0);
+            r.tap(Act::Page("yes"));
+            r.pass(1.5);
+        }
+        let before = moved(&r).len();
+        assert!(of(&r, "pixelos").iter().all(|g| !g.starts_with("wifi-")));
+        let open = r.app.model.host.as_ref().is_some_and(|h| h.wifi.state == "connected" && h.ssh.enabled && h.ssh.listen == "all");
+        assert!(open, "the scene has SSH open on a Wi-Fi it is connected to");
+        r.tap(tile_act("wifi-5g"));
+        r.pass(1.0);
+        assert!(r.sheet() && moved(&r).len() == before && r.says("SSH is reachable"), "{:?}", r.texts());
+        r.key(crate::input::Key::Back);
+        r.pass(1.0);
+        r.tap(PHONE);
+        r.pass(1.0);
+        assert!(r.sheet() && moved(&r).len() == before && r.says("SSH is reachable"), "{:?}", r.texts());
+        r.key(crate::input::Key::Back);
+        r.pass(1.0);
+        r.tap(tile_act("internet"));
+        r.pass(1.0);
+        assert!(!r.sheet() && moved(&r).len() == before + 1, "the shared internet cuts nobody");
+    }
+
+    #[test]
+    fn a_question_answered_when_nothing_is_missing_any_more_leaves_the_switch_alive() {
+        let mut r = vm("3", "pixelos");
+        r.tap(PHONE);
+        r.pass(8.0);
+        let before = moved(&r).len();
+        r.act(Act::Page("phone-yes"));
+        r.pass(1.0);
+        assert_eq!(moved(&r).len(), before);
+        r.tap(PHONE);
+        r.pass(1.0);
+        assert!(r.sheet(), "it can still be switched off");
     }
 
     /// Three taps at one place, `gap` s from one to the next.

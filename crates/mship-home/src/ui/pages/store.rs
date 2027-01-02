@@ -311,6 +311,22 @@ struct Show<'a> {
     verb: Option<&'static str>,
 }
 
+/// The liquid of an install, as far as it is; None: nothing is at work.
+fn liquid(cx: &Cx, out: &mut Out, moves: &mut Moves, s: &Show) -> Option<Fill> {
+    let t = cx.theme;
+    let k = match s.w {
+        What::Loading(j) if j.total > 0 => j.done as f32 / j.total as f32,
+        What::Loading(_) => 0.5,
+        What::Installing(_) => 1.0,
+        What::Asked => 0.0,
+        _ => return None,
+    };
+    let phase = (cx.now * t.motion.wave_speed as f64 % std::f64::consts::TAU) as f32;
+    out.due(Next::At(cx.now + 1.0 / 30.0));
+    let level = moves.to(cx, out, &format!("level/{}", s.v.id), k.clamp(0.0, 1.0));
+    Some(Fill { level, color: t.text.normal.alpha(0.30), phase, wave: t.motion.wave_height })
+}
+
 /// A body of glass the liquid rises in from the left while its VM comes: what is at work, large.
 fn work(cx: &Cx, out: &mut Out, moves: &mut Moves, at: Rect, s: &Show, act: Option<Act>) -> f32 {
     let (t, v) = (cx.theme, s.v);
@@ -329,20 +345,8 @@ fn work(cx: &Cx, out: &mut Out, moves: &mut Moves, at: Rect, s: &Show, act: Opti
         return h;
     }
     let r = act.as_ref().map_or(r, |a| scaled(r, cx.give(a)));
-    let level = match s.w {
-        What::Loading(j) if j.total > 0 => Some(j.done as f32 / j.total as f32),
-        What::Loading(_) => Some(0.5),
-        What::Installing(_) => Some(1.0),
-        What::Asked => Some(0.0),
-        _ => None,
-    };
     let lit = moves.flag(cx, out, &format!("lit/{}", v.id), !failed);
-    let fill = level.map(|k| {
-        let phase = (cx.now * t.motion.wave_speed as f64 % std::f64::consts::TAU) as f32;
-        out.due(Next::At(cx.now + 1.0 / 30.0));
-        let level = moves.to(cx, out, &format!("level/{}", v.id), k.clamp(0.0, 1.0));
-        Fill { level, color: t.text.normal.alpha(0.30), phase, wave: t.motion.wave_height }
-    });
+    let fill = liquid(cx, out, moves, s);
     let material = Material { bevel: 16.0, ..card_glass(cx).mix(t.glass.on, lit * 0.8) };
     let tint = if failed { t.text.error.alpha(0.07) } else { CLEAR };
     let press = act.as_ref().and_then(|a| cx.press(a));
@@ -366,8 +370,9 @@ fn work(cx: &Cx, out: &mut Out, moves: &mut Moves, at: Rect, s: &Show, act: Opti
     h
 }
 
-/// A VM in a card: its picture, its name, how it is, and the button. Only what is seen is drawn.
-fn item(cx: &Cx, out: &mut Out, at: Rect, s: &Show) -> f32 {
+/// A VM in a card: its picture, its name, how it is, and the button; liquid behind it while it comes. Only what is seen is
+/// drawn.
+fn item(cx: &Cx, out: &mut Out, moves: &mut Moves, at: Rect, s: &Show) -> f32 {
     let (t, v) = (cx.theme, s.v);
     let b = s.verb.map_or(0.0, |w| word_width(cx, w) + 10.0);
     let (x, wide) = (at.x + 66.0, at.w - 66.0 - b.max(26.0));
@@ -380,6 +385,10 @@ fn item(cx: &Cx, out: &mut Out, at: Rect, s: &Show) -> f32 {
         return h;
     }
     let act = show(&v.id);
+    if let Some(fill) = liquid(cx, out, moves, s) {
+        let body = Shape { rect: rect(at.x - 8.0, at.y + 4.0, at.w + 16.0, h - 8.0), radius: 20.0, tint: CLEAR };
+        out.items.push(Item::Glass(Glass { shapes: vec![body], melt: 0.0, material: card_glass(cx), press: None, fill: Some(fill) }));
+    }
     if let Some((_, p)) = cx.press(&act).filter(|p| p.1 > 0.0) {
         out.solid(rect(at.x - 8.0, at.y + 2.0, at.w + 16.0, h - 4.0), 18.0, t.text.bright.alpha(0.12 * p));
     }
@@ -482,7 +491,7 @@ impl Store {
         // what is at work, or was, but isn't in the list (any more)
         let unknown = cx.model.installs.iter().filter(|i| !shop.vms.iter().any(|v| v.id == i.id));
         let strange: Vec<Entry> = unknown.map(|i| Entry { id: i.id.clone(), name: i.name.clone(), ..Entry::default() }).collect();
-        let (desk, parts) = (&self.desk, &mut self.parts);
+        let (desk, parts, moves) = (&self.desk, &mut self.parts, &mut self.moves);
         let all: Vec<(&Entry, What, Part)> = strange
             .iter()
             .chain(&shop.vms)
@@ -506,7 +515,7 @@ impl Store {
         };
         let mut y = at.y;
         for (v, w, _) in all.iter().filter(|x| x.2 == Part::Work) {
-            y += work(cx, out, &mut self.moves, Rect { y, ..at }, &look(v, w), Some(show(&v.id))) + GAP;
+            y += work(cx, out, moves, Rect { y, ..at }, &look(v, w), Some(show(&v.id))) + GAP;
         }
         for (part, title) in [(Part::Update, "Updates"), (Part::New, "New"), (Part::Has, "Installed")] {
             let of: Vec<_> = all.iter().filter(|x| x.2 == part).collect();
@@ -520,7 +529,7 @@ impl Store {
                     if i > 0 {
                         hair(cx, out, rect(at.x + 66.0, y, at.w - 66.0, 0.0));
                     }
-                    y += item(cx, out, Rect { y, ..at }, &look(v, w));
+                    y += item(cx, out, moves, Rect { y, ..at }, &look(v, w));
                 }
                 y - at.y
             }) + GAP;
@@ -536,6 +545,7 @@ impl Store {
         let st = cx.model.store.as_ref();
         let url = st.map(|s| s.url.as_str()).or(cx.model.shop.as_ref().map(|s| s.url.as_str()));
         let sub = match url {
+            None if !cx.model.connected => return 0.0,
             None => "…",
             Some("") => "not set",
             Some(u) => short(u),
@@ -563,7 +573,9 @@ impl Page for Store {
         let mut y = at.y;
         y += self.search(cx, out, at);
         y += trouble(cx, out, Rect { y, ..at }, &self.desk);
-        y += self.check.draw(cx, out, Rect { y, ..at });
+        if self.search.text().trim().is_empty() {
+            y += self.check.draw(cx, out, Rect { y, ..at });
+        }
         // without a list there may still be something at work
         let none = StoreList { error: Some(String::new()), ..StoreList::default() };
         if let Some(st) = &cx.model.store {
@@ -997,8 +1009,10 @@ mod tests {
         r.tap(install("debian"));
         assert_eq!(installs(&r), ["debian"]);
         assert!(!r.has(install("debian")));
-        r.pass(4.0);
+        let f = r.pass(4.0);
         assert!(r.says("%, ") && r.says("of 700 MB"), "{:?}", r.texts());
+        let levels: Vec<f32> = f.scene.unwrap().items.iter().filter_map(|i| if let Item::Glass(g) = i { g.fill.as_ref().map(|f| f.level) } else { None }).collect();
+        assert!(levels.len() == 1 && levels[0] > 0.1 && levels[0] < 0.9, "{levels:?}");
         r.pass(5.5);
         assert!(r.says("installing: "), "{:?}", r.texts());
         r.pass(5.0);
