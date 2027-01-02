@@ -14,9 +14,14 @@
 
 mod bt;
 mod check;
+mod errors;
 mod hardware;
 mod phone;
 mod region;
+mod sample;
+mod store;
+#[cfg(test)]
+mod tests;
 mod wifi;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,18 +41,7 @@ const STOP_S: f64 = 3.0;
 const SHOWN_S: f64 = 3.0;
 const REPAIR_S: f64 = 3.0;
 const REMOVE_S: f64 = 2.0;
-const DOWNLOAD_S: f64 = 8.0;
-const UNPACK_S: f64 = 3.0;
 const LAB_WHY: &str = "Lab can't start: its disk is not what its package made it";
-/// what the store has: (id, name, summary, MB)
-const STORE: &[(&str, &str, &str, u64)] = &[
-    ("pixelos", "PixelOS", "Android for phones", 1900),
-    ("ubuntu", "Ubuntu", "A desktop in your pocket", 2600),
-    ("sailfish", "Sailfish OS", "Gestures and cards", 900),
-    ("debian", "Debian", "The universal system", 700),
-    ("postmarket", "postmarketOS", "A small Linux for phones", 500),
-];
-
 /// Something that happens by itself, at a time given to [`Sim::at`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Script {
@@ -131,15 +125,10 @@ impl Vm {
     }
 }
 
-struct Install {
-    name: String,
-    since: f64,
-    size: u64,
-}
-
 pub struct Sim {
     down: bool,
     slow: bool,
+    errors: bool,
     /// topic `cpu` is read only for who asks
     subscribed: BTreeSet<Topic>,
     wifi: wifi::Wifi,
@@ -157,7 +146,7 @@ pub struct Sim {
 
     vms: Vec<Vm>,
     hardware: hardware::Hardware,
-    installs: BTreeMap<String, Install>,
+    store: store::Store,
     menus: u64,
     region: region::Region,
 }
@@ -207,6 +196,7 @@ impl Sim {
         let mut sim = Sim {
             down: scene == "down",
             slow: scene == "slow",
+            errors: scene == "errors",
             subscribed: BTreeSet::new(),
             wifi: wifi::Wifi::new(scene == "offline", scene == "many"),
             bt: bt::Bt::new(scene == "bare", scene == "many"),
@@ -221,7 +211,7 @@ impl Sim {
             sent: BTreeMap::new(),
             vms,
             hardware: hardware::Hardware::new(scene == "bare"),
-            installs: BTreeMap::new(),
+            store: store::Store::new(scene == "offline", scene == "many"),
             menus: 0,
             region: region::Region::new(),
         };
@@ -251,8 +241,10 @@ impl Sim {
 
     /// A stopped VM that nothing is being done to.
     fn stopped(&mut self, id: &str) -> Result<&mut Vm, String> {
+        let installing = self.store.installing(id);
         let v = self.vm(id)?;
         match v.busy {
+            _ if installing && !v.running => Err(format!("{id} is being installed")),
             Some(b) => Err(format!("{id} is {b}")),
             None if v.running => Err(format!("{id} is running: stop it first")),
             None => Ok(v),
@@ -306,20 +298,15 @@ impl Sim {
                 if let Ok(v) = self.vm(&id) {
                     (v.busy, v.last_stop) = (None, None);
                 }
-                self.answer(ticket, Ok(json!({})));
+                self.answer(ticket, Ok(Value::Null));
             }
             Do::Removed(id, ticket) => {
+                self.store.forget(&id);
                 self.forget_assignments(&id);
                 self.vms.retain(|v| v.id != id);
-                self.answer(ticket, Ok(json!({})));
+                self.answer(ticket, Ok(Value::Null));
             }
-            Do::Installed(id) => {
-                let Some(i) = self.installs.remove(&id) else { return };
-                match self.vms.iter_mut().find(|v| v.id == id) {
-                    Some(v) => v.update = false,
-                    None => self.vms.push(Vm::new(&id, &i.name)),
-                }
-            }
+            Do::Installed(id) => self.installed(id),
             Do::Script(Script::PowerMenu) => self.menus += 1,
             Do::Script(Script::Stops(id)) => {
                 if let Ok(v) = self.live(&id) {
@@ -345,7 +332,12 @@ impl Sim {
     /// Answers now, or plans what answers later.
     fn handle(&mut self, t: Ticket, op: Op) {
         let now = self.now;
+        // `{}` and nothing at all, as mothershipd tells them apart
         let done = || Ok(json!({}));
+        let nothing = || Ok(Value::Null);
+        if let Some(why) = self.refusal(&op).filter(|_| self.errors) {
+            return self.answer(t, Err(why));
+        }
         let r: Result<Value, String> = match op {
             Op::Hello => to(Hello { daemon: "mothershipd".into(), release: "sim".into(), topics: TOPICS.to_vec() }),
             Op::Subscribe { topics } => {
@@ -374,6 +366,7 @@ impl Sim {
             Op::VmStart { vm } => match self.vm(&vm).map(|v| (v.running, v.busy)) {
                 Ok((true, _)) => Err(format!("{vm} is already running")),
                 Ok((_, Some(b))) => Err(format!("{vm} is {b}")),
+                Ok(_) if self.store.installing(&vm) => Err(format!("{vm} is being installed")),
                 Ok(_) => {
                     if let Ok(v) = self.vm(&vm) {
                         (v.busy, v.last_stop) = (Some("starting"), None);
@@ -383,14 +376,14 @@ impl Sim {
                     if lab {
                         return; // its answer is why it failed, once that is known
                     }
-                    done()
+                    nothing()
                 }
                 Err(e) => Err(e),
             },
-            Op::VmRename { vm, name } => self.rename(&vm, &name).and_then(|()| done()),
+            Op::VmRename { vm, name } => self.rename(&vm, &name).and_then(|()| nothing()),
             Op::VmStop { vm } => self.live(&vm).map(|v| v.busy = Some("stopping")).and_then(|()| {
                 self.plan(now + STOP_S, Do::Stopped(vm));
-                done()
+                nothing()
             }),
             Op::VmShow { vm } => self.vm(&vm).map(|v| (v.running, std::mem::take(&mut v.asleep))).and_then(|(running, _)| {
                 if running {
@@ -402,9 +395,10 @@ impl Sim {
                 if self.hardware.holder("display") == Some(vm.as_str()) {
                     self.screen_off();
                 }
-                done()
+                nothing()
             }),
             Op::VmWake { vm, .. } => self.vm(&vm).and_then(|v| if std::mem::take(&mut v.asleep) { done() } else { Err(format!("{vm} is not asleep")) }),
+            Op::VmDisplay { vm, .. } => self.vm(&vm).map(|_| ()).and_then(|()| done()),
             Op::VmRepair { vm } => match self.stopped(&vm).map(|v| v.busy = Some("repairing")) {
                 Ok(()) => return self.plan(now + REPAIR_S, Do::Repaired(vm, t)),
                 Err(e) => Err(e),
@@ -414,7 +408,7 @@ impl Sim {
                 Err(e) => Err(e),
             },
             Op::VmSize { vm } => {
-                let mb = STORE.iter().find(|s| s.0 == vm).map_or(1200, |s| s.3);
+                let mb = self.store_mb(&vm).unwrap_or(1200);
                 self.vm(&vm).map(|_| ()).and_then(|()| to(VmSize { bytes: (mb * 3) << 20 }))
             }
             Op::VmMemory { vm, mb } => self.vm(&vm).map(|v| v.memory_mb = mb).and_then(|()| done()),
@@ -437,25 +431,7 @@ impl Sim {
             | Op::Resources
             | Op::PowerOff
             | Op::Reboot) => self.phone_op(op),
-            Op::StoreStatus => to(self.store_status()),
-            Op::StoreList => to(StoreList {
-                url: "https://store.example".into(),
-                vms: STORE
-                    .iter()
-                    .map(|&(id, name, summary, mb)| StoreVm {
-                        id: id.into(),
-                        name: name.into(),
-                        version: "2.0".into(),
-                        summary: summary.into(),
-                        description: summary.into(),
-                        size: mb << 20,
-                        missing: if id == "postmarket" { vec!["qemu-img".into()] } else { vec![] },
-                        ..Default::default()
-                    })
-                    .collect(),
-                error: None,
-            }),
-            Op::StoreInstall { vm } => self.install(&vm).and_then(|()| to(self.store_status())),
+            op @ (Op::StoreStatus | Op::StoreList | Op::StoreSet { .. } | Op::StoreInstall { .. }) => self.store_op(op),
             op @ (Op::RegionStatus | Op::RegionCountries | Op::RegionCountry { .. } | Op::RegionTimezone { .. } | Op::RegionClock24 { .. }) => {
                 self.region_op(op)
             }
@@ -481,7 +457,7 @@ impl Sim {
                 Some(r) => r,
                 None => return,
             },
-            _ => Err("the simulation doesn't know this request".into()),
+            Op::SetVote { .. } => Err("this is for root".into()),
         };
         self.answer(t, r);
     }
@@ -497,43 +473,7 @@ impl Sim {
         Ok(())
     }
 
-    fn install(&mut self, id: &str) -> Result<(), String> {
-        let &(_, name, _, mb) = STORE.iter().find(|s| s.0 == id).ok_or_else(|| format!("the store has no {id}"))?;
-        if self.installs.contains_key(id) {
-            return Err(format!("{id} is being installed already"));
-        }
-        if self.vms.iter().any(|v| v.id == id && v.running) {
-            return Err(format!("{id} is running: stop it first"));
-        }
-        self.installs.insert(id.into(), Install { name: name.into(), since: self.now, size: mb << 20 });
-        self.plan(self.now + DOWNLOAD_S + UNPACK_S, Do::Installed(id.into()));
-        Ok(())
-    }
-
     // ------------------------------------------------ state
-
-    fn store_status(&self) -> StoreStatus {
-        let jobs = self.installs.iter().map(|(id, i)| {
-            let gone = self.now - i.since;
-            let loading = gone < DOWNLOAD_S;
-            let job = StoreJob {
-                phase: if loading { "downloading" } else { "installing" }.into(),
-                done: (i.size as f64 * (gone / DOWNLOAD_S).min(1.0)) as u64,
-                total: i.size,
-                detail: if loading { String::new() } else { "making its disk".into() },
-            };
-            (id.clone(), job)
-        });
-        let updates: Vec<String> = self.vms.iter().filter(|v| v.update).map(|v| v.id.clone()).collect();
-        StoreStatus {
-            url: "https://store.example".into(),
-            jobs: jobs.collect(),
-            installed: self.vms.iter().map(|v| (v.id.clone(), "1.0".into())).collect(),
-            available: STORE.iter().map(|s| (s.0.into(), if updates.iter().any(|u| u == s.0) { "2.0" } else { "1.0" }.into())).collect(),
-            updates,
-            checked: 0,
-        }
-    }
 
     fn vm_info(&self, v: &Vm) -> VmInfo {
         VmInfo {
@@ -610,6 +550,10 @@ fn to(v: impl Serialize) -> Result<Value, String> {
 }
 
 impl Daemon for Sim {
+    fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
+        Some(self.reading(want))
+    }
+
     fn request(&mut self, op: Op) -> Ticket {
         self.next += 1;
         self.asked.push((self.next, op));
@@ -670,35 +614,26 @@ impl Daemon for Sim {
     }
 }
 
+/// For the tests here and in sim/.
 #[cfg(test)]
-pub(super) mod tests {
+pub(super) mod answers {
     use super::*;
-    use mship_core::status::*;
-    use mship_core::vmdata::VMS;
     use serde::de::DeserializeOwned;
 
-    pub(in super::super) fn answer(got: &[Incoming], ticket: Ticket) -> Option<Result<Value, String>> {
+    pub fn answer(got: &[Incoming], ticket: Ticket) -> Option<Result<Value, String>> {
         got.iter().find_map(|i| match i {
             Incoming::Answer(t, r) if *t == ticket => Some(r.clone()),
             _ => None,
         })
     }
 
-    fn topic<T: DeserializeOwned>(s: &Sim, t: Topic) -> T {
-        serde_json::from_value(s.sent[&t].clone()).unwrap()
-    }
-
-    fn vm(s: &Sim, id: &str) -> Option<VmInfo> {
-        topic::<VmList>(s, Topic::Vms).vms.into_iter().find(|v| v.vm == id)
-    }
-
-    pub(in super::super) fn ask(s: &mut Sim, now: f64, op: Op) -> Option<Result<Value, String>> {
+    pub fn ask(s: &mut Sim, now: f64, op: Op) -> Option<Result<Value, String>> {
         let t = s.request(op);
         answer(&s.poll(now), t)
     }
 
     /// Ask at `now` and wait: the answer and when it came (to a tenth).
-    pub(in super::super) fn wait(s: &mut Sim, now: f64, op: Op) -> (Result<Value, String>, f64) {
+    pub fn wait(s: &mut Sim, now: f64, op: Op) -> (Result<Value, String>, f64) {
         let t = s.request(op);
         for i in 0..200 {
             let at = now + i as f64 / 10.0;
@@ -709,8 +644,25 @@ pub(super) mod tests {
         panic!("no answer in 20 s");
     }
 
-    pub(in super::super) fn of<T: DeserializeOwned>(r: Result<Value, String>) -> T {
+    pub fn of<T: DeserializeOwned>(r: Result<Value, String>) -> T {
         serde_json::from_value(r.unwrap()).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod vm_tests {
+    use super::answers::*;
+    use super::*;
+    use mship_core::status::*;
+    use mship_core::vmdata::VMS;
+    use serde::de::DeserializeOwned;
+
+    fn topic<T: DeserializeOwned>(s: &Sim, t: Topic) -> T {
+        serde_json::from_value(s.sent[&t].clone()).unwrap()
+    }
+
+    fn vm(s: &Sim, id: &str) -> Option<VmInfo> {
+        topic::<VmList>(s, Topic::Vms).vms.into_iter().find(|v| v.vm == id)
     }
 
     #[test]
