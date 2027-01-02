@@ -266,20 +266,28 @@ pub fn choice(cx: &Cx, out: &mut Out, r: Rect, words: &[(&str, Act)], k: f32) {
     let t = cx.theme;
     let well = Material { thickness: 4.0, bevel: 9.0, shadow: 0.1, ..t.glass.asleep };
     out.glass(r, r.h / 2.0, CLEAR, well, None);
-    let w = (r.w - 8.0) / words.len().max(1) as f32;
-    let drop = rect(r.x + 4.0 + w * k, r.y + 4.0, w, r.h - 8.0);
+    let n = words.len().max(1);
+    let wide: Vec<f32> = words.iter().map(|(word, _)| Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot).size.x).collect();
+    // cells all alike; where two words would be closer than the space inside "5 min", each as wide as its word and the same room beside it
+    let even = (r.w - 8.0) / n as f32;
+    let spare = (r.w - 8.0 - wide.iter().sum::<f32>()) / n as f32;
+    let crowded = wide.windows(2).any(|w| even - (w[0] + w[1]) / 2.0 < 6.5);
+    let cells: Vec<f32> = wide.iter().map(|w| if crowded { w + spare } else { even }).collect();
+    let left = |i: usize| r.x + 4.0 + cells.iter().take(i).sum::<f32>();
+    // the drop goes from one cell to the next, taking on its width
+    let from = (k.max(0.0) as usize).min(n.saturating_sub(2));
+    let (to, f) = ((from + 1).min(n - 1), k - from as f32);
+    let (a, b) = (cells.get(from).copied().unwrap_or(even), cells.get(to).copied().unwrap_or(even));
+    let drop = rect(left(from) + (left(to) - left(from)) * f, r.y + 4.0, a + (b - a) * f, r.h - 8.0);
     out.glass(drop, drop.h / 2.0, t.text.normal.alpha(0.16), t.glass.button, None);
-    // all words in one size: smaller where the widest would run into its neighbours
-    let widest = words.iter().map(|(word, _)| Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot).size.x).fold(1.0, f32::max);
-    let dot = t.text.body_dot * ((w - 6.0) / widest).min(1.0);
     for (i, (word, act)) in words.iter().enumerate() {
-        let cell = rect(r.x + 4.0 + w * i as f32, r.y, w, r.h);
+        let cell = rect(left(i), r.y, cells[i], r.h);
         let near = (1.0 - (k - i as f32).abs()).clamp(0.0, 1.0);
-        let l = Line::new(&cx.m, word, Vec2::default(), Face::Bold, dot);
+        let l = Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot);
         let c = cell.center();
         out.line("choice", word, &Line { pos: vec2(c.x - l.size.x / 2.0, c.y - l.size.y / 2.0), ..l }, Ink { glow: t.text.glow * near, ..cx.ink(t.text.normal.mix(t.icon.symbol_on, near)) });
         let tall = r.h.max(t.layout.touch_min);
-        out.hit(rect(cell.x + 0.25, c.y - tall / 2.0, w - 0.5, tall), false, act.clone());
+        out.hit(rect(cell.x + 0.25, c.y - tall / 2.0, cell.w - 0.5, tall), false, act.clone());
     }
 }
 

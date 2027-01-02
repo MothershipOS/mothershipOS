@@ -165,10 +165,13 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
     let left = icon.right() + GAP;
     let wide = name_width(t);
-    // all names in one size; one that two lines can't hold, or with a word that would be cut apart, gets a smaller one
+    // all names in one size; one with a word that would be cut apart gets one as much smaller as that needs, one that two lines
+    // still can't hold the small one, so that it can be told from its likes
     let at = vec2(left, 0.0);
-    let whole = name.split_whitespace().all(|w| measure(w, Face::Bold, x.name_dot, m.scale).x <= wide);
-    let (dot, max) = if whole && lines(m, name, at, Face::Bold, x.name_dot, wide, 9).len() <= 2 { (x.name_dot, 2) } else { (x.body_dot, 3) };
+    let word = name.split_whitespace().map(|w| measure(w, Face::Bold, x.name_dot, m.scale).x).fold(1.0, f32::max);
+    let big = (x.name_dot * (wide / word).min(1.0) * 0.99).max(x.body_dot);
+    let big = if word <= wide { x.name_dot } else { big };
+    let (dot, max) = if lines(m, name, at, Face::Bold, big, wide, 9).len() <= 2 { (big, 2) } else { (x.body_dot, 3) };
     let name = lines(m, name, at, Face::Bold, dot, wide, max);
     let state = {
         let wide = wide - mark;
