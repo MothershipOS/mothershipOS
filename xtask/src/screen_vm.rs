@@ -292,6 +292,8 @@ fn boot(rig: &Rig, dir: &Path, o: &Opts) -> Result<i32> {
     q.arg("-kernel").arg(&rig.kernel).arg("-initrd").arg(initrd);
     q.args(["-append", "console=ttyS0 panic=-1 loglevel=6 fbcon=map:9"]);
     q.arg("-serial").arg(format!("file:{}", value(&log)?));
+    // a hardware watchdog as phones have one (modprobe i6300esb); it does nothing before somebody opens it
+    q.args(["-device", "i6300esb", "-action", "watchdog=reset"]);
     q.args(["-device", "virtio-serial-pci"]);
     // into our pipe (the stdio chardev drops the port when stdin ends)
     q.args(["-chardev", "file,id=output,path=/dev/stdout", "-device", "virtserialport,chardev=output,nr=1"]);
