@@ -120,6 +120,15 @@ pub fn unblank_dark() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What is on the panel now has to be seen: nothing if it is lit already.
+pub fn light_up() -> std::io::Result<()> {
+    if !blanked() && get() > 0 {
+        return Ok(());
+    }
+    unblank_dark()?;
+    fade(saved(), ON_MS)
+}
+
 const OFF_MS: u64 = 160;
 const ON_MS: u64 = 240;
 

@@ -43,6 +43,8 @@ pub enum Out {
     Kill(Conn),
     /// the panel, with its backlight, by an [`Ask::Power`]
     Dark(String),
+    /// the note came onto the panel: its backlight, should it be dark (the boot's fade in waits for a home screen)
+    Light,
 }
 
 /// Who is at the other end of a connection.
@@ -465,9 +467,14 @@ impl<P: Pipes> Owner<P> {
     fn own(&mut self, output: &str, absent: bool, now: f64) {
         let Some(d) = self.displays.get_mut(output) else { return };
         let note = d.front.as_deref() == Some(UI) && (d.fails >= FAILS || d.note || absent);
-        d.note = note;
+        let new = note && !std::mem::replace(&mut d.note, note);
         let r = match &d.front {
-            Some(_) if d.connected && d.on => self.pipes.own(output, note.then_some(NOTE)),
+            Some(_) if d.connected && d.on => {
+                if new {
+                    self.out.push(Out::Light);
+                }
+                self.pipes.own(output, note.then_some(NOTE))
+            }
             _ => self.pipes.off(output),
         };
         if let Err(e) = r {

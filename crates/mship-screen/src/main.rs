@@ -125,6 +125,11 @@ fn tell(owner: &mut Owner<Displays>, clients: &mut BTreeMap<Conn, Client>, now: 
                         unsafe { libc::kill(x.pid, libc::SIGKILL) };
                     }
                 }
+                Out::Light => {
+                    if let Err(e) = backlight::light_up() {
+                        println!("backlight: {e}");
+                    }
+                }
                 Out::Dark(output) => {
                     let ask = Ask::Power { output, on: false };
                     backlight::panel_off(|| owner.hear(0, ask, None, Peer { root: true, home: false }, now()));

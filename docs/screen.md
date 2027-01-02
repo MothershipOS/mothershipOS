@@ -39,12 +39,13 @@ mothershipd ──front, power──► mship-screen ──lease──► mship-
 - **Taking a display back** is revoking the lease. It works whatever the borrower does; nobody has to agree.
 - **Between two borrowers** the pipe stays lit with black. There is no modeset, so the panel doesn't go dark.
 - **A borrower dies**: black at once. A VM's presenter has 5 s to come back, then it is home's turn.
+  Nobody starts it again, and crosvm connects to it only once: that VM can be shown again once it was restarted.
 - **`mship-screen` dies**: the picture stays. systemd keeps the card's descriptor (`FileDescriptorStoreMax`), so the leases live on; who has
   one says so to the new process. What it knew is in `/run/mothership/screen.json`.
 - **mothershipd dies**: a VM that is shown stays shown. It takes over what it finds.
 - **The home screen shows nothing for 10 s** (40 s the first time after a boot; not while the panel is off): its process is ended and
   systemd starts it again. After the third time in a row, or when none comes for 60 s, the panel says so in plain letters, with the way
-  in from a computer. Off and on with the power key tries again. VMs go on running.
+  in from a computer, and is lit for it. Off and on with the power key tries again. VMs go on running.
 - **Dark is dark.** A borrower is told `on: false` and lights nothing. Who draws on a dark panel breaks this rule, so the home screen reads
   its messages before each picture.
 - **No picture of a password**: a screenshot is refused while one can be read.
@@ -70,7 +71,7 @@ render node, with llvmpipe (`MSHIP_SOFTWARE_GL=1`).
 - Every order of deaths and orders: `cargo test -p mship-screen` (`any_order_of_anything_ends_well`).
 
 ## Needs work
-- Not run on a phone yet. Only a phone can answer: the DPU's planes and layouts, the order of the DSI panel's commands at off and on, 60 and
+- Not finished on a phone yet. Only a phone can answer: the DPU's planes and layouts, the order of the DSI panel's commands at off and on, 60 and
   90 Hz, the touch firmware after a switch-off, suspend, a USB-C display.
 - A USB mouse has no pointer on the home screen. A USB keyboard works; its layout is `XKB_DEFAULT_LAYOUT` in `session.env` (US without).
 - VMs are always fullscreen; `display_mode: "window"` is ignored.

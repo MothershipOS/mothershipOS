@@ -78,11 +78,13 @@ struct Phone {
     killed: Vec<Conn>,
     answers: Vec<(Conn, Say)>,
     dark: Vec<String>,
+    /// so often the backlight was asked for
+    lights: u32,
 }
 
 impl Phone {
     fn new() -> Phone {
-        let mut p = Phone { o: Owner::new(Fake { monitor: true, ..Fake::default() }, P, None, 0.0), t: 0.0, has: BTreeMap::new(), killed: vec![], answers: vec![], dark: vec![] };
+        let mut p = Phone { o: Owner::new(Fake { monitor: true, ..Fake::default() }, P, None, 0.0), t: 0.0, has: BTreeMap::new(), killed: vec![], answers: vec![], dark: vec![], lights: 0 };
         p.done();
         p
     }
@@ -104,6 +106,7 @@ impl Phone {
                     self.o.hear(0, Ask::Power { output: o.clone(), on: false }, None, ROOT, self.t);
                     self.dark.push(o);
                 }
+                Out::Light => self.lights += 1,
                 Out::Kill(c) => {
                     self.killed.push(c);
                     self.has.remove(&c);
@@ -322,17 +325,19 @@ fn a_home_screen_that_crashes_before_its_picture_counts_too() {
         p.want(c, UI, P);
         p.dies(c);
     }
+    assert_eq!(p.lights, 1, "none of them lit the panel");
     p.want(4, UI, P);
-    assert_eq!((p.lent(P), p.shows(P)), (None, Shows::Note));
+    p.later(20.0);
+    assert_eq!((p.lent(P), p.shows(P), p.lights), (None, Shows::Note, 1));
 }
 
 #[test]
 fn a_home_screen_that_never_comes_is_told_on_the_panel() {
     let mut p = Phone::new();
     p.later(ABSENT - 1.0);
-    assert_eq!(p.shows(P), Shows::Black);
+    assert_eq!((p.shows(P), p.lights), (Shows::Black, 0));
     p.later(2.0);
-    assert_eq!(p.shows(P), Shows::Note);
+    assert_eq!((p.shows(P), p.lights), (Shows::Note, 1));
     // late is better than never
     p.want(1, UI, P);
     p.show(1, P);
