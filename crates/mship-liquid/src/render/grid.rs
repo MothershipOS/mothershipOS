@@ -85,7 +85,7 @@ fn face(g: &Grid) -> Face {
     if g.face == Face::Small { Face::Small } else { Face::Regular }
 }
 
-fn upload(gpu: &mut Gpu, (w, h): (usize, usize), kind: ColorType, px: &[u8]) -> Result<Image, String> {
+pub fn upload(gpu: &mut Gpu, (w, h): (usize, usize), kind: ColorType, px: &[u8]) -> Result<Image, String> {
     let info = ImageInfo::new((w as i32, h as i32), kind, AlphaType::Premul, None);
     let image = skia_safe::images::raster_from_data(&info, Data::new_copy(px), w * info.bytes_per_pixel()).ok_or("grid: no picture")?;
     texture_from_image(&mut gpu.skia, &image, Mipmapped::No, Budgeted::Yes).ok_or_else(|| "grid: no texture".into())

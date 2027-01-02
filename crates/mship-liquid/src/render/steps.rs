@@ -57,6 +57,11 @@ impl Steps {
         Ok(Steps { images, px: (px.0 as f32, px.1 as f32), tile })
     }
 
+    /// For a page that nobody sees blurred.
+    pub fn sharp(sharp: Image, px: (u32, u32)) -> Steps {
+        Steps { images: [sharp.clone(), sharp.clone(), sharp.clone(), sharp], px: (px.0 as f32, px.1 as f32), tile: TileMode::Clamp }
+    }
+
     /// The steps as shaders in px of the screen, `dy` px further down.
     pub fn shaders(&self, dy: f32) -> Result<[ChildPtr; 4], String> {
         let mut v = [const { None }; 4];

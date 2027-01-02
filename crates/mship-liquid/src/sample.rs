@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::font;
 use crate::geom::{Color, Rect, Vec2, rect, vec2};
-use crate::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Grid, Image, Ink, Item, Layer, Material, Picture, Scene, Shape, Solid, Text, id};
+use crate::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Graph, Grid, Image, Ink, Item, Layer, Material, Picture, Scene, Shape, Solid, Text, id};
 use crate::theme::Theme;
 
 /// A VM's state as far as it shows.
@@ -164,6 +164,30 @@ pub fn terminal(theme: &Theme, px: (u32, u32), n: usize) -> Scene {
     Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items: vec![back, grid] }
 }
 
+/// A page of cards, each with a curve that glides: `time` in seconds, 30 values in each, the last 10 s seen.
+pub fn graphs(theme: &Theme, px: (u32, u32), cards: usize, time: f32) -> Scene {
+    let (l, t) = (&theme.layout, &theme.text);
+    let size = vec2(l.width_dp, l.width_dp * px.1 as f32 / px.0.max(1) as f32);
+    let (hz, room) = (30.0, 300.0);
+    let (mut items, mut live) = (vec![], vec![Item::Still]);
+    let newest = (time * hz).floor();
+    for n in 0..cards {
+        let r = rect(l.margin, 90.0 + n as f32 * 150.0, size.x - 2.0 * l.margin, 136.0);
+        items.push(Item::Glass(Glass { shapes: vec![Shape { rect: r, radius: 26.0, tint: Color::hex(0) }], melt: 0.0, material: theme.glass.asleep, press: None, fill: None }));
+        items.push(text(&["graphs", &n.to_string()], LOOKS[n % LOOKS.len()].0, vec2(r.x + 20.0, r.y + 14.0), Face::Bold, t.body_dot, t.normal, theme));
+        let value = |i: f32| {
+            let s = (newest - room - 1.0 + i) / hz + n as f32;
+            0.45 + 0.25 * (s * 1.7).sin() + 0.12 * (s * 5.3).sin() + 0.1 * (s * 23.0).sin() * (s * 0.9).sin().max(0.0)
+        };
+        let values = Arc::new((0..room as usize + 2).map(|i| if n == 2 && i % 90 < 8 { f32::NAN } else { value(i as f32) }).collect());
+        live.push(Item::Graph(Graph { rect: rect(r.x + 20.0, r.y + 46.0, r.w - 40.0, 64.0), values, room, shift: time * hz - newest - 1.0, color: t.normal, line: 1.6 }));
+        let shown = format!("{} %", (value(room / 4.0).clamp(0.0, 1.0) * 100.0) as u32);
+        live.push(text(&["graphs", "value", &n.to_string()], &shown, vec2(r.right() - 70.0, r.y + 14.0), Face::Bold, t.body_dot, t.bright, theme));
+    }
+    items.append(&mut live);
+    Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items }
+}
+
 /// One of each thing the renderer can draw.
 pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     let mut s = home(theme, px, 5, 10.0, "12:34");
@@ -174,5 +198,6 @@ pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     }
     s.items.push(Item::Solid(Solid { rect: rect(20.0, 20.0, 40.0, 10.0), radius: 5.0, color: m.tint }));
     s.items.extend(terminal(theme, px, 0).items.pop());
+    s.items.extend(graphs(theme, px, 1, 1.0).items.into_iter().filter(|i| matches!(i, Item::Still | Item::Graph(_))));
     sheet(theme, s, 0.5)
 }

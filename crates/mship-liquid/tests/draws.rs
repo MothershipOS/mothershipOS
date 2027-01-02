@@ -7,7 +7,7 @@ use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::offscreen::Offscreen;
 use mship_liquid::render::Again;
 use mship_liquid::sample::{self, Look};
-use mship_liquid::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Grid, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
+use mship_liquid::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Graph, Grid, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
 use mship_liquid::theme::Theme;
 
 const PX: (u32, u32) = (786, 800);
@@ -229,6 +229,46 @@ fn a_page_below_a_sheet_is_drawn_once() {
         let s = o.renderer.stats();
         assert_eq!(s.passes.iter().filter(|p| p.name == "page").count(), (i == 1) as usize, "{i}");
         assert!(i == 1 || s.draws < without, "{i}: {} draws, {without} without a sheet", s.draws);
+    }
+}
+
+#[test]
+fn a_curve_goes_through_its_values_and_leaves_holes() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    // 10 places of 30 dp; the newest at the right edge
+    let mut v: Vec<f32> = vec![0.5; 11];
+    (v[3], v[8]) = (f32::NAN, 1.0);
+    let g = |values: Vec<f32>, shift| Item::Graph(Graph { rect: rect(40.0, 40.0, 300.0, 100.0), values: Arc::new(values), room: 10.0, shift, color: Color::hex(0xff0000ff), line: 2.0 });
+    o.draw(&scene(vec![g(vec![], 0.0)]), &t, 0.0).unwrap();
+    let bare = o.pixels();
+    o.draw(&scene(vec![g(v.clone(), 0.0)]), &t, 0.0).unwrap();
+    let a = o.pixels();
+    let red = |p: &[u8], x: f32, y: f32| at(p, x, y)[0] - at(&bare, x, y)[0];
+    // the line in the middle, more on the right; below it liquid, above it nothing
+    assert!(red(&a, 310.0, 90.0) > 120 && red(&a, 190.0, 90.0) > 60, "{} {}", red(&a, 310.0, 90.0), red(&a, 190.0, 90.0));
+    assert!(red(&a, 190.0, 110.0) > 5 && red(&a, 190.0, 60.0).abs() < 4);
+    assert!(red(&a, 280.0, 42.0) > 80, "the peak is where it was measured");
+    for y in [60.0, 90.0, 130.0] {
+        assert!(red(&a, 130.0, y).abs() < 3 && red(&a, 110.0, y).abs() < 3, "there is something in the hole");
+    }
+    // a whole place further left
+    o.draw(&scene(vec![g(v, 1.0)]), &t, 0.0).unwrap();
+    assert!(red(&o.pixels(), 250.0, 42.0) > 60 && red(&o.pixels(), 325.0, 90.0).abs() < 3);
+}
+
+#[test]
+fn what_rests_below_graphs_is_drawn_once() {
+    let px = (1080, 2160);
+    let Some(mut o) = gpu(px) else { return };
+    let t = Theme::default();
+    o.renderer.warm_up(&t, px).unwrap();
+    for i in 0..20 {
+        o.draw(&sample::graphs(&t, px, 4, 20.0 + i as f32 / 60.0), &t, i as f64 / 60.0).unwrap();
+        let s = o.renderer.stats();
+        let n = |w: &str| s.passes.iter().filter(|p| p.name == w).count();
+        // the first frame also has the background, blurred for the cards
+        assert_eq!((n("page"), n("blur"), s.programs), if i == 0 { (1, 4, 0) } else { (0, 0, 0) }, "{i}");
     }
 }
 

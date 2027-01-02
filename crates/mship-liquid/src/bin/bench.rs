@@ -69,6 +69,7 @@ fn films() -> Vec<(&'static str, Film)> {
                 s
             }),
         ),
+        ("live graphs", Box::new(|t, px, i, _| sample::graphs(t, px, 4, 20.0 + i as f32 / HZ as f32))),
         // each cell another letter in each frame
         ("terminal", Box::new(|t, px, i, _| sample::terminal(t, px, i))),
     ]

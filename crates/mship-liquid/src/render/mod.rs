@@ -6,6 +6,7 @@
 
 mod fx;
 mod gl;
+mod graph;
 mod grid;
 mod picture;
 mod steps;
@@ -133,7 +134,7 @@ struct Placed<'a> {
     clip: Rect,
     /// the clip's top and bottom, one over the feather's length (0: none)
     fade: [f32; 3],
-    /// how many [`Item::Backdrop`]s lie before it
+    /// how many [`Split`]s lie before it
     depth: usize,
     /// the colour of the glass it lies on, alpha: how much of it
     under: Color,
@@ -151,6 +152,17 @@ impl Placed<'_> {
     }
 }
 
+/// Where a page ends and what is over it begins: an [`Item::Backdrop`] or [`Item::Still`].
+#[derive(Clone, Copy)]
+struct Split {
+    /// the item's number
+    at: usize,
+    blur: f32,
+    dim: Color,
+    /// glass over it sees it blurred, or it is blurred itself
+    soft: bool,
+}
+
 /// A page under a sheet: a picture of it, made once and used as long as it stays the same. Nothing on it is drawn then.
 struct Page {
     items: Vec<Item>,
@@ -161,6 +173,8 @@ struct Page {
     theme: Theme,
     /// the first as sharp as the screen
     steps: Steps,
+    /// the others are blurred
+    soft: bool,
     /// no text on it was on its way, and no picture drawn from another size
     finished: bool,
 }
@@ -170,6 +184,7 @@ pub struct Renderer {
     shaders: Shaders,
     lines: text::Lines,
     grids: grid::Grids,
+    graphs: graph::Graphs,
     pictures: picture::Pictures,
     back: Option<(Theme, (u32, u32), Steps)>,
     pages: Vec<Page>,
@@ -216,6 +231,7 @@ impl Renderer {
             shaders,
             lines: Default::default(),
             grids: Default::default(),
+            graphs: Default::default(),
             pictures: Default::default(),
             back: None,
             pages: vec![],
@@ -258,6 +274,7 @@ impl Renderer {
         self.pages.clear();
         self.lines = Default::default();
         self.grids = Default::default();
+        self.graphs = Default::default();
         self.pictures = Default::default();
         Ok(())
     }
@@ -309,10 +326,16 @@ impl Renderer {
             self.back = Some((theme.clone(), px, Steps::background(&mut self.gpu, &self.shaders, theme, px)?));
         }
         // pages that lie under something, the lowest first; those that are kept needn't even be looked at
-        let backdrops: Vec<(usize, f32, Color)> = (scene.items.iter().enumerate())
-            .filter_map(|(i, x)| if let Item::Backdrop { blur, dim } = x { Some((i, blur.clamp(0.0, 1.0), *dim)) } else { None })
-            .collect();
-        let kept = backdrops.iter().enumerate().take_while(|(d, b)| self.keeps(scene, theme, *d, b.0, px)).count();
+        let mut splits: Vec<Split> = vec![];
+        for (at, x) in scene.items.iter().enumerate() {
+            match x {
+                Item::Backdrop { blur, dim } => splits.push(Split { at, blur: blur.clamp(0.0, 1.0), dim: *dim, soft: true }),
+                Item::Still => splits.push(Split { at, blur: 0.0, dim: Color::hex(0), soft: false }),
+                Item::Glass(_) => splits.iter_mut().last().into_iter().for_each(|s| s.soft = true),
+                _ => {}
+            }
+        }
+        let kept = splits.iter().enumerate().take_while(|(d, s)| self.keeps(scene, theme, *d, s, px)).count();
         self.pages.truncate(kept);
         let mut placed = self.collect(scene, px, scale, kept);
 
@@ -328,13 +351,15 @@ impl Renderer {
         let mut again = self.lines.prepare(&mut self.gpu, &self.shaders, theme, &keys, now, self.frame)?;
 
         for p in &placed {
-            if let Item::Grid(g) = p.item {
-                self.grids.prepare(&mut self.gpu, g, self.frame)?;
+            match p.item {
+                Item::Grid(g) => self.grids.prepare(&mut self.gpu, g, self.frame)?,
+                Item::Graph(g) => self.graphs.prepare(&mut self.gpu, g, self.frame)?,
+                _ => {}
             }
         }
 
-        for d in kept..backdrops.len() {
-            self.page(scene, theme, &placed, &backdrops, d, px, &mut again)?;
+        for d in kept..splits.len() {
+            self.page(scene, theme, &placed, &splits, d, px, &mut again)?;
         }
 
         // the screen
@@ -346,14 +371,14 @@ impl Renderer {
         }
         let Some((_, _, mut surface)) = self.screen.take() else { return Err("no screen".into()) };
         let sh = &self.shaders;
-        let (lines, grids, pictures, frame) = (&self.lines, &self.grids, &mut self.pictures, self.frame);
+        let (lines, grids, graphs, pictures, frame) = (&self.lines, &self.grids, &self.graphs, &mut self.pictures, self.frame);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         // pictures are uploaded before the pass begins
-        let top = backdrops.len();
+        let top = splits.len();
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == top { picture(p, pictures, &mut self.gpu, frame, &mut again) } else { None }).collect();
         let parallax = scene.parallax * scale;
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
-            let look = Look { sh, theme, grids, scale, steps: &steps, parallax, tilt: scene.tilt, backdrops: &backdrops };
+            let look = Look { sh, theme, grids, graphs, scale, steps: &steps, parallax, tilt: scene.tilt, splits: &splits };
             look.behind(c, top, px)?;
             for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == top) {
                 look.item(c, p, image.as_ref(), lines)?;
@@ -365,47 +390,49 @@ impl Renderer {
         Ok(again)
     }
 
-    /// Whether the page before the backdrop `d`, which is item `end`, is still the one that was made.
-    fn keeps(&self, scene: &Scene, theme: &Theme, d: usize, end: usize, px: (u32, u32)) -> bool {
+    /// Whether the page before the split `d` is still the one that was made.
+    fn keeps(&self, scene: &Scene, theme: &Theme, d: usize, split: &Split, px: (u32, u32)) -> bool {
         self.pages.get(d).is_some_and(|p| {
             // text that flows changes a page without changing its items
-            p.finished && p.items == scene.items[..end] && p.parallax == scene.parallax && p.tilt == scene.tilt && p.px == px && p.size == scene.size && p.theme == *theme
+            p.finished && (p.soft || !split.soft) && p.items == scene.items[..split.at] && p.parallax == scene.parallax && p.tilt == scene.tilt && p.px == px && p.size == scene.size && p.theme == *theme
         })
     }
 
-    /// Make the page before the backdrop `d`.
+    /// Make the page before the split `d`.
     #[allow(clippy::too_many_arguments)]
-    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, px: (u32, u32), again: &mut Vec<Again>) -> Result<(), String> {
+    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], splits: &[Split], d: usize, px: (u32, u32), again: &mut Vec<Again>) -> Result<(), String> {
         let flows = placed.iter().any(|p| p.depth == d && self.lines.flows(p.text));
         let mut later = vec![];
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
-        let (sh, lines, grids) = (&self.shaders, &self.lines, &self.grids);
+        let (sh, lines, grids, graphs) = (&self.shaders, &self.lines, &self.grids, &self.graphs);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         let scale = px.0 as f32 / scene.size.x;
         let sharp = self.gpu.pass("page", (px.0 as i32, px.1 as i32), self.gpu.plain, |c| {
-            let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, backdrops };
+            let look = Look { sh, theme, grids, graphs, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, splits };
             look.behind(c, d, px)?;
             for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == d) {
                 look.item(c, p, image.as_ref(), lines)?;
             }
             Ok(())
         })?;
-        let steps = Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)?;
+        let soft = splits[d].soft;
+        let steps = if soft { Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)? } else { Steps::sharp(sharp, px) };
         self.pages.push(Page {
-            items: scene.items[..backdrops[d].0].to_vec(),
+            items: scene.items[..splits[d].at].to_vec(),
             parallax: scene.parallax,
             tilt: scene.tilt,
             size: scene.size,
             px,
             theme: theme.clone(),
             steps,
+            soft,
             finished: !flows && later.is_empty(),
         });
         again.append(&mut later);
         Ok(())
     }
 
-    /// The items that are seen, in pixels, with what their layers do to them; without those before the `known`th backdrop.
+    /// The items that are seen, in pixels, with what their layers do to them; without those before the `known`th split.
     fn collect<'a>(&self, scene: &'a Scene, px: (u32, u32), scale: f32, known: usize) -> Vec<Placed<'a>> {
         #[derive(Clone, Copy)]
         struct State {
@@ -437,7 +464,7 @@ impl Renderer {
                     now.opacity *= l.opacity.clamp(0.0, 1.0);
                 }
                 Item::Pop => now = stack.pop().unwrap_or(now),
-                Item::Backdrop { .. } => depth += 1,
+                Item::Backdrop { .. } | Item::Still => depth += 1,
                 _ if depth < known || now.opacity <= 0.002 || now.scale <= 0.0 || now.clip.w <= 0.0 || now.clip.h <= 0.0 => {}
                 _ => {
                     let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), frost: 0.0, text: 0 };
@@ -514,6 +541,7 @@ fn bounds(p: &Placed) -> Option<Rect> {
             let (w, h) = grid_cell(g, p.scale);
             (!g.cells.cells.is_empty()).then(|| p.rect(rect(g.pos.x, g.pos.y, g.cells.cols as f32 * w, g.cells.rows() as f32 * h)))
         }
+        Item::Graph(g) => (g.rect.w > 0.0 && g.rect.h > 0.0 && !g.values.is_empty()).then(|| p.rect(g.rect)),
         Item::Solid(s) => (s.rect.w > 0.0 && s.rect.h > 0.0 && s.color.a > 0.0).then(|| p.rect(s.rect)),
         _ => None,
     }
@@ -536,12 +564,13 @@ struct Look<'a> {
     sh: &'a Shaders,
     theme: &'a Theme,
     grids: &'a grid::Grids,
+    graphs: &'a graph::Graphs,
     scale: f32,
     /// the background's, then the pages'
     steps: &'a [&'a Steps],
     parallax: f32,
     tilt: Vec2,
-    backdrops: &'a [(usize, f32, Color)],
+    splits: &'a [Split],
 }
 
 impl Look<'_> {
@@ -554,14 +583,14 @@ impl Look<'_> {
     /// What lies behind the page `depth`, all over the screen: the background, or the page before, blurred and darkened.
     fn behind(&self, c: &Canvas, depth: usize, px: (u32, u32)) -> Result<(), String> {
         let [sharp, .., soft] = self.through(depth)?;
-        let shader = if depth == 0 {
-            let ChildPtr::Shader(s) = sharp else { return Err("no background".into()) };
-            s
-        } else {
-            let (_, blur, dim) = self.backdrops[depth - 1];
+        let split = depth.checked_sub(1).map(|d| self.splits[d]).filter(|s| s.blur > 0.0 || s.dim.a > 0.0);
+        let shader = if let Some(Split { blur, dim, .. }) = split {
             let mut u = Uniforms::default();
             u.put(&[blur]).rgba(dim);
             self.sh.veil.shader(&u, &[sharp, soft])?
+        } else {
+            let ChildPtr::Shader(s) = sharp else { return Err("no background".into()) };
+            s
         };
         c.draw_rect(skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32), &copy(shader));
         Ok(())
@@ -571,7 +600,7 @@ impl Look<'_> {
         let Some(all) = bounds(p) else { return Ok(()) };
         match p.item {
             Item::Glass(g) => {
-                let dim = if p.depth > 0 { self.backdrops[p.depth - 1].2 } else { Color::hex(0) };
+                let dim = if p.depth > 0 { self.splits[p.depth - 1].dim } else { Color::hex(0) };
                 self.glass(c, p, g, all, dim)
             }
             Item::Solid(s) => {
@@ -601,6 +630,13 @@ impl Look<'_> {
                 let (w, h) = font::cell(g.face);
                 let r = rect(at.x, at.y, g.cells.cols as f32 * w as f32 * dot * k, g.cells.rows() as f32 * h as f32 * dot * k);
                 if let Some(s) = self.grids.shader(&self.sh.grid, g, at, k, dot, p.opacity, &p.fade)? {
+                    fill(c, r, p.clip, s);
+                }
+                Ok(())
+            }
+            Item::Graph(g) => {
+                let r = p.rect(g.rect);
+                if let Some(s) = self.graphs.shader(&self.sh.graph, g, r, p.scale, p.opacity, &p.fade)? {
                     fill(c, r, p.clip, s);
                 }
                 Ok(())
@@ -666,7 +702,7 @@ impl Look<'_> {
         let bevel = (m.bevel * s).min(thin).max(1.0);
         let (shadow, glow) = around(m, s);
         // over a page: never sharper than that page is
-        let page = if p.depth > 0 { self.backdrops[p.depth - 1].1 } else { 0.0 };
+        let page = if p.depth > 0 { self.splits[p.depth - 1].blur } else { 0.0 };
         u.put(&[(g.melt * 2.0 * s).max(0.01)]).rgba(m.tint).rgba(p.under);
         u.put(&[m.thickness * s, bevel, (bevel * 3.5).min(thin).max(1.0), 0.08 + 0.5 * (bevel / thin).powi(2), (m.frost.max(p.frost).max(page) * 3.0).clamp(0.0, 3.0), m.dispersion, m.rim, m.gloss, m.saturation]);
         u.rgba(m.glow).put(&[glow, m.shadow, shadow.max(1.0)]).put(&self.light()).rgb(self.light_color()).rgba(dim).put(&[p.opacity]).put(&p.fade);

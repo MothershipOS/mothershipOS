@@ -24,6 +24,7 @@ pub enum Item {
     Picture(Picture),
     Solid(Solid),
     Grid(Grid),
+    Graph(Graph),
     /// what follows, until [`Item::Pop`], is clipped, moved and faded as one
     Push(Layer),
     Pop,
@@ -31,6 +32,9 @@ pub enum Item {
     /// much of the blurred picture lies over the sharp one, 0..1. The page below is drawn once and kept until an item on it
     /// changes: it costs next to nothing as long as it rests. Outside of layers
     Backdrop { blur: f32, dim: Color },
+    /// everything before this rests, what comes after it moves: as [`Item::Backdrop`], but seen as it is. For a small thing that
+    /// moves all the time on a full screen. Outside of layers
+    Still,
 }
 
 /// One body of glass. Its shapes flow together where they come close, like drops.
@@ -176,6 +180,27 @@ pub struct Solid {
     pub rect: Rect,
     pub radius: f32,
     pub color: Color,
+}
+
+/// A curve through values that were measured at equal distances in time.
+#[derive(Debug, Clone)]
+pub struct Graph {
+    pub rect: Rect,
+    /// 0..1 from its bottom to its top, the newest last; NaN: nothing was measured. Who changes one makes a new `Arc`
+    pub values: Arc<Vec<f32>>,
+    /// how many of them fit into its width
+    pub room: f32,
+    /// how far the newest is from the right edge, in values: this makes it glide. Less than 0: still beyond the edge
+    pub shift: f32,
+    pub color: Color,
+    /// the line's width (dp)
+    pub line: f32,
+}
+
+impl PartialEq for Graph {
+    fn eq(&self, o: &Graph) -> bool {
+        (self.rect, self.room, self.shift, self.color, self.line) == (o.rect, o.room, o.shift, o.color, o.line) && Arc::ptr_eq(&self.values, &o.values)
+    }
 }
 
 /// A terminal's cells: the bitmap font as it is, pixel by pixel, at once: nothing flows or glows. One draw, however much changes.
