@@ -102,6 +102,7 @@ impl Daemon {
             Op::VmRename { vm, name } => vm_name(&vm).and_then(|n| host(self.vms.rename(&n, &name))),
             Op::VmStop { vm } => vm_name(&vm).and_then(|n| host(self.vms.stop(&n))),
             Op::VmShow { vm } => vm_name(&vm).and_then(|n| host(self.vms.show(&n))),
+            Op::VmScreen { vm } => vm_name(&vm).and_then(|n| host(self.vms.screen(&n))),
             Op::VmSleep { vm, by_guest, alarm_ms } => vm_name(&vm).and_then(|n| host(self.power.freeze(&n, None, by_guest, alarm_ms))),
             Op::VmDisplay { vm, on } => vm_name(&vm).and_then(|n| {
                 self.power.set_display(&n, on);

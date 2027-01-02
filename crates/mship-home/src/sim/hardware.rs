@@ -9,7 +9,7 @@ use mship_core::handle::{Direction, GroupState, Handle, Lend, Progress, Report, 
 use mship_core::vmdata::VMS;
 use serde_json::{Value, json};
 
-use super::{Do, SHOWN_S, Sim, to};
+use super::{Do, SHOWN_S, START_S, Sim, to};
 
 /// s until a group lent just now has got as far as it gets
 const SETTLE_S: f64 = 2.0;
@@ -252,15 +252,47 @@ impl Sim {
         self.give(vm, &items);
     }
 
-    /// The VM gets the screen; on a PC it gives it back by itself.
-    pub(super) fn show(&mut self, vm: &str) {
-        self.screen_off();
-        let mut items = self.assigned(vm);
-        // whatever is assigned: or nothing would be seen to happen
-        items.extend(["display", "buttons"].map(String::from));
+    /// The VM gets what is assigned to it, the screen too if that is its own; on a PC it gives it back by itself. A message
+    /// when it isn't on the phone's screen, as mothershipd says it.
+    pub(super) fn show(&mut self, vm: &str) -> Option<String> {
+        let (items, name) = (self.assigned(vm), self.name_of(vm));
+        if items.iter().any(|g| g == "display") {
+            self.screen_off();
+            self.later.retain(|(_, d)| !matches!(d, Do::ScreenBack(_)));
+            self.plan(self.now + SHOWN_S, Do::ScreenBack(vm.into()));
+        }
         self.give(vm, &items);
-        self.later.retain(|(_, d)| !matches!(d, Do::ScreenBack(_)));
-        self.plan(self.now + SHOWN_S, Do::ScreenBack(vm.into()));
+        if self.hardware.holder("display") == Some(vm) {
+            // mothershipd wakes who is given the phone's own screen
+            self.vms.iter_mut().filter(|v| v.id == vm).for_each(|v| v.asleep = false);
+            return None;
+        }
+        if items.iter().any(|g| g == "display-ext") {
+            return Some(format!("{name} shows once a monitor is connected"));
+        }
+        let owner = self.hardware.assoc.get("display").cloned().map_or_else(|| "no VM".into(), |o| self.name_of(&o));
+        Some(format!("{name} isn't shown: the phone's screen is assigned to {owner}"))
+    }
+
+    fn name_of(&self, vm: &str) -> String {
+        self.vms.iter().find(|v| v.id == vm).map_or_else(|| vm.into(), |v| v.name().into())
+    }
+
+    /// The screen and the volume keys are its own from now on, and it is shown, or will be.
+    pub(super) fn screen(&mut self, vm: &str) -> Result<Option<String>, String> {
+        self.assign("display", vm)?;
+        if self.hardware.may_lend("buttons", vm).is_ok() {
+            self.assign("buttons", vm)?;
+        }
+        let (name, v) = (self.name_of(vm), self.vms.iter().find(|v| v.id == vm));
+        match v.map(|v| (v.running, v.busy)) {
+            Some((_, Some("starting"))) => {
+                self.plan(self.now + START_S, Do::Shown(vm.into()));
+                Ok(Some(format!("{name} comes onto the screen when it is up")))
+            }
+            Some((true, _)) => Ok(self.show(vm)),
+            _ => Ok(Some(format!("{name} has the screen from its next start on"))),
+        }
     }
 
     /// What goes with the screen comes back to mothershipOS.

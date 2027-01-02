@@ -91,6 +91,10 @@ pub enum Op {
     VmStop { vm: String },
     #[serde(rename = "vm.show")]
     VmShow { vm: String },
+    /// The phone's screen (with its touch) and volume keys are assigned to it from now on, and it is shown. In one request:
+    /// half of it would be a VM without keys, or keys without a VM.
+    #[serde(rename = "vm.screen")]
+    VmScreen { vm: String },
     #[serde(rename = "vm.sleep")]
     VmSleep {
         vm: String,
@@ -594,7 +598,7 @@ pub struct GroupInfo {
     pub present: bool,
 }
 
-/// vm.show's answer when there is nothing to switch.
+/// vm.show's and vm.screen's answer: a message when it isn't on the phone's screen now, or didn't get all that is its own.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShowResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]

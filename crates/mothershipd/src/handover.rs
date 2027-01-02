@@ -613,11 +613,28 @@ impl Handover {
         refused
     }
 
-    /// Everything assigned to the VM. What is refused is in the states: the rest is lent.
-    pub fn give(&self, d: &Path, items: Option<Vec<String>>) -> BTreeMap<String, String> {
-        let mut i = self.inner.lock().unwrap();
-        self.give_locked(&mut i, d, items);
-        i.st.clone()
+    /// Everything assigned to the VM. What was refused, by its name, and why (what isn't there now is no news).
+    pub fn give_all(&self, d: &Path) -> Vec<(String, String)> {
+        let refused = self.give_locked(&mut self.inner.lock().unwrap(), d, None);
+        refused.into_iter().filter_map(|(g, why)| self.reg.group(&g).filter(|g| g.present).map(|g| (if g.name == "display" { g.name } else { g.label }, why))).collect()
+    }
+
+    /// The VM has the phone's screen.
+    pub fn has_screen(&self, d: &Path) -> bool {
+        holder(&self.inner.lock().unwrap(), "display") == d.canonicalize().unwrap_or_else(|_| d.to_path_buf()).to_string_lossy()
+    }
+
+    /// The phone's screen with its touch, and the volume keys if the VM has a place for them: both or none.
+    pub fn assign_screen(&self, vm: &str) -> Result<()> {
+        let before = self.assoc().get("display").cloned().unwrap_or_else(|| "host".into());
+        self.assign("display", vm)?;
+        if self.may_lend("buttons", &self.env.vms.join(vm)).is_ok()
+            && let Err(e) = self.assign("buttons", vm)
+        {
+            self.assign("display", &before)?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// What is assigned to the VM and may go to it now, by how far its launcher says it is (not what was taken back
@@ -935,6 +952,29 @@ mod lending_tests {
         std::fs::remove_dir_all(d).unwrap();
     }
 
+    #[test]
+    fn the_screen_is_assigned_with_its_keys_and_nothing_else_moves() {
+        let (h, _, services, dir) = starting("screen");
+        let other = dir.join("vms/other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::copy(dir.join("vms/vm/vm.json"), other.join("vm.json")).unwrap();
+        let before = h.assoc();
+        h.assign_screen("other").unwrap();
+        let moved: Vec<String> = h.assoc().into_iter().filter(|(g, o)| before[g] != *o).map(|x| x.0).collect();
+        assert_eq!(moved, ["buttons", "display"]);
+        assert!(!h.has_screen(&other), "assigned, not shown yet");
+        h.give_all(&other);
+        assert!(h.has_screen(&other));
+        // one without a place for a screen: as it was
+        let e = h.assign_screen("new").unwrap_err().0;
+        assert!(e.contains("display"), "{e}");
+        assert_eq!(h.assoc()["display"], "other");
+        // what is refused when it is shown is told
+        services.lock().unwrap().insert("gnss".into(), "the receiver is gone".into());
+        assert_eq!(h.give_all(&dir.join("vms/vm")), [("location".to_string(), "the receiver is gone".to_string())]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     type Asked = Arc<Mutex<Vec<String>>>;
 
     /// `vm` has wifi, location, cameras, usb (needs its driver), a group whose service is missing and the screen's.
@@ -1167,7 +1207,7 @@ mod lending_tests {
         h.assign("wifi-2g", "vm").unwrap();
         assert_eq!(changed(&h), ALL);
         taken(&h);
-        h.give(&vm, None);
+        h.give_all(&vm);
         assert_eq!(changed(&h), ALL);
         // the VM stops: its next start gets everything, also when everything had been taken
         h.take_named(&[]);
@@ -1193,7 +1233,7 @@ mod lending_tests {
         }
         // an assignment from before, refused at the VM's start: said, not dropped
         std::fs::write(dir.join("config/hardware.json"), json!({"location": "old", "cameras": "new", "later": "new"}).to_string()).unwrap();
-        h.give(&dir.join("vms/old"), None);
+        h.give_all(&dir.join("vms/old"));
         let st = h.state().states;
         for g in ["location", "cameras", "later"] {
             assert_eq!(st[g].report.state, Progress::Refused, "{g}");

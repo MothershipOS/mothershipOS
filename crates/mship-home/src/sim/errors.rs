@@ -24,7 +24,7 @@ impl Sim {
             VmRemove { vm } => format!("{vm} is running: stop it first"),
             VmRename { name, .. } => format!("Another VM is called {name} already."),
             VmStop { vm } => format!("{vm} is not running"),
-            VmShow { .. } => "not a VM directory".into(),
+            VmShow { .. } | VmScreen { .. } => "not a VM directory".into(),
             VmSleep { .. } => "not a running crosvm VM".into(),
             VmWake { vm, .. } => format!("{vm} is not asleep"),
             VmMemory { .. } | VmDisplay { .. } => NO_WRITE.into(),

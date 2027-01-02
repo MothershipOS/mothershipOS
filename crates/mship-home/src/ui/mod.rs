@@ -23,6 +23,7 @@ pub mod place;
 pub mod power;
 pub mod scroll;
 pub mod sheet;
+pub mod show;
 pub mod shots;
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,7 @@ enum Ask {
     Vm { id: String, start: bool },
     Sleep(String),
     /// it woke, or was awake: now it is shown
-    Wake(String),
+    Wake(Op),
     Show,
     /// only an error is shown
     Quiet,
@@ -818,6 +819,20 @@ impl App {
         self.request(op, Ask::Vm { id, start });
     }
 
+    /// `show` brings the VM onto the screen, once it is awake.
+    fn to_screen(&mut self, vm: String, show: Op) {
+        // while the screen changes hands; the VM's page says it too
+        if let Some(way) = way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
+            self.say(way.into(), false);
+        }
+        // mothershipd wakes only who is given the phone's own screen
+        if self.model.vm(&vm).is_some_and(|v| v.state == State::Asleep) {
+            self.request(Op::VmWake { vm, reason: Default::default() }, Ask::Wake(show));
+        } else {
+            self.request(show, Ask::Show);
+        }
+    }
+
     /// Do it as if it were touched (also for tests and recordings).
     pub fn act(&mut self, a: Act, now: f64) {
         match a {
@@ -843,18 +858,12 @@ impl App {
                 self.dirty = true;
                 self.request(Op::VmSleep { vm: vm.clone(), by_guest: false, alarm_ms: None }, Ask::Sleep(vm));
             }
-            Act::Show(vm) => {
-                // while the screen changes hands; the VM's page says it too
-                if let Some(way) = way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
-                    self.say(way.into(), false);
-                }
-                // mothershipd wakes only who is given the phone's own screen
-                if self.model.vm(&vm).is_some_and(|v| v.state == State::Asleep) {
-                    self.request(Op::VmWake { vm: vm.clone(), reason: Default::default() }, Ask::Wake(vm));
-                } else {
-                    self.request(Op::VmShow { vm }, Ask::Show);
-                }
-            }
+            Act::Show(vm) => match show::way(&self.model, &vm) {
+                show::Way::Show => self.to_screen(vm.clone(), Op::VmShow { vm }),
+                show::Way::Ask(q) => self.open(Box::new(q), Of::Page),
+                show::Way::No(why) => self.say(why, true),
+            },
+            Act::Screen(vm) => self.to_screen(vm.clone(), Op::VmScreen { vm }),
             Act::Edit(id) => {
                 if self.model.vm(&id).is_some() {
                     self.open(Box::new(vmpage::VmPage::new(&id)), Of::Vm(id));
@@ -1082,7 +1091,7 @@ impl App {
                 Err(e) => self.answer(Ask::Vm { id, start: false }, Err(e), now),
             },
             // one that woke by itself meanwhile is "not asleep": shown all the same
-            Ask::Wake(vm) => self.request(Op::VmShow { vm }, Ask::Show),
+            Ask::Wake(show) => self.request(show, Ask::Show),
             Ask::Show => match r {
                 Ok(v) => {
                     if let Some(m) = serde_json::from_value::<ShowResult>(v).ok().and_then(|s| s.message) {

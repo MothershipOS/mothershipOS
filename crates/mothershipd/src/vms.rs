@@ -332,13 +332,58 @@ impl Vms {
         let assoc = self.handover.assoc();
         let mine = |item: &str| assoc.get(item).is_some_and(|o| o == name);
         if conf.is_some() && !mine("display") && mine("display-ext") {
-            self.handover.give(&d, None);
+            let refused = self.handover.give_all(&d);
             let msg = if device::external_output().is_some() { "is on the external display" } else { "shows once a monitor is connected" };
-            return Ok(ShowResult { message: Some(format!("{} {msg}", vmconf::shown_name(Path::new("/"), name, c["name"].as_str()))) });
+            let more = not_given(&refused).map(|t| format!(". {t}")).unwrap_or_default();
+            return Ok(ShowResult { message: Some(format!("{} {msg}{more}", shown_name(name))) });
         }
-        self.handover.give(&d, None); // everything assigned to the VM (a VM's page › Hardware)
-        Ok(ShowResult::default())
+        let refused = self.handover.give_all(&d); // everything assigned to the VM (a VM's page › Hardware)
+        let owner = match assoc.get("display").map(String::as_str) {
+            _ if mine("display") || self.handover.has_screen(&d) => None,
+            None | Some("host") => Some("no VM".into()),
+            Some(o) => Some(shown_name(o)),
+        };
+        Ok(ShowResult { message: shown(&shown_name(name), owner.as_deref(), &refused) })
     }
+
+    /// The phone's screen is this VM's from now on, and it is shown: at once, or when it is up.
+    pub fn screen(&self, name: &str) -> Result<ShowResult> {
+        let d = vm::vm_dir(name)?;
+        self.handover.assign_screen(name)?;
+        let starts = self.busy.lock().unwrap().what(name).is_some_and(|w| w == "starting");
+        if vm::running(&d) && !starts {
+            return self.show(name);
+        }
+        // its launcher asks for what is assigned to it when it draws
+        let when = if starts { "comes onto the screen when it is up" } else { "has the screen from its next start on" };
+        Ok(ShowResult { message: Some(format!("{} {when}", shown_name(name))) })
+    }
+}
+
+/// What the user calls it.
+fn shown_name(vm: &str) -> String {
+    let conf = load_value(Path::new(vm::VMS).join(vm).join("vm.json")).unwrap_or_default();
+    vmconf::shown_name(Path::new("/"), vm, conf["name"].as_str())
+}
+
+/// Why it isn't on the phone's screen although it was asked for, and what else it didn't get. None: it has all. `owner`: whose
+/// the screen is, when it isn't this VM's.
+fn shown(name: &str, owner: Option<&str>, refused: &[(String, String)]) -> Option<String> {
+    let screen = match (owner, refused.iter().find(|r| r.0 == "display")) {
+        (Some(o), _) => Some(format!("{name} isn't shown: the phone's screen is assigned to {o}")),
+        (_, Some((_, why))) => Some(format!("{name} isn't shown: {why}")),
+        _ => None,
+    };
+    match (screen, not_given(refused)) {
+        (Some(s), Some(r)) => Some(format!("{s}. {r}")),
+        (None, Some(r)) => Some(format!("{name}: {r}")),
+        (s, None) => s,
+    }
+}
+
+fn not_given(refused: &[(String, String)]) -> Option<String> {
+    let l: Vec<String> = refused.iter().filter(|r| r.0 != "display").map(|(g, why)| format!("{g}: {why}")).collect();
+    (!l.is_empty()).then(|| format!("Not given: {}", l.join("; ")))
 }
 
 #[cfg(test)]
@@ -363,6 +408,16 @@ mod tests {
         });
         assert!(!b.lock().unwrap().if_idle("a", || panic!("it is starting")));
         assert!(b.lock().unwrap().if_idle("b", || ()));
+    }
+
+    #[test]
+    fn a_vm_that_was_asked_for_and_isnt_shown_is_told() {
+        let no = |g: &str, why: &str| (g.to_string(), why.to_string());
+        assert_eq!(shown("Test", None, &[]), None);
+        assert_eq!(shown("Test", Some("PixelOS"), &[]).unwrap(), "Test isn't shown: the phone's screen is assigned to PixelOS");
+        assert_eq!(shown("Test", None, &[no("display", "it has none")]).unwrap(), "Test isn't shown: it has none");
+        assert_eq!(shown("Test", None, &[no("Location", "gone")]).unwrap(), "Test: Not given: Location: gone");
+        assert_eq!(shown("Test", Some("no VM"), &[no("Location", "gone")]).unwrap(), "Test isn't shown: the phone's screen is assigned to no VM. Not given: Location: gone");
     }
 
     #[test]

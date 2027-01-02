@@ -29,6 +29,8 @@ pub enum Act {
     Outside,
     Start(String),
     Show(String),
+    /// the phone's screen is this VM's from now on, and it is shown: agreed to (ui/show.rs)
+    Screen(String),
     Wake(String),
     Sleep(String),
     Stop(String),

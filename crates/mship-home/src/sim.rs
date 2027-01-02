@@ -61,6 +61,8 @@ enum Do {
     /// a start is over
     Started(String, Ticket),
     Stopped(String),
+    /// one that was to come onto the screen when it is up
+    Shown(String),
     ScreenBack(String),
     Repaired(String, Ticket),
     Removed(String, Ticket),
@@ -311,6 +313,7 @@ impl Sim {
                 }
                 self.release(&id);
             }
+            Do::Shown(id) => drop(self.show(&id)),
             Do::ScreenBack(id) => {
                 if self.hardware.holder("display") == Some(id.as_str()) {
                     self.screen_off();
@@ -407,12 +410,8 @@ impl Sim {
                 self.plan(now + STOP_S, Do::Stopped(vm));
                 nothing()
             }),
-            Op::VmShow { vm } => self.vm(&vm).map(|v| (v.running, std::mem::take(&mut v.asleep))).and_then(|(running, _)| {
-                if running {
-                    self.show(&vm);
-                }
-                done()
-            }),
+            Op::VmShow { vm } => self.vm(&vm).map(|v| v.running).and_then(|running| to(ShowResult { message: running.then(|| self.show(&vm)).flatten() })),
+            Op::VmScreen { vm } => self.vm(&vm).map(|_| ()).and_then(|()| self.screen(&vm)).and_then(|message| to(ShowResult { message })),
             Op::VmSleep { vm, .. } => self.live(&vm).map(|v| v.asleep = true).and_then(|()| {
                 if self.hardware.holder("display") == Some(vm.as_str()) {
                     self.screen_off();
@@ -755,7 +754,10 @@ mod vm_tests {
         let holder = |s: &Sim| topic::<HandoverState>(s, Topic::Handover).holders["display"].clone();
         let state = |s: &Sim| topic::<PowerState>(s, Topic::Power).participants["ubuntu"].state;
         assert_eq!(state(&s), VoteState::Suspended);
-        assert!(ask(&mut s, 1.0, Op::VmShow { vm: "ubuntu".into() }).unwrap().is_ok());
+        // the screen is PixelOS's: nothing happens, and that is said
+        let no = ask(&mut s, 0.5, Op::VmShow { vm: "ubuntu".into() }).unwrap().unwrap();
+        assert!(no["message"].as_str().unwrap().contains("assigned to PixelOS") && holder(&s) == "host", "{no}");
+        assert!(ask(&mut s, 1.0, Op::VmScreen { vm: "ubuntu".into() }).unwrap().unwrap()["message"].is_null());
         assert_eq!((holder(&s), state(&s)), (format!("{VMS}/ubuntu"), VoteState::Active));
         s.seen(false);
         s.poll(1.0 + SHOWN_S);

@@ -82,6 +82,7 @@ every! {
     Op::VmRename { .. }, Op::VmRename { vm: vm("sailfish"), name: "Boat".into() }, (), true;
     Op::VmStop { .. }, Op::VmStop { vm: vm("pixelos") }, (), true;
     Op::VmShow { .. }, Op::VmShow { vm: vm("pixelos") }, ShowResult, true;
+    Op::VmScreen { .. }, Op::VmScreen { vm: vm("ubuntu") }, ShowResult, true;
     Op::VmSleep { .. }, Op::VmSleep { vm: vm("pixelos"), by_guest: false, alarm_ms: None }, (), true;
     Op::VmWake { .. }, Op::VmWake { vm: vm("ubuntu"), reason: WakeReason::User }, Empty, true;
     Op::VmDisplay { .. }, Op::VmDisplay { vm: vm("pixelos"), on: false }, Empty, true;
