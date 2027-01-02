@@ -6,7 +6,7 @@
 //! - [`ctx`]: what is looked at, read once: the installed VMs, their hardware, the units, the port's device.json.
 //!
 //! Read-only: nothing is started, repaired or installed. The only programs run are one `systemctl show` and one
-//! `systemctl list-units`, and `journalctl` for what sway said of its configuration; the device services are asked for their status on their control sockets.
+//! `systemctl list-units`; mship-screen is asked who has the panel and the device services for their status, on their sockets.
 //!
 //! Hardware the phone doesn't have is not an error: a port says so in device.json `hardware` (docs/ports.md), a
 //! device service by publishing its handle as not present.

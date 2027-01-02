@@ -3,7 +3,7 @@
 //! lists of exceptions below with its reason.
 //!
 //! What it finds: programs (`Command::new`, the functions that wrap it, `timeout <n> <program>`, the units', udev rules',
-//! sway's and shell scripts' commands) and paths written in the sources (device nodes, files, folders).
+//! and shell scripts' commands) and paths written in the sources (device nodes, files, folders).
 //!
 //! What it can't find: names put together at run time, files a library or a downloaded VM package opens (the package
 //! says what it needs: mothership-package.json `host_programs`), libraries loaded with dlopen, kernel options, and
@@ -25,6 +25,11 @@ const NOT_SCANNED: &[(&str, &str)] = &[
     ("mship-testguest", "runs inside the test VM"),
     ("mship-init", "the initramfs: it runs before the root and brings its own programs"),
 ];
+
+/// Files of scanned crates that aren't the phone's: a test module's own file, the home screen's made-up phone (`--sim`).
+fn not_the_phones(file: &str) -> bool {
+    file.ends_with("/tests.rs") || file.starts_with("mship-home/src/sim/") || file == "mship-home/src/sim.rs"
+}
 
 /// `Command::new(<not a literal>)`: (file, expression) and the function around it, whose callers' first argument is
 /// then looked at. A new one fails until it is here.
@@ -48,6 +53,7 @@ const NAMED_ELSEWHERE: &[(&str, &str, &[&str], &str)] = &[
     ("mship-devices/src/bin/usb.rs", "args", &["/opt/mship-gpu/bin/crosvm"], "timeout 10 crosvm"),
     ("mship-home/src/backend/outside.rs", "shell", &["/usr/local/bin/mship-shell"], "on a PC the one built next to it"),
     ("mship-host/src/bt.rs", "args", &["bluetoothctl"], "timeout's first arguments"),
+    ("mship-home/src/term/mod.rs", "set", &["/bin/sh"], "the terminal runs the user's own shell"),
 ];
 
 /// One package of the images, checked as one (install.tools): packages and scripts use it without listing it.
@@ -62,6 +68,7 @@ const PROGRAMS_OK: &[(&str, &str)] = &[
     ("logger", "a line in the log, nothing depends on it"),
     ("busybox", "mship-telnet, a developer's door: its failed unit is listed"),
     ("env", "coreutils, with the basic tools"),
+    ("foot", "the older pages' terminal, in no image: it goes with mship-shell"),
 ];
 
 /// Paths no check covers, and why. A path ending in / stands for everything below it.
@@ -113,7 +120,8 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/var/lib/mothership/handle-tests.json", "optional: the hardware tests' result"),
     ("/var/lib/mothership/vm-tests.json", "optional: the hardware tests' result with the user's VMs"),
     ("/var/lib/mship-boot/", "written by mship-system boot-ok, with its folder"),
-    ("/run/udev/data", "udev's own; without it sway starts 30 s late and the session's log says so (mship-system session-setup)"),
+    ("/run/udev/data", "udev's own; without it the home screen starts 30 s late and its log says so (mship-system session-setup)"),
+    ("/run/mship-wayland", "mship_core::sway, which only the older screen's programs use"),
     ("/run/sshd", "sshd's own, made before it is asked to check its settings"),
     ("/run/mship-vm-dnsmasq.pid", "an old release's, removed"),
     ("/usr/share/mothership/guest/", "only for an old Linux VM without a kernel of its own: checked per VM (vm.<id>.files)"),
@@ -329,6 +337,7 @@ fn rust(crates: &Path) -> Found {
         }
         let mut fs = vec![];
         files(&d.join("src"), &|p| p.extension().is_some_and(|e| e == "rs"), &mut fs);
+        fs.retain(|f| !not_the_phones(&f.strip_prefix(crates).unwrap().to_string_lossy()));
         // a crate's constants; a file's own come first (several services have a CONF each)
         let parsed: Vec<(String, Vec<TokenTree>)> = fs.iter().map(|f| {
             let t = TokenStream::from_str(&std::fs::read_to_string(f).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
@@ -393,7 +402,7 @@ fn shell(s: &str) -> Vec<String> {
     out
 }
 
-/// Everything under a rootfs folder: units' Exec lines, udev rules' RUN, sway's exec, shell scripts.
+/// Everything under a rootfs folder: units' Exec lines, udev rules' RUN, shell scripts.
 fn rootfs(root: &Path, label: &str) -> Found {
     let mut out = Found::new();
     let mut fs = vec![];
@@ -408,9 +417,8 @@ fn rootfs(root: &Path, label: &str) -> Found {
                 let l = l.trim();
                 if l.starts_with('#') { return None }
                 let exec = l.strip_prefix("Exec").and_then(|r| r.split_once('=')).map(|(_, c)| c.trim_start_matches(['+', '-', '@', '!', ':']));
-                let sway = l.strip_prefix("exec ").or(l.strip_prefix("exec_always "));
                 let rule = l.split_once("RUN+=\"").map(|(_, r)| r.split('"').next().unwrap_or_default());
-                exec.or(sway).or(rule).and_then(|c| c.split_whitespace().next()).map(String::from)
+                exec.or(rule).and_then(|c| c.split_whitespace().next()).map(String::from)
             }).collect()
         };
         for c in cmds {
@@ -448,7 +456,7 @@ fn below(p: &str, dir: &str) -> bool {
 fn uncovered(found: &Found, checks: &[Check]) -> Vec<String> {
     let c = covered(checks);
     let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
-    // a program by its usual path is the program: /usr/bin/sway, /sbin/modprobe
+    // a program by its usual path is the program: /usr/bin/env, /sbin/modprobe
     let system = |p: &str| ["/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/"].iter().any(|d| p.strip_prefix(d).is_some_and(|r| !r.contains('/')));
     let program = |p: &str| {
         c.contains(p) || COREUTILS.contains(&p) || system(p) && COREUTILS.contains(&name(p).as_str()) || PROGRAMS_OK.iter().any(|(x, _)| *x == p || *x == name(p)) || system(p) && c.contains(&name(p))
@@ -533,7 +541,7 @@ const NOT_A_VMS: &[(&str, &str)] = &[
     ("/run/mothership/handover.recover", "who has what now: only running VMs"),
     ("/run/mothership/fingerprint.ta", "the reader's, for this boot"),
     ("/run/mothership/screen", "the phone's screen"),
-    ("/run/mothership/sway/", "the session's settings"),
+    ("/run/mothership/screen.json", "who has the displays now"),
 ];
 
 /// Every place written in the sources that keeps something (a service's own control socket doesn't) is a VM's, and goes with it, or is known not to be.

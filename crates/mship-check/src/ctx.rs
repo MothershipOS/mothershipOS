@@ -279,6 +279,6 @@ pub fn parse_units(out: &str) -> BTreeMap<String, Unit> {
 }
 
 fn failed() -> Vec<String> {
-    let out = systemctl(&["list-units", "--state=failed", "--all", "--plain", "--no-legend", "mship*", "mothership*", "seatd.service", "NetworkManager.service", "bluetooth.service"]).unwrap_or_default();
+    let out = systemctl(&["list-units", "--state=failed", "--all", "--plain", "--no-legend", "mship*", "mothership*", "NetworkManager.service", "bluetooth.service"]).unwrap_or_default();
     out.lines().filter_map(|l| l.split_whitespace().next()).map(String::from).collect()
 }

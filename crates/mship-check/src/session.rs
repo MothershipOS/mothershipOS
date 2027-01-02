@@ -1,44 +1,53 @@
-//! The session's sway configuration: sway puts no error bar on the phone's screen (`swaynag_command -`), so what it says
-//! of its configuration is looked up in the journal.
+//! The phone's screen as mship-screen knows it: the panel is there and somebody draws on it, or it is switched off.
 
-use mship_host::util;
+use mship_screen::UI;
+use mship_screen::client::Client;
+use mship_screen::proto::State;
 
 use crate::{Ctx, Found};
 
-const CONFIG: &str = "/usr/share/mothership/sway.conf";
-
-pub fn config(c: &Ctx) -> Found {
-    if c.text(CONFIG).is_none_or(|t| t.trim().is_empty()) {
-        return Found::missing(format!("{CONFIG} is not there"));
-    }
+pub fn panel(c: &Ctx) -> Found {
     if !c.live {
-        return Found::ok(CONFIG);
+        return Found::unknown("only the running phone can be asked");
     }
-    // of the session's last start
-    let r = util::run("timeout", &["5", "journalctl", "-I", "-u", "mship-sway", "-o", "cat", "--no-pager"]);
-    if !r.ok() {
-        return Found::unknown("the journal didn't answer");
+    let Some(output) = &c.parts.panel else { return Found::unknown("no built-in screen to ask about") };
+    match Client::connect().map_err(|e| format!("mship-screen doesn't answer: {e}")).and_then(|mut s| s.state()) {
+        Ok(s) => verdict(&s, output),
+        Err(e) => Found::missing(e),
     }
-    verdict(&r.stdout)
 }
 
-fn verdict(log: &str) -> Found {
-    let errors: Vec<&str> = log.lines().filter_map(|l| l.split_once("Error on line ").map(|(_, e)| e)).collect();
-    if errors.is_empty() { Found::ok(CONFIG) } else { Found::missing(format!("sway doesn't accept line {}", errors.join("; line "))) }
+fn verdict(s: &State, output: &str) -> Found {
+    let who = |w: &str| if w == UI { "the home screen".to_string() } else { format!("the VM {w}") };
+    let Some(o) = s.output(output).filter(|o| o.connected) else { return Found::missing(format!("mship-screen has no connected {output}")) };
+    match &o.lent {
+        Some(w) => Found::ok(format!("{output}: {} has it{}", who(w), if o.on { "" } else { ", switched off" })),
+        None => {
+            let turn = o.front.as_deref().map_or("nobody's".into(), |w| format!("{}'s", who(w)));
+            Found::missing(format!("{output}: nobody draws on it, it is {turn} turn"))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mship_core::check::State;
+    use mship_core::check::State as Is;
+    use mship_screen::proto::Output;
 
     #[test]
-    fn what_sway_says_is_told() {
-        let log = "00:00:00.088 [ERROR] [sway/config.c:814] Error on line 24 'output * bg /x.png fill': Unable to access background file '/x.png' (/etc/sway/config)\n\
-                   00:00:00.090 [ERROR] [sway/config.c:440] Error(s) loading config!\n";
-        let f = verdict(log);
-        assert_eq!(f.state, State::Missing);
-        assert!(f.detail.contains("line 24 'output * bg /x.png fill'"), "{}", f.detail);
-        assert_eq!(verdict("Found 54 layouts\n").state, State::Ok);
+    fn the_panel_needs_somebody_who_draws_on_it() {
+        let of = |lent: Option<&str>, connected: bool, on: bool| State {
+            outputs: vec![Output { name: "DSI-1".into(), connected, front: Some(UI.into()), lent: lent.map(Into::into), shown: true, on }], inside: false,
+        };
+        for (s, is, word) in [
+            (of(Some(UI), true, true), Is::Ok, "the home screen has it"),
+            (of(Some("pixel"), true, false), Is::Ok, "the VM pixel has it, switched off"),
+            (of(None, true, true), Is::Missing, "it is the home screen's turn"),
+            (of(Some(UI), false, true), Is::Missing, "no connected DSI-1"),
+        ] {
+            let f = verdict(&s, "DSI-1");
+            assert!(f.state == is && f.detail.contains(word), "{s:?}: {f:?}");
+        }
     }
 }

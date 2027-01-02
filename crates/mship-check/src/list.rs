@@ -190,13 +190,11 @@ pub const CHECKS: &[Check] = &[
     // ------------------------------------------------ screen, buttons, video
     check("display", "display.panel", "The phone's screen", "No VM can be shown.", Probe("a built-in screen in /sys/class/drm", probes::panel)).fix(PORT),
     check("display", "display.touch", "The touchscreen", "VMs don't react to touch.", Probe("a touchscreen among the input devices", probes::touch)).fix(PORT).covers(&["/dev/input"]),
-    check("display", "display.session", "The screen's program", "The screen stays empty and no VM can be shown.", Exec("/usr/local/bin/sway-mship", &["/usr/local/lib/mothership-wlroots"]))
-        .covers(&["/usr/local/lib/mothership-wlroots", "sway-mship", "sway", "/usr/bin/sway"]),
-    check("display", "display.session-runs", "The screen's program running", "The screen stays empty and no VM can be shown.", Unit("mship-sway.service"))
-        .fix("journalctl -u mship-sway").covers(&["/run/mship-wayland"]),
-    check("display", "display.session-config", "The screen's settings", "Parts of the screen don't work: the keyboard, the terminal or touch.", Probe("/usr/share/mothership/sway.conf, accepted by sway", session::config)).soft()
-        .fix("journalctl -u mship-sway; install the images again").covers(&["/usr/share/mothership/sway.conf", "journalctl"]),
-    check("display", "display.seatd", "Permission to use the screen", "The screen stays empty.", Unit("seatd.service")).fix("journalctl -u seatd"),
+    check("display", "display.session", "The program that has the screen", "The screen stays empty and no VM can be shown.", Exec("/usr/local/sbin/mship-screen", &[])),
+    check("display", "display.session-runs", "The program that has the screen, running", "The screen stays empty and no VM can be shown.", Unit("mship-screen.service"))
+        .fix("journalctl -u mship-screen").covers(&["/run/mothership/screen.sock", "/dev/tty0"]),
+    check("display", "display.lent", "Somebody drawing on the screen", "The screen stays black.", Probe("the panel with mship-screen: connected, and lent to the home screen or a VM", session::panel)).soft()
+        .fix("journalctl -u mship-screen -u mship-home"),
     check("display", "display.render-group", "Permission to use the graphics", "VMs can't draw.", Group("render")),
     check("display", "display.input-group", "Permission to read touch and buttons", "VMs get no touch and no buttons.", Group("input")),
     check("display", "display.backlight", "Screen brightness", "Brightness can't be changed and VMs can't switch the screen off.", Probe("a backlight in /sys/class/backlight", probes::backlight)).soft().fix(PORT),
@@ -215,7 +213,7 @@ pub const CHECKS: &[Check] = &[
     check("sound", "sound.service", "The sound service", "Speaker and microphone can't be given to VMs.", Unit("mship-audio.service")).when(For::Given(AUDIO)).hw("audio").fix("journalctl -u mship-audio"),
     check("sound", "sound.pipewire", "The session's sound server", "No sound, in mothershipOS and in VMs.", Probe("PipeWire running for the user mship", probes::pipewire)).when(For::Slot("mship.audio")).hw("audio")
         .covers(&["/run/user", "loginctl", "runuser"]),
-    check("sound", "sound.environment", "The screen's way to the sound server", "VMs started from the screen are silent.", File("/usr/lib/systemd/system/mship-sway.service.d/audio.conf")).when(For::Slot("mship.audio")).hw("audio"),
+    check("sound", "sound.environment", "The screen's way to the sound server", "VMs started from the screen are silent.", File("/usr/share/mothership/session.env")).when(For::Slot("mship.audio")).hw("audio"),
     check("sound", "sound.tools", "Connecting VMs to the sound server", "VMs are silent.", Program("pw-loopback")).when(For::Slot("mship.audio")).hw("audio").covers(&["pw-dump", "pw-link", "pw-cli", "pw-cat", "wpctl"]),
     check("sound", "sound.group", "Permission to use sound", "VMs are silent.", Group("audio")).when(For::Slot("mship.audio")).hw("audio"),
     check("sound", "sound.dp", "Sound on the external display", "A Linux VM on the external display is silent.", Program("aplay")).when(For::Given(&["display-ext"])).soft().hw("display-ext").covers(&["amixer"]),
@@ -279,12 +277,12 @@ pub const CHECKS: &[Check] = &[
     check("vibrator", "vibrator.motor", "The vibration motor", "VMs can't vibrate: calls and messages are only heard.", Probe("the vibration motor among the input devices", probes::vibrator)).when(For::Slot("mship.vibrator")).soft().hw("vibrator").fix(PORT),
 
     // ------------------------------------------------ the phone itself
-    check("phone", "phone.shell", "mothershipOS's screen", "The screen stays empty.", Exec("/usr/local/bin/mship-shell", &[])),
-    check("phone", "phone.home", "The new home screen", "Only the old one can be used.", Exec("/usr/local/bin/mship-home", &[])).soft(),
-    check("phone", "phone.command", "The mship command", "The screen never switches off by itself, and nothing works from a terminal.", Exec("/usr/local/bin/mship", &[])).soft(),
-    check("phone", "phone.idle", "Switching the screen off when unused", "The screen stays on until the power button is pressed.", Program("swayidle")).soft(),
-    check("phone", "phone.keyboard", "The on-screen keyboard", "Nothing can be typed in terminals.", Program("wvkbd-mobintl")).soft(),
-    check("phone", "phone.terminal", "Terminals", "The terminal button does nothing.", Program("foot")).soft(),
+    check("phone", "phone.home", "mothershipOS's screen", "The screen stays empty.", Exec("/usr/local/bin/mship-home", GPU)),
+    check("phone", "phone.home-runs", "mothershipOS's screen running", "The screen stays empty.", Unit("mship-home.service"))
+        .fix("journalctl -u mship-home").covers(&["/run/mship-session"]),
+    check("phone", "phone.terminal", "The terminal's description", "Programs in the terminal draw wrongly.", Dir("/usr/share/mothership/terminfo")).soft(),
+    check("phone", "phone.shell", "mothershipOS's older pages", "The pages of the older screen don't open.", Exec("/usr/local/bin/mship-shell", &[])).soft(),
+    check("phone", "phone.command", "The mship command", "Nothing of mothershipOS works from a terminal.", Exec("/usr/local/bin/mship", &[])).soft(),
     check("phone", "phone.systemctl", "Starting and stopping services", "Settings can't change services, and the phone can't be switched off from the screen.", Program("systemctl"))
         .covers(&["systemd-run", "udevadm", "timedatectl"]),
     check("phone", "phone.kill", "Restarting parts of the screen", "The screen can't replace a hung program.", Program("pkill")).soft(),

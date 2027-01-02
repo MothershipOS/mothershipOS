@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 mship-core.workspace = true
 mship-host = { path = "../mship-host" }
+mship-screen = { path = "../mship-screen" }
 serde_json.workspace = true
 libc.workspace = true
 

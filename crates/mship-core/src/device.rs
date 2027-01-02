@@ -42,7 +42,7 @@ pub fn has_kvm() -> bool {
 /// The built-in panel: the connected DSI / eDP / DPI / LVDS connector.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Panel {
-    /// the connector as DRM and sway name it, e.g. "DSI-1"
+    /// the connector as DRM and mship-screen name it, e.g. "DSI-1"
     pub output: String,
     /// its card, e.g. "/dev/dri/card1"
     pub card: String,
@@ -85,7 +85,7 @@ pub fn panel() -> Option<Panel> {
     })
 }
 
-/// The panel's connector name, "DSI-1" when none is found (sway then ignores commands for it).
+/// The panel's connector name, "DSI-1" when none is found (mship-screen then has no such display).
 pub fn panel_output() -> String {
     panel().map(|p| p.output).unwrap_or_else(|| "DSI-1".into())
 }
@@ -103,7 +103,7 @@ pub fn external_output() -> Option<String> {
 }
 
 /// A display handle's connector: "display" the panel, "display-ext" the external display (its usual name, "DP-1",
-/// while no monitor is connected: sway accepts lease commands for it ahead).
+/// while no monitor is connected).
 pub fn output(handle: &str) -> String {
     match handle {
         "display-ext" | "external" => external_output().unwrap_or_else(|| "DP-1".into()),
@@ -193,11 +193,6 @@ impl Input {
     /// Plain keys: no axes and no switches (a headset jack reports volume keys too, and switches).
     pub fn is_keys(&self) -> bool {
         self.abs.iter().all(|w| *w == 0) && self.sw.iter().all(|w| *w == 0) && self.keys.iter().any(|w| *w != 0)
-    }
-
-    /// sway's identifier: "vendor:product:name" with spaces as underscores.
-    pub fn sway_id(&self) -> String {
-        format!("{}:{}:{}", self.vendor, self.product, self.name.replace(' ', "_"))
     }
 }
 

@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-/// MB the host keeps for itself (sway, shell, services, GPU buffers)
+/// MB the host keeps for itself (home screen, services, GPU buffers)
 pub const HOST_RESERVE_MB: u64 = 1536;
 /// MB a VM is never ballooned below
 pub const GUEST_MIN_MB: u64 = 1024;
