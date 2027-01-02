@@ -41,10 +41,10 @@ the stock chain (LPASS bring-up, SMMU identity mappings, CMD-DB/SMEM sharing)
 | Layer | What |
 |---|---|
 | Host kernel | Linux 7.3 LTS + the phone's patches and options, built per phone, at EL2 |
-| Host userspace | read-only images built with Yocto, the same on every phone ([yocto/](../yocto/README.md)); `sway-mship` (sway with `lease_output`, `host/sway`); the touch UI `mship-shell`; `mothershipd` (root: VMs, hardware handover, power, settings). The shell has two places: Home (the VMs, each with a page for its hardware, performance, memory, update and removal; the store) and Phone (the host) and the device services (`crates/`) |
+| Host userspace | read-only images built with Yocto, the same on every phone ([yocto/](../yocto/README.md)); `mship-screen` (root: owns the displays, [screen.md](screen.md)); the touch UI `mship-home`; `mothershipd` (root: VMs, hardware handover, power, settings). The UI has two places: Home (the VMs, each with a page for its hardware, performance, memory, update and removal; the store) and Phone (the host) and the device services (`crates/`) |
 | VMM | crosvm for every VM (mothershipOS's build with virglrenderer and minigbm, `host/gpu`) |
 | GPU | virtio-gpu DRM native context (the guest's Mesa freedreno/turnip on the host's msm driver) + cross-domain buffer allocation ([mship.gpu](contracts/mship.gpu-1.md)) |
-| Display | a DRM lease of a display to the VM's presenter (`mship-presenter`), guest buffers scanned out zero-copy: the panel for PixelOS, the USB-C external display for the Ubuntu desktop |
+| Display | `mship-screen` lends each display as a DRM lease to the home screen or to a VM's presenter (`mship-presenter`); guest buffers scanned out zero-copy: the panel for PixelOS, the USB-C external display for the Ubuntu desktop |
 | Input | the touchscreen and buttons through the VM's `mship-inputd` (virtio-input), only while lent; the Ubuntu desktop uses the monitor's/dock's USB keyboard and mouse |
 | Network | taps + dnsmasq + iptables NAT (`mship-system net`); shared internet (item `internet`); native Wi-Fi per band (`mship-wifi-bridge`) |
 | Audio | PixelOS: one virtio-snd stream per phone device, routed by `mship-audio` ([mship.audio](contracts/mship.audio-1.md)); Ubuntu desktop: virtio-snd on the external display's audio |
@@ -82,7 +82,7 @@ data partition, mship-data  the one internal ext4 with that label               
   speaker, earpiece, headset, microphone, location, external display) has one assigned owner, mothershipOS or one
   VM, set in a VM's page › Hardware. `mothershipd` lends assigned groups automatically: display and buttons while the
   VM is shown, the rest while it runs. Shared handles (GPU, battery, sensors) go to every VM and have no owner.
-- Holding the assist key for 3 s, or Show in the shell, moves the screen.
+- Holding the assist key for 3 s, or Show on the home screen, moves the screen.
 - `mothershipd` drives the device services over their control sockets; its API is
   `/run/mothership/mothershipd.sock` (CLI `mship`). The general model (handles, slots, revocation, lowest generic
   Linux level per device class) is [hardware-handles.md](hardware-handles.md).

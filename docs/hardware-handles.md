@@ -83,9 +83,9 @@ Every handle attachment goes through: `empty → attached → releasing → empt
 
 | Class | On attach | On release (guest sees) | Host default after release |
 |---|---|---|---|
-| display | newest guest frame within one refresh; panel off if the guest's last power state is OFF | nothing (frames still accepted and dropped, pacing continues) | panel back to the host compositor, on |
+| display | newest guest frame within one refresh; panel off if the guest's last power state is OFF | nothing (frames still accepted and dropped, pacing continues) | panel back to the home screen, on |
 | display-power | guest's state applied | its lines are ignored | host screen-power policy |
-| touch | only contacts that start after attach | every active contact **cancelled**: `ABS_MT_TOOL_TYPE=MT_TOOL_PALM` + `SYN`, then tracking id -1, `BTN_TOUCH` 0, `SYN` (Android: `ACTION_CANCEL`; libinput: ignored palm) | touch to the host compositor |
+| touch | only contacts that start after attach | every active contact **cancelled**: `ABS_MT_TOOL_TYPE=MT_TOOL_PALM` + `SYN`, then tracking id -1, `BTN_TOUCH` 0, `SYN` (Android: `ACTION_CANCEL`; libinput: ignored palm) | touch to the home screen |
 | keys | power: one `KEY_WAKEUP` press/release (`KEY_POWER` if the guest's display is still off 2 s later); keys already held are not delivered | every key the guest saw pressed gets a release (autorepeat stops) | keys handled by the host |
 | internet | carrier on, DHCP, forwarding opens | forwarding closes and the link loses carrier: the network disappears (Android switches to Wi-Fi instead of preferring a dead "Ethernet") | — |
 | wifi band | band available in the guest (rfkill unblocked); the guest's supplicant connects on its own | host deauthenticates and deletes keys on that band's interface, flushes its scan results; the guest sees a disconnect (reason: local deauth) and the band as rfkill soft-blocked; pending scans/connects fail | interface returns to the host (NetworkManager may connect it) |
@@ -346,7 +346,7 @@ Each platform document lists exactly what the guest can rely on; each contract h
   battery, VM store).
 - Each device class is a device service with a control socket (`attach <vm> [handle]`, `detach <vm> [reason]`,
   `state <vm> [handle]`, `status`): `mship-wifi-bridge`, `mship-bt-bridge`, `mship-usb`, `mship-modem`, `mship-gnss`, `mship-nfc`, `mship-sensors`, `mship-camera`, `mship-audio`.
-  Display goes through sway's DRM lease and the VM's presenter, touch, keys and vibration through the VM's `mship-inputd`,
+  Display goes through a DRM lease from `mship-screen` to the VM's presenter, touch, keys and vibration through the VM's `mship-inputd`,
   `internet` through the host's NAT rules.
 - The handle registry (§2b): `crates/mothershipd/src/handles.rs`, topic `handles`, op `handles.list`, CLI
   `mship handles`.

@@ -15,7 +15,7 @@ mothershipd / sim --Incoming--> ui::App --Scene--> render::Renderer --> bound fr
 backend --Input, time, size--> ui::App --Wish--> backend (keyboard, a GTK page)
 theme.toml --reload--> App and Renderer
 ```
-- Lengths are dp: the screen is `layout.width_dp` (393) wide. Nothing depends on sway's scale.
+- Lengths are dp: the screen is `layout.width_dp` (393) wide.
 - `ui` is pure: no clock, no GL, no Wayland. Time comes in, a scene goes out, so tests and recordings are exact.
 - Time only moves forward in seconds; springs are exact for any step.
 - A backend draws when `Next` says so, or when the renderer says text still flows. `Idle` = no frame at all.

@@ -223,8 +223,8 @@ Then follow the porting checklist below.
 
 | Part | Found as |
 |---|---|
-| panel | the connected DSI / eDP / DPI / LVDS DRM connector; its size from its mode; its card is the KMS device for sway |
-| external display | the other connected connectors (lent to VMs, disabled for sway) |
+| panel | the connected DSI / eDP / DPI / LVDS DRM connector; its size from its mode; its card is the KMS device of mship-screen |
+| external display | the other connected connectors (lent to VMs) |
 | touchscreen | the input device with multi-touch positions and `INPUT_PROP_DIRECT` |
 | volume keys | input devices with KEY_VOLUMEUP/DOWN and no axes or switches (a headset jack also reports volume keys) |
 | power key, wake gesture | input devices with KEY_POWER or KEY_WAKEUP and no volume keys |
@@ -237,9 +237,6 @@ Then follow the porting checklist below.
 | Wi-Fi | the first wireless interface (`phy80211`) that isn't a band interface (`mshw*`); its radio from the interface |
 | model | the DT `model` (Settings › System) |
 | KVM | `/dev/kvm` |
-
-The session's phone-specific sway lines are written at start (`mship-system session-setup`:
-`/run/mothership/sway/device.conf` and `WLR_DRM_DEVICES`), so the sway config names no connector.
 
 ## The device services' configs (in the port's rootfs)
 

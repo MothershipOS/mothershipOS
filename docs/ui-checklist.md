@@ -143,7 +143,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 ## Display
 
 - [x] Brightness slider with `N %` | `brightness.set percent=1..100` (step 1, sent at most every 120 ms while dragged); starts at `host.brightness`, else 50 | settings.rs:1046 | mothershipOS's own level. BUG: no `%` text until dragged; not updated while open; done: ui/pages/display.rs
-- [ ] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - (sway `output <panel> scale 1.5/2/2.5/3`) | settings.rs:1069 | error is a toast; gone at the next sway start. BUG: always shows 2×, whatever the scale is; not built: it was sway's; replaced by `layout.width_dp` in crates/mship-liquid/theme.toml
+- [ ] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - | settings.rs:1069 | error is a toast; gone at the next start. BUG: always shows 2×, whatever the scale is; not built: replaced by `layout.width_dp` in crates/mship-liquid/theme.toml
 - [x] Says: the power key turns the screen off and on; hold it for the power menu | - | settings.rs:1080 | done: ui/pages/display.rs
 - [x] Turn screen off after: 15 seconds, 30 seconds, 1 minute, 2 minutes, 5 minutes, Never | `power.set key="screen_timeout" value="15"/"30"/"60"/"120"/"300"/"0"` | settings.rs:1020,1104 | BUG: another value shows as 1 minute; done: ui/pages/display.rs, an unlisted value is shown as it is
 - [x] "Sleep when the screen is off" `when every VM agrees (Power votes)` | `power.set key="sleep" value="on"/"off"` | settings.rs:1083 | done: ui/pages/display.rs
@@ -291,19 +291,18 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Terminal
 
-- [ ] Open from the Phone page (or `--page terminal`): the open one is focused, else a new `foot` | - (sway `[app_id="^foot$"] focus`, else spawn) | terminal.rs:19 | runs as user mship
-- [ ] Terminals have a workspace of their own, split, no tab bar | - (sway.conf `for_window`) | dist/rootfs/usr/share/mothership/sway.conf |
-- [ ] On-screen keyboard while a terminal is focused, gone when the focus leaves | - (`wvkbd-mobintl`, SIGUSR2 show, SIGUSR1 hide; height 300, landscape 220) | terminal.rs:37,95 | the window shrinks above it; with `--page` the home screen and page decide for themselves
+- [ ] Open from the Phone page (or `--page terminal`): the open one is focused, else a new one | - | terminal.rs:19 | runs as user mship
+- [ ] Terminals have a workspace of their own, split, no tab bar | - | terminal.rs |
+- [ ] On-screen keyboard while a terminal is focused, gone when the focus leaves | - | terminal.rs:37,95 | the window shrinks above it; with `--page` the home screen and page decide for themselves
 - [ ] Closing the last one hides the keyboard and goes back: workspace 1, or `page` if a `--page` window is open | - | terminal.rs:47,113 |
 - [ ] Holding the home key leaves the terminal | - (mothershipd homekey) | terminal.rs:1 |
-- [ ] sway restarting: window events are followed again after 2 s | - | terminal.rs:52 |
 - [ ] `--page terminal`: no window of the shell's, ends when the last terminal closes | - | only.rs:124; terminal.rs:80 | none within 20 s: `no terminal window came up`, exit 1; a second call only shows it
 
 ## Behaviour everywhere: going back, dialogs, keys
 
 - [ ] Every page has a back arrow; Escape and the back swipe do the same | - (AdwNavigationView) | ui.rs:67 | no window buttons
 - [ ] Escape or Cancel closes a dialog, without doing anything | - | main.rs:277 |
-- [ ] The keyboard shows while a text field has focus and hides otherwise | - (SIGUSR2 / SIGUSR1 to `wvkbd-mobintl`) | main.rs:487 | only while the shell's window is active; re-checked on return
+- [ ] The keyboard shows while a text field has focus and hides otherwise | - | main.rs:487 | only while the shell's window is active; re-checked on return
 - [ ] Pages never focus a field by themselves | - | main.rs:258; store.rs:253; only.rs:279 |
 - [ ] Long lists scroll; long names and texts wrap | - | ui.rs:67 |
 - [ ] Dark theme | - | main.rs:517 |

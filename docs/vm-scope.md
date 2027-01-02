@@ -10,7 +10,7 @@ returns to the host.
 - The restarted daemon knows them again: who holds what, who sleeps, whose screen is off, their CPU share and memory.
 - Stopping a VM, powering off and a crashing launcher work as now.
 
-Not a goal: VMs outliving their launcher, sway, or an update of crosvm.
+Not a goal: VMs outliving their launcher or an update of crosvm.
 
 ## Proposal
 Each VM gets a transient systemd scope of its own, `mship-vm-<name>.scope` in `mship-vms.slice`, made by mothershipd when it
@@ -20,7 +20,7 @@ starts the VM (systemd's `StartTransientUnit`, with the launcher's pid). Launche
   depends on mothershipd being its parent; without one, init reaps the launcher.
 - **Pool**: the scope is delegated (`Delegate=cpu memory`), so `pool.rs` sets `cpu.weight` and `memory.oom.group` as now, at
   another path. `mship-vms.slice` needs the weight `mothershipd.service` has: weights only compare siblings.
-- A scope rather than a service `mship-vm@.service`: the daemon keeps the start (session user, sway's environment, log, network
+- A scope rather than a service `mship-vm@.service`: the daemon keeps the start (session user, its environment, log, network
   cards first) as it is. A service would have to do that without the daemon.
 
 ## Reattaching
@@ -30,7 +30,7 @@ answers anyone, and takes each over:
 | What | Today, after a restart | Needed |
 |---|---|---|
 | Who holds which group | kept (`/run/mothership/handover.recover`) for VMs that run | nothing new |
-| Display lease | held by the VM's presenter from sway; the daemon isn't part of it | don't light or lease the panel again while a VM has it (`show_vm` has this check) |
+| Display lease | held by the VM's presenter from `mship-screen`; the daemon isn't part of it | don't light or lease the panel again while a VM has it (`show_vm` has this check) |
 | Device services | keep what they lent, tell the daemon through their handle files | on a first look, take every service as known, not as restarted: else all groups are attached again |
 | `crosvm.sock`, `input.ctl`, `jack.sock`, `slot-*.sock` | made by crosvm, helpers or launcher; the daemon connects per request | nothing new |
 | Guest power channel (vsock 7720) | dropped; the guest's adapter has to connect again | until it does, no vote: keep the last one instead of "active" |

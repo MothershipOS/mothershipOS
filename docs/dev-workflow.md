@@ -70,8 +70,8 @@ mship-dev try mothershipd --off                                             # th
 `try` lays the file over the installed one and restarts the service that runs it. A restart of the phone ends it. The images
 are read-only, so nothing can be left behind; `mship check` and `mship-dev handles` say when something is tried out, and
 no test result counts then. A program linked with the PC's newer libraries doesn't start: build it in
-`xtask/docker/Dockerfile`, or as the images do (`./build <target> mothershipos`). Restarting `mship-sway` restarts the
-whole session.
+`xtask/docker/Dockerfile`, or as the images do (`./build <target> mothershipos`). While `mship-screen` restarts, the
+picture stays. Restarting `mship-home` restarts only the home screen.
 
 ## The home screen, on a PC
 From the repository's folder, in a terminal of a Wayland desktop; it needs a GPU:
