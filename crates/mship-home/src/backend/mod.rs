@@ -77,7 +77,8 @@ impl Stage {
         });
         let theme = theme.unwrap_or_default();
         Stage {
-            app: App::new(daemon, theme.clone()),
+            app,
+            term,
             theme,
             watch,
             renderer: None,
@@ -103,6 +104,7 @@ impl Stage {
         let mut r = Renderer::new(gl)?;
         r.warm_up(&self.theme, px)?;
         self.renderer = Some(r);
+        self.app.owe();
         self.pace.spoil();
         log::debug!("renderer ready in {} ms", t.elapsed().as_millis());
         Ok(())
@@ -110,7 +112,6 @@ impl Stage {
 
     /// The renderer's end, its context still current.
     fn forget(&mut self) {
-        self.app.owe();
         self.renderer = None;
     }
 
@@ -161,6 +162,7 @@ impl Stage {
         let (Some(r), Some(s)) = (self.renderer.as_mut(), self.scene.as_ref()) else { return Ok(()) };
         let flowing = r.draw(s, &self.theme, 0, self.screen.px, self.told)?;
         self.pace.drawn(flowing);
+        self.app.drew();
         self.count.drawn += 1;
         Ok(())
     }
@@ -168,10 +170,9 @@ impl Stage {
     /// The window has the focus again: whoever had it may have changed the on-screen keyboard.
     fn focused(&self) {
         outside::keyboard(self.keyboard);
-        self.app.drew();
     }
 
-    /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, a page's end, or the
+    /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, the terminal's, a page's end, or the
     /// time. What of `fds` is ready comes back.
     fn sleep(&mut self, can: bool, more: Option<f64>, fds: &[(BorrowedFd, i16)]) -> Result<Vec<bool>, String> {
         let now = self.now();

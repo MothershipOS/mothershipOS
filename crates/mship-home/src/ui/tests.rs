@@ -358,9 +358,6 @@ fn behind_a_vm_nothing_is_drawn() {
 }
 
 #[test]
-fn a_flick_scrolls_to_the_last_pill_clear_of_the_buttons() {
-    let mut r = Run::new("8");
-#[test]
 fn the_first_picture_is_drawn_although_nobody_sees_it() {
     // as the backend asks: a scene that isn't drawn yet is still owed
     let mut app = App::new(Box::new(Sim::new("3")), Theme::default());
@@ -385,6 +382,9 @@ fn the_first_picture_is_drawn_although_nobody_sees_it() {
     }
 }
 
+#[test]
+fn a_flick_scrolls_to_the_last_pill_clear_of_the_buttons() {
+    let mut r = Run::new("8");
     for _ in 0..4 {
         r.touch(vec2(150.0, 600.0), vec2(0.0, -300.0));
         r.pass(0.3);
@@ -444,9 +444,6 @@ fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
     assert!(r.app.asks.values().any(|a| matches!(a, super::Ask::Region)));
 }
 
-// ------------------------------------------------ full pages
-
-/// A page with one of everything: fields far down, a slider, a question, an answer to wait for.
 // ------------------------------------------------ stopping from a pill
 
 fn ask(id: &str) -> Act {
@@ -587,6 +584,9 @@ fn a_pill_that_asks_keeps_its_targets_apart() {
     }
 }
 
+// ------------------------------------------------ full pages
+
+/// A page with one of everything: fields far down, a slider, a question, an answer to wait for.
 #[derive(Default)]
 struct Demo {
     log: Rc<RefCell<Vec<String>>>,

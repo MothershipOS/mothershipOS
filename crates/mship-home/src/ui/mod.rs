@@ -865,11 +865,11 @@ impl App {
             if self.finger.take().is_some_and(|f| f.mode == Mode::Raw) {
                 self.finger_to(Input::Cancel, now);
             }
+            self.home.unask();
             self.moving = false;
             self.presses.clear();
             self.hits.clear();
             return Frame { scene: None, next: Next::Idle };
-            self.home.unask();
         }
 
         let mut out = Out::default();
