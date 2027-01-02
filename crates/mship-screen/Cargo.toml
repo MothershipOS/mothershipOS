@@ -11,3 +11,8 @@ serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 drm = "0.14"
+
+# the test on a virtual display (examples/rig): a client in place of crosvm
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

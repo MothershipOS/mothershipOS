@@ -3,9 +3,13 @@
 //!
 //!     cargo build -p mship-screen --bins --example rig
 //!     cargo xtask screen-vm -- target/debug/examples/rig [<the real mship-home> [<words for it>]]
+//!     cargo xtask screen-vm --timeout 500 -- target/debug/examples/rig stack target/debug     (all of them together: stack.rs)
 //!
 //! It is systemd (keeps the card's descriptor, starts a program again), mothershipd (whose turn it is) and, as
 //! `rig borrow <name> <colour> [mute]`, a home screen or a VM's presenter that shows one colour.
+
+mod stack;
+mod vmm;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -29,11 +33,20 @@ fn main() {
     if a.get(1).is_some_and(|x| x == "borrow") {
         return borrow(&a[2], u32::from_str_radix(&a[3], 16).unwrap(), a.get(4).is_some());
     }
+    if a[0].ends_with("/crosvm") {
+        return vmm::main(&a[1..]);
+    }
     assert!(Path::new("/sys/kernel/debug/dri/0/crtc-0/crc").exists() && std::env::var_os("MSHIP_EXTERNAL_STATUS").is_some(), "only in cargo xtask screen-vm");
     std::fs::create_dir_all(DIR).unwrap();
     // SAFETY: no thread yet
+    unsafe { std::env::set_var("MSHIP_PANEL", PANEL) };
+    if a.get(1).is_some_and(|x| x == "stack") {
+        // (llvmpipe compiles its shaders for the CPU)
+        unsafe { std::env::set_var("MSHIP_SCREEN_SLOW", "12") };
+        stack::run(&PathBuf::from(&a[2]).canonicalize().unwrap());
+        return println!("rig: everything held");
+    }
     unsafe {
-        std::env::set_var("MSHIP_PANEL", PANEL);
         std::env::set_var("MSHIP_SCREEN_SOCKET", format!("{DIR}/screen.sock"));
         std::env::set_var("MSHIP_SCREEN_STATE", format!("{DIR}/screen.json"));
     }
@@ -204,6 +217,61 @@ impl Systemd {
     }
 }
 
+// ------------------------------------------------------------------ fingers and keys
+/// An input device of the kernel's uinput; gone when dropped.
+struct Fake(std::fs::File);
+
+impl Fake {
+    fn new(name: &str, keys: &[u16], touch: bool) -> Fake {
+        let f = std::fs::File::options().write(true).open("/dev/uinput").expect("uinput");
+        // UI_SET_EVBIT, _KEYBIT, _ABSBIT, _PROPBIT
+        let set = |what: libc::c_ulong, v: u16| assert!(unsafe { libc::ioctl(f.as_raw_fd(), what as _, v as libc::c_int) } == 0);
+        // struct uinput_user_dev: name, id, ff, then absmax, absmin, absfuzz, absflat of 64 each
+        let mut dev = vec![0u8; 80 + 8 + 4 + 4 * 64 * 4];
+        dev[..name.len()].copy_from_slice(name.as_bytes());
+        set(0x40045564, 1);
+        keys.iter().for_each(|k| set(0x40045565, *k));
+        if touch {
+            set(0x40045564, 3);
+            set(0x4004556e, 1);
+            for (axis, max) in [(0x2f, 9), (0x35, 1023), (0x36, 767), (0x39, 65535)] {
+                set(0x40045567, axis);
+                dev[92 + axis as usize * 4..][..4].copy_from_slice(&i32::to_ne_bytes(max));
+            }
+        }
+        (&f).write_all(&dev).unwrap();
+        assert!(unsafe { libc::ioctl(f.as_raw_fd(), 0x5501) } == 0, "no input device");
+        Fake(f)
+    }
+
+    fn send(&self, events: &[(u16, u16, i32)]) {
+        for (kind, code, v) in events.iter().chain(&[(0, 0, 0)]) {
+            let mut e = [0u8; 24];
+            e[16..18].copy_from_slice(&kind.to_ne_bytes());
+            e[18..20].copy_from_slice(&code.to_ne_bytes());
+            e[20..].copy_from_slice(&v.to_ne_bytes());
+            (&self.0).write_all(&e).unwrap();
+        }
+    }
+
+    fn tap(&self, x: i32, y: i32) {
+        self.send(&[(3, 0x2f, 0), (3, 0x39, 7), (3, 0x35, x), (3, 0x36, y)]);
+        std::thread::sleep(Duration::from_millis(80));
+        self.send(&[(3, 0x39, -1)]);
+    }
+
+    fn press(&self, key: u16) {
+        self.send(&[(1, key, 1)]);
+        self.send(&[(1, key, 0)]);
+    }
+}
+
+/// How many input devices a process has open.
+fn nodes(pid: u32) -> usize {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten();
+    fds.filter(|f| std::fs::read_link(f.path()).is_ok_and(|p| p.starts_with("/dev/input"))).count()
+}
+
 // ------------------------------------------------------------------ the scenes
 fn until(what: &str, s: f64, mut f: impl FnMut() -> bool) -> Duration {
     let t = Instant::now();
@@ -315,6 +383,29 @@ fn run(home: Option<(PathBuf, Vec<String>)>) {
     until("home after on", 5.0, || eye.now().as_ref() == Some(&blue));
     say("off and on, with both started again in between");
 
+    // suspended: with the panel dark, and with a VM's picture on it
+    Client::connect().unwrap().power(PANEL, false).unwrap();
+    until("dark", 3.0, || eye.now().is_none());
+    if sleep() {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(eye.now().is_none(), "waking lights nothing");
+        Client::connect().unwrap().power(PANEL, true).unwrap();
+        until("home after a sleep", 5.0, || eye.now().as_ref() == Some(&blue));
+        sd.colour("a", "a", "ff4020", &[]);
+        front(PANEL, Some("a"));
+        until("the VM", 5.0, || eye.now().as_ref() == Some(&red));
+        assert!(sleep());
+        until("the VM's picture after a sleep", 5.0, || eye.now().as_ref() == Some(&red));
+        assert_eq!(lent(PANEL).as_deref(), Some("a"));
+        sd.kill("a");
+        front(PANEL, None);
+        until("home", 5.0, || eye.now().as_ref() == Some(&blue));
+        say("every program frozen as for a sleep and thawed, dark and with a VM's lease (no device slept)");
+    } else {
+        say("NOT TRIED: suspend, this kernel can't");
+        Client::connect().unwrap().power(PANEL, true).unwrap();
+    }
+
     // the second display, at the same time
     let plug = |on: bool| std::fs::write(std::env::var_os("MSHIP_EXTERNAL_STATUS").unwrap(), if on { "1" } else { "2" }).unwrap();
     let eye2 = Eye::on(1);
@@ -365,6 +456,39 @@ fn run(home: Option<(PathBuf, Vec<String>)>) {
     }
 }
 
+/// A touchscreen and a keyboard that come while the home screen runs; it has them only while it is seen.
+fn hands(sd: &Systemd, eye: &Eye, red: &str) {
+    let pid = sd.running["ui"].id();
+    let inside = || Client::connect().unwrap().state().unwrap().inside;
+    let touch = Fake::new("rig touch", &[], true);
+    let board = Fake::new("rig keyboard", &[1, 28, 30, 57], false);
+    until("both are found", 5.0, || nodes(pid) >= 2);
+    touch.tap(140, 627);
+    until("a tap opens the settings", 20.0, inside);
+    board.press(1);
+    until("Escape closes them", 20.0, || !inside());
+    front(PANEL, Some("a"));
+    until("the VM", 5.0, || eye.now().as_deref() == Some(red));
+    until("with a VM shown nothing is read", 5.0, || nodes(pid) == 0);
+    touch.tap(140, 627);
+    std::thread::sleep(Duration::from_millis(500));
+    front(PANEL, None);
+    until("they are open again", 20.0, || nodes(pid) >= 2);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!inside(), "a finger on the VM isn't the home screen's");
+    Client::connect().unwrap().power(PANEL, false).unwrap();
+    until("dark, nothing is read", 5.0, || nodes(pid) == 0);
+    Client::connect().unwrap().power(PANEL, true).unwrap();
+    until("lit, they are open", 20.0, || nodes(pid) >= 2);
+    say("touch and keyboard: found while it runs, read only while it is seen");
+}
+
+/// As far towards sleep as this machine can go: every program is frozen for 5 s (pm_test). Its devices stay awake: the root
+/// file system is one that doesn't come back. What the display's driver does is a phone's to show. False: this kernel can't.
+fn sleep() -> bool {
+    std::fs::write("/sys/power/pm_test", "freezer").is_ok() && std::fs::write("/sys/power/state", "freeze").map_err(|e| say(format!("suspend: {e}"))).is_ok()
+}
+
 /// The same with the real home screen.
 fn real(sd: &mut Systemd, eye: &Eye, exe: &Path, words: &[String], red: &str) {
     let still = |black: &str| {
@@ -382,6 +506,7 @@ fn real(sd: &mut Systemd, eye: &Eye, exe: &Path, words: &[String], red: &str) {
     sd.start("ui", Command::new(exe).args(words));
     until("the real home screen", 120.0, || still(&black).is_some());
     say(format!("the real home screen: its first picture after {:.1} s", t.elapsed().as_secs_f64()));
+    hands(sd, eye, red);
     for n in 0..3 {
         front(PANEL, Some("a"));
         until("the VM", 5.0, || eye.now().as_deref() == Some(red));
