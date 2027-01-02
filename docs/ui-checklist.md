@@ -127,31 +127,31 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Battery
 
-- [ ] Charge: `N %` with a level bar 0..100 | `battery.status` `capacity` | settings.rs:796,843 | BUG: unknown capacity reads 0 %
-- [ ] Status: `Charging` / `On battery` / `Full` / `Plugged in, not charging` / the driver's word, ` · health good` | `status` Charging/Discharging/Full/Not charging, `health` lowercased | settings.rs:797 | BUG: without health it ends in `· health `
-- [ ] ... `Plugged in, but using more than the charger supplies` | `status="Charging"` and `current<0` | settings.rs:806 |
-- [ ] Power: `+1200 mA · 3.912 V · +4.69 W` | `current` mA (`%+.0f`), `voltage` V (`%.3f`), `power` W (`%+.2f`) | settings.rs:810 |
-- [ ] Temperature `NN.N °C` | `temp` | settings.rs:811 |
-- [ ] Input: `kind · V.VV V · limit N mA` or `not connected` | `charger.online`, `.type` SDP `USB port (PC)`, CDP `USB charging port`, DCP `wall charger`, C `USB-C charger`, other as is, none `unknown`; `.voltage`, `.input_limit_ma` | settings.rs:812 |
-- [ ] Charge current: `N mA allowed · <type>` / `paused (limit, temperature or switched off)` / `—` | `charger.charge_current_ma` (0 = paused), `.charge_type` lowercased; `—` unplugged | settings.rs:823 |
-- [ ] Charge limit `stop charging at this level`: `Off (charge to 100 %)`, `90 %`, `85 %`, `80 % (best for battery life)`, `70 %`, `60 %` | `battery.set key="end_threshold" value="100"/"90"/"85"/"80"/"70"/"60"` (server takes 50..100); shows `conf.end_threshold` | settings.rs:772,880 | says "The charger follows the battery temperature (its own safe limits)." BUG: a limit not in the list shows as Off
-- [ ] Switch "Charging" `off = run from the charger without charging the battery` | `battery.set key="charging" value="on"/"off"`; shows `conf.charging` | settings.rs:854,884 |
-- [ ] Cell: `Li-ion, N mAh design, max 4.45 V` | `full_design_mah` | settings.rs:837 | BUG: 4.45 V is fixed, whatever the phone
-- [ ] No battery driver: Status `battery driver not loaded` | `present=false` | settings.rs:789 | BUG: the rest stays `…` and the limit and switch stay live (`no battery with charge control` after 30 s)
-- [ ] Live | `battery.status` once, then topic `host` (every 4 s) | settings.rs:891 |
+- [x] Charge: `N %` with a level bar 0..100 | `battery.status` `capacity` | settings.rs:796,843 | BUG: unknown capacity reads 0 %; done: ui/pages/battery.rs, the charge is liquid in the large tile, unknown reads –
+- [x] Status: `Charging` / `On battery` / `Full` / `Plugged in, not charging` / the driver's word, ` · health good` | `status` Charging/Discharging/Full/Not charging, `health` lowercased | settings.rs:797 | BUG: without health it ends in `· health `; done: ui/pages/battery.rs, health is in the Cell tile
+- [x] ... `Plugged in, but using more than the charger supplies` | `status="Charging"` and `current<0` | settings.rs:806 | done: ui/pages/battery.rs
+- [x] Power: `+1200 mA · 3.912 V · +4.69 W` | `current` mA (`%+.0f`), `voltage` V (`%.3f`), `power` W (`%+.2f`) | settings.rs:810 | done: ui/pages/battery.rs, row "Power"
+- [x] Temperature `NN.N °C` | `temp` | settings.rs:811 | done: ui/pages/battery.rs
+- [x] Input: `kind · V.VV V · limit N mA` or `not connected` | `charger.online`, `.type` SDP `USB port (PC)`, CDP `USB charging port`, DCP `wall charger`, C `USB-C charger`, other as is, none `unknown`; `.voltage`, `.input_limit_ma` | settings.rs:812 | done: ui/pages/battery.rs, tile "Charger"
+- [x] Charge current: `N mA allowed · <type>` / `paused (limit, temperature or switched off)` / `—` | `charger.charge_current_ma` (0 = paused), `.charge_type` lowercased; `—` unplugged | settings.rs:823 | done: ui/pages/battery.rs, tile "Charging": `paused`, the reason is in the large tile
+- [x] Charge limit `stop charging at this level`: `Off (charge to 100 %)`, `90 %`, `85 %`, `80 % (best for battery life)`, `70 %`, `60 %` | `battery.set key="end_threshold" value="100"/"90"/"85"/"80"/"70"/"60"` (server takes 50..100); shows `conf.end_threshold` | settings.rs:772,880 | says "The charger follows the battery temperature (its own safe limits)." BUG: a limit not in the list shows as Off; done: ui/pages/battery.rs, `full` for Off, an unlisted limit is shown as it is
+- [x] Switch "Charging" `off = run from the charger without charging the battery` | `battery.set key="charging" value="on"/"off"`; shows `conf.charging` | settings.rs:854,884 | done: ui/pages/battery.rs
+- [x] Cell: `Li-ion, N mAh design, max 4.45 V` | `full_design_mah` | settings.rs:837 | BUG: 4.45 V is fixed, whatever the phone; done: ui/pages/battery.rs, no `Li-ion` (not reported), no fixed voltage
+- [x] No battery driver: Status `battery driver not loaded` | `present=false` | settings.rs:789 | BUG: the rest stays `…` and the limit and switch stay live (`no battery with charge control` after 30 s); done: ui/pages/battery.rs, everything that cannot work is dead with the reason
+- [x] Live | `battery.status` once, then topic `host` (every 4 s) | settings.rs:891 | done: ui/pages/battery.rs
 
 ## Display
 
-- [ ] Brightness slider with `N %` | `brightness.set percent=1..100` (step 1, sent at most every 120 ms while dragged); starts at `host.brightness`, else 50 | settings.rs:1046 | mothershipOS's own level. BUG: no `%` text until dragged; not updated while open
-- [ ] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - (sway `output <panel> scale 1.5/2/2.5/3`) | settings.rs:1069 | error is a toast; gone at the next sway start. BUG: always shows 2×, whatever the scale is
-- [ ] Says: the power key turns the screen off and on; hold it for the power menu | - | settings.rs:1080 |
-- [ ] Turn screen off after: 15 seconds, 30 seconds, 1 minute, 2 minutes, 5 minutes, Never | `power.set key="screen_timeout" value="15"/"30"/"60"/"120"/"300"/"0"` | settings.rs:1020,1104 | BUG: another value shows as 1 minute
-- [ ] "Sleep when the screen is off" `when every VM agrees (Power votes)` | `power.set key="sleep" value="on"/"off"` | settings.rs:1083 |
-- [ ] "Stay awake while connected to a PC" `keeps the USB dev link (SSH) alive` | `power.set key="stay_awake_usb" value="on"/"off"` | settings.rs:1084 | disabled while sleep is off
-- [ ] "Double tap to wake" `on mothershipOS's screen; a VM decides for its own` | `power.set key="double_tap_wake" value="on"/"off"` | settings.rs:1085,1036 | hidden while `wake_gestures` is empty
-- [ ] Sleep status `N suspends this boot · <decision>` | `power.status` `suspends`, `sleepd` (empty: `idle`) | settings.rs:1040 | decision is e.g. `sleep allowed`, `sleep blocked: …`, `suspend`
-- [ ] "Turn screen off now" | `screen.set on=false` | settings.rs:1125 |
-- [ ] Live | `power.status` once and every 4 s, poll errors silent | settings.rs:1131 |
+- [x] Brightness slider with `N %` | `brightness.set percent=1..100` (step 1, sent at most every 120 ms while dragged); starts at `host.brightness`, else 50 | settings.rs:1046 | mothershipOS's own level. BUG: no `%` text until dragged; not updated while open; done: ui/pages/display.rs
+- [ ] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - (sway `output <panel> scale 1.5/2/2.5/3`) | settings.rs:1069 | error is a toast; gone at the next sway start. BUG: always shows 2×, whatever the scale is; not built: it was sway's; replaced by `layout.width_dp` in crates/mship-liquid/theme.toml
+- [x] Says: the power key turns the screen off and on; hold it for the power menu | - | settings.rs:1080 | done: ui/pages/display.rs
+- [x] Turn screen off after: 15 seconds, 30 seconds, 1 minute, 2 minutes, 5 minutes, Never | `power.set key="screen_timeout" value="15"/"30"/"60"/"120"/"300"/"0"` | settings.rs:1020,1104 | BUG: another value shows as 1 minute; done: ui/pages/display.rs, an unlisted value is shown as it is
+- [x] "Sleep when the screen is off" `when every VM agrees (Power votes)` | `power.set key="sleep" value="on"/"off"` | settings.rs:1083 | done: ui/pages/display.rs
+- [x] "Stay awake while connected to a PC" `keeps the USB dev link (SSH) alive` | `power.set key="stay_awake_usb" value="on"/"off"` | settings.rs:1084 | disabled while sleep is off; done: ui/pages/display.rs
+- [x] "Double tap to wake" `on mothershipOS's screen; a VM decides for its own` | `power.set key="double_tap_wake" value="on"/"off"` | settings.rs:1085,1036 | hidden while `wake_gestures` is empty; done: ui/pages/display.rs
+- [x] Sleep status `N suspends this boot · <decision>` | `power.status` `suspends`, `sleepd` (empty: `idle`) | settings.rs:1040 | decision is e.g. `sleep allowed`, `sleep blocked: …`, `suspend`; done: ui/pages/display.rs, in words, opens the power votes
+- [x] "Turn screen off now" | `screen.set on=false` | settings.rs:1125 | done: ui/pages/display.rs
+- [x] Live | `power.status` once and every 4 s, poll errors silent | settings.rs:1131 | done: ui/pages/display.rs, a failed poll is said in the page
 
 ## Region & time
 
@@ -207,13 +207,13 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## About
 
-- [ ] Device | - (`/sys/firmware/devicetree/base/model`, else `unknown`) | system.rs:369 | read once, not refreshed
-- [ ] Kernel `release (machine), KVM at EL2` or `no KVM (EL1): no VMs` | - (uname, `/dev/kvm`) | system.rs:370 |
-- [ ] Memory `N MB free of M MB` | - (MemAvailable, MemTotal /1024) | system.rs:372 |
-- [ ] Storage `N GB free of M GB` | - (statvfs `/`, GiB rounded down) | system.rs:373 |
-- [ ] Uptime `H h M min` | - (`/proc/uptime`) | system.rs:374 |
-- [ ] mothershipOS release | - (`mship_core::RELEASE`) | system.rs:375 |
-- [ ] "Power votes" `diagnostic: the raw mship.power table` | - | system.rs:381 |
+- [x] Device | - (`/sys/firmware/devicetree/base/model`, else `unknown`) | system.rs:369 | read once, not refreshed; done: ui/pages/about.rs
+- [x] Kernel `release (machine), KVM at EL2` or `no KVM (EL1): no VMs` | - (uname, `/dev/kvm`) | system.rs:370 | done: ui/pages/about.rs, KVM has its own row
+- [x] Memory `N MB free of M MB` | - (MemAvailable, MemTotal /1024) | system.rs:372 | done: ui/pages/about.rs
+- [x] Storage `N GB free of M GB` | - (statvfs `/`, GiB rounded down) | system.rs:373 | done: ui/pages/about.rs
+- [x] Uptime `H h M min` | - (`/proc/uptime`) | system.rs:374 | done: ui/pages/about.rs
+- [x] mothershipOS release | - (`mship_core::RELEASE`) | system.rs:375 | done: ui/pages/about.rs
+- [x] "Power votes" `diagnostic: the raw mship.power table` | - | system.rs:381 | done: ui/pages/about.rs, also the way to the self check
 
 ## Power (off and restart)
 
