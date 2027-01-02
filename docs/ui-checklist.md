@@ -10,7 +10,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 ## Home (the shell's first page)
 
 - [x] Large clock | `region.status` `clock24`: true `%H:%M`, false `%-I:%M %p` | main.rs:360 | redrawn at each new minute and at least every 10 s (main.rs:332); not while unseen. BUG: `clock24` is read once at start and on the Region page; new: ui/home.rs status line: small, top right of every screen, not large; 12 h without AM/PM; `region.status` asked on connecting, on becoming seen and after a change
-- [ ] Date, then battery `87%`, with ` ⚡` while charging | topic `host` `battery.present/capacity/status="Charging"` | main.rs:362,374 | `%A %-d %B`; no battery: date alone; missing: the date is nowhere (battery and bolt are in the status line, ui/home.rs)
+- [x] Date, then battery `87%`, with ` ⚡` while charging | topic `host` `battery.present/capacity/status="Charging"` | main.rs:362,374 | `%A %-d %B`; no battery: date alone; new: battery and bolt in the status line (ui/home.rs), the date beside the battery in the power sheet (ui/power.rs)
 - [x] "Phone" row with one line of state, opens the Phone page | topic `host` | main.rs:218,397 | parts joined ` · `: battery %, Wi-Fi, CPU mode; `…` until known; new: ui/home.rs: the status line and the settings button instead of a row; the line under the title says how many VMs run
 - [x] Wi-Fi in that line: `Wi-Fi lent to <name>` / SSID / `Wi-Fi <state>` / `Wi-Fi off` | `host.wifi.owner!="host"`, `.owner_name`, `.state="connected"`, `.ssid`, `.radio` | main.rs:382 | connected without SSID: `Wi-Fi`; new: ui/pages/phone.rs Wi-Fi tile (`<name> has it`, SSID, `not connected`, `off`); bars in the status line (ui/home.rs)
 - [x] CPU mode in that line: Cool / Balanced / Performance / Custom, plus ` (throttling)` | `host.cpu.profile`, `.throttled` | main.rs:390 | no profile: Custom; new: ui/pages/phone.rs Performance tile: `Fast` for performance, `slowed down` when throttling
@@ -24,7 +24,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Start a stopped VM from the list | `vm.start vm=<id>` | main.rs:454,460 | toast `Starting <name>…`; hidden while busy; VMs run side by side; new: ui/pill.rs play drop; no toast, the pill says `starting…`
 - [x] Show a running VM from the list | `vm.show vm=<id>`, answer `message?` | main.rs:451,465 | a message becomes a toast; new: ui/pill.rs show drop, ui/mod.rs
 - [x] Stop a running or sleeping VM from the list | `vm.stop vm=<id>` | main.rs:449,452,474 | toast `Stopping <name>…`, no question asked. BUG: Show and Stop stay while the VM is `stopping`; new: ui/pill.rs stop drop; on purpose asks `Stop?` first; no toast, the pill says `stopping…`
-- [ ] Wake a sleeping VM from the list | `vm.wake vm=<id> reason="user"` | main.rs:448,479 | toast `Waking <name>…`; missing: a sleeping pill has show and stop, no wake (its sheet has Wake)
+- [x] Wake a sleeping VM from the list | `vm.wake vm=<id> reason="user"` | main.rs:448,479 | toast `Waking <name>…`; new: show on a sleeping pill wakes it first (ui/mod.rs); its sheet has Wake
 - [x] Hint: tap a VM for its page; `Holding the <key> for N s returns here.` | - (`mship_core::device::home_key_name`, `home_hold_s`) | main.rs:228 | key: `assist key` N=3, or `volume up and down keys` N=1, or `key <n>`; no sentence without a key; new: ui/mod.rs says how to come back at the first Show, ui/vmpage.rs on a running VM's sheet; no hint about tapping, the pill has an edit drop
 - [x] Without mothershipd: `mothershipd is not running` / `VMs cannot be started or shown` | - | main.rs:409 | only when no `vms` was ever received and not connected; new: ui/home.rs: `mothershipd isn't running`
 - [x] Field `Find VMs to install`: Enter opens the store searched for it, field cleared | - | main.rs:230 | not focused when the page appears (keyboard would cover it); new: ui/add.rs: `search the store` in the + sheet
@@ -184,7 +184,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] mothershipOS last, with what it keeps | assoc = `host` or absent | vm.rs:71 | left out when it has nothing; new: ui/pages/hardware.rs, then the VMs without hardware
 - [x] Tap a VM's row: its page | - | vm.rs:78 | new: ui/pages/hardware.rs, opens its hardware
 - [x] `Every running VM shares: A, B.` | `handles.handles[]` with `lend="every_vm"`, `label` | vm.rs:88 | omitted if none; new: ui/pages/hardware.rs
-- [ ] Follows changes | topics `handover`, `handles`, `vms` | settings.rs:75 |
+- [x] Follows changes | topics `handover`, `handles`, `vms` | settings.rs:75 | new: the topics are kept up always, the page draws what they say
 
 ## Self check
 
@@ -320,7 +320,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Lost daemon: retried every 2 s, topics subscribed again | `subscribe` | broker.rs:62 | new: broker.rs
 - [x] On loss all state is dropped and pages are told; waiting requests fail | - | broker.rs:80 | lists empty until the daemon is back; new: broker.rs, model.rs: on purpose the last state stays and the home screen says mothershipd isn't running; waiting requests fail
 - [x] While unseen nothing is polled or redrawn | seen = `holders.display` is `host` or absent, and `participants.mothershipOS.state != "screen_off"` | main.rs:315; broker.rs:140 | `unsubscribe topics=["host","cpu"]`; timers skip (main.rs:176); new: model.rs, ui/mod.rs, broker.rs (`host` and `cpu` unsubscribed)
-- [ ] Seen again: what changed is delivered, clock and store line at once | `subscribe` | main.rs:323; broker.rs:140 | `keys` is never held back; missing: the store's state waits for the next minute (ui/mod.rs `learn`); the rest is there
+- [x] Seen again: what changed is delivered, clock and store line at once | `subscribe` | main.rs:323; broker.rs:140 | `keys` is never held back; new: the store's state is asked for with the clock (ui/mod.rs `learn`)
 
 ## Behaviour everywhere: page arguments and "only" mode
 
