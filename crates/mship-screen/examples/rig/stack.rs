@@ -131,7 +131,9 @@ pub fn run(built: &Path) {
     let power = Fake::new("rig power", &[116], false);
     let assist = Fake::new("rig assist", &[217], false);
     let touch = Fake::new("rig touch", &[], true);
-    std::thread::sleep(Duration::from_millis(500));
+    // (their nodes come after them, and on a busy computer not at once)
+    let devices = |d: &str| std::fs::read_dir(d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("event")).count();
+    until("their nodes", 20.0, || devices("/dev/input") >= 3 && devices("/dev/input") == devices("/sys/class/input"));
     sh("chmod 666 /dev/input/event*");
     let press = |f: &Fake, key: u16, ms: u64| {
         f.send(&[(1, key, 1)]);
