@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::geom::{Color, Rect, Vec2};
+use crate::series::Series;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Scene {
@@ -182,16 +183,21 @@ pub struct Solid {
     pub color: Color,
 }
 
-/// A curve through values that were measured at equal distances in time.
+/// A curve through measured values that glides to the left: the renderer moves it on with the time it is given and takes what is
+/// new from the series, the scene stays the same one. It moves only on the topmost page: what lies under an [`Item::Still`] or
+/// [`Item::Backdrop`] is a picture.
 #[derive(Debug, Clone)]
 pub struct Graph {
     pub rect: Rect,
-    /// 0..1 from its bottom to its top, the newest last; NaN: nothing was measured. Who changes one makes a new `Arc`
-    pub values: Arc<Vec<f32>>,
-    /// how many of them fit into its width
-    pub room: f32,
-    /// how far the newest is from the right edge, in values: this makes it glide. Less than 0: still beyond the edge
-    pub shift: f32,
+    pub series: Arc<Series>,
+    /// how much time there is between the left and the right edge (s)
+    pub span: f32,
+    /// how long ago the right edge is (s). With three steps of the series the curve no longer changes once it is in view
+    pub delay: f32,
+    /// the value at the upper edge, 0 is at the lower one. Another one is glided to
+    pub top: f32,
+    /// the series' newest slot when the scene was made: a graph that came to rest starts again with a scene that isn't the same
+    pub seen: u32,
     pub color: Color,
     /// the line's width (dp)
     pub line: f32,
@@ -199,7 +205,8 @@ pub struct Graph {
 
 impl PartialEq for Graph {
     fn eq(&self, o: &Graph) -> bool {
-        (self.rect, self.room, self.shift, self.color, self.line) == (o.rect, o.room, o.shift, o.color, o.line) && Arc::ptr_eq(&self.values, &o.values)
+        let all = |g: &Graph| (g.rect, g.span, g.delay, g.top, g.seen, g.color, g.line);
+        all(self) == all(o) && Arc::ptr_eq(&self.series, &o.series)
     }
 }
 

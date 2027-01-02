@@ -44,6 +44,8 @@ pub struct Stats {
 pub enum Again {
     /// This text flows (its key: [`crate::scene::Text::id`], or one made from it when two have the same): `flow_time` after it changed.
     Flows(u64),
+    /// A graph moves on, or its scale does: until the last thing measured has left it.
+    Glides,
     /// This picture is drawn from another size: the next frame has it in its own.
     Scaled(String),
 }
@@ -141,6 +143,7 @@ struct Placed<'a> {
     /// ... and how frosted that one is: nobody sees clearer through a second glass
     frost: f32,
     text: u64,
+    graph: Option<graph::Drawn>,
 }
 
 impl Placed<'_> {
@@ -350,10 +353,15 @@ impl Renderer {
         }
         let mut again = self.lines.prepare(&mut self.gpu, &self.shaders, theme, &keys, now, self.frame)?;
 
-        for p in &placed {
+        for p in &mut placed {
             match p.item {
                 Item::Grid(g) => self.grids.prepare(&mut self.gpu, g, self.frame)?,
-                Item::Graph(g) => self.graphs.prepare(&mut self.gpu, g, self.frame)?,
+                Item::Graph(g) => {
+                    p.graph = self.graphs.prepare(&mut self.gpu, g, now, self.frame)?;
+                    if p.depth == splits.len() && p.graph.as_ref().is_some_and(|g| g.glides) && !again.contains(&Again::Glides) {
+                        again.push(Again::Glides);
+                    }
+                }
                 _ => {}
             }
         }
@@ -371,14 +379,14 @@ impl Renderer {
         }
         let Some((_, _, mut surface)) = self.screen.take() else { return Err("no screen".into()) };
         let sh = &self.shaders;
-        let (lines, grids, graphs, pictures, frame) = (&self.lines, &self.grids, &self.graphs, &mut self.pictures, self.frame);
+        let (lines, grids, pictures, frame) = (&self.lines, &self.grids, &mut self.pictures, self.frame);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         // pictures are uploaded before the pass begins
         let top = splits.len();
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == top { picture(p, pictures, &mut self.gpu, frame, &mut again) } else { None }).collect();
         let parallax = scene.parallax * scale;
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
-            let look = Look { sh, theme, grids, graphs, scale, steps: &steps, parallax, tilt: scene.tilt, splits: &splits };
+            let look = Look { sh, theme, grids, scale, steps: &steps, parallax, tilt: scene.tilt, splits: &splits };
             look.behind(c, top, px)?;
             for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == top) {
                 look.item(c, p, image.as_ref(), lines)?;
@@ -404,11 +412,11 @@ impl Renderer {
         let flows = placed.iter().any(|p| p.depth == d && self.lines.flows(p.text));
         let mut later = vec![];
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
-        let (sh, lines, grids, graphs) = (&self.shaders, &self.lines, &self.grids, &self.graphs);
+        let (sh, lines, grids) = (&self.shaders, &self.lines, &self.grids);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         let scale = px.0 as f32 / scene.size.x;
         let sharp = self.gpu.pass("page", (px.0 as i32, px.1 as i32), self.gpu.plain, |c| {
-            let look = Look { sh, theme, grids, graphs, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, splits };
+            let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, splits };
             look.behind(c, d, px)?;
             for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == d) {
                 look.item(c, p, image.as_ref(), lines)?;
@@ -467,7 +475,7 @@ impl Renderer {
                 Item::Backdrop { .. } | Item::Still => depth += 1,
                 _ if depth < known || now.opacity <= 0.002 || now.scale <= 0.0 || now.clip.w <= 0.0 || now.clip.h <= 0.0 => {}
                 _ => {
-                    let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), frost: 0.0, text: 0 };
+                    let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), frost: 0.0, text: 0, graph: None };
                     let Some(r) = bounds(&p).filter(|r| r.overlaps(now.clip)) else { continue };
                     if let Item::Glass(_) = item {
                         // glass on glass: what it sees is the one below
@@ -541,7 +549,7 @@ fn bounds(p: &Placed) -> Option<Rect> {
             let (w, h) = grid_cell(g, p.scale);
             (!g.cells.cells.is_empty()).then(|| p.rect(rect(g.pos.x, g.pos.y, g.cells.cols as f32 * w, g.cells.rows() as f32 * h)))
         }
-        Item::Graph(g) => (g.rect.w > 0.0 && g.rect.h > 0.0 && !g.values.is_empty()).then(|| p.rect(g.rect)),
+        Item::Graph(g) => (g.rect.w > 0.0 && g.rect.h > 0.0).then(|| graph::bounds(g, p.rect(g.rect), p.scale)),
         Item::Solid(s) => (s.rect.w > 0.0 && s.rect.h > 0.0 && s.color.a > 0.0).then(|| p.rect(s.rect)),
         _ => None,
     }
@@ -564,7 +572,6 @@ struct Look<'a> {
     sh: &'a Shaders,
     theme: &'a Theme,
     grids: &'a grid::Grids,
-    graphs: &'a graph::Graphs,
     scale: f32,
     /// the background's, then the pages'
     steps: &'a [&'a Steps],
@@ -636,8 +643,8 @@ impl Look<'_> {
             }
             Item::Graph(g) => {
                 let r = p.rect(g.rect);
-                if let Some(s) = self.graphs.shader(&self.sh.graph, g, r, p.scale, p.opacity, &p.fade)? {
-                    fill(c, r, p.clip, s);
+                if let Some(d) = &p.graph {
+                    fill(c, all, p.clip, graph::shader(&self.sh.graph, g, d, r, p.scale, p.opacity, &p.fade)?);
                 }
                 Ok(())
             }

@@ -54,6 +54,12 @@ fn main() -> Result<(), String> {
     settle(&mut o, &s)?;
     o.save(format!("{folder}/text.png"))?;
 
+    // curves, as they stand after 20 s
+    let curves = sample::series(4, 0.0);
+    sample::measure(&curves, 20.0);
+    o.draw(&sample::graphs(&theme, px, &curves, 20.0), &theme, 20.0)?;
+    o.save(format!("{folder}/graphs.png"))?;
+
     // words on their way to others, frame by frame (60 a second)
     let words = |step: usize| {
         let mut s = Scene { size: home.size, ..Default::default() };

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::font;
 use crate::geom::{Color, Rect, Vec2, rect, vec2};
 use crate::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Graph, Grid, Image, Ink, Item, Layer, Material, Picture, Scene, Shape, Solid, Text, id};
+use crate::series::Series;
 use crate::theme::Theme;
 
 /// A VM's state as far as it shows.
@@ -164,25 +165,51 @@ pub fn terminal(theme: &Theme, px: (u32, u32), n: usize) -> Scene {
     Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items: vec![back, grid] }
 }
 
-/// A page of cards, each with a curve that glides: `time` in seconds, 30 values in each, the last 10 s seen.
-pub fn graphs(theme: &Theme, px: (u32, u32), cards: usize, time: f32) -> Scene {
+/// What a card of [`graphs`] shows at the time `s`: waves, load that jumps about, waves with holes, next to nothing.
+fn measured(card: usize, slot: u32, s: f32) -> f32 {
+    // the same for the same slot
+    let chance = |salt: u32| (slot.wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x85eb_ca6b)).wrapping_mul(0xc2b2_ae35) as f32 / u32::MAX as f32;
+    match card % 4 {
+        1 => (0.12 + 0.3 * (s * 0.7).sin().max(0.0) + 0.35 * chance(1) + if chance(2) > 0.93 { 0.4 } else { 0.0 }).min(1.0),
+        2 if slot % 90 < 8 => f32::NAN,
+        3 => 0.02 + 0.01 * chance(3),
+        _ => 0.45 + 0.25 * (s * 1.7 + card as f32).sin() + 0.12 * (s * 5.3).sin() + 0.1 * (s * 23.0).sin() * (s * 0.9).sin().max(0.0),
+    }
+}
+
+/// For [`graphs`]: 30 values a second from `start` (s) on.
+pub fn series(cards: usize, start: f64) -> Vec<Arc<Series>> {
+    (0..cards).map(|_| Arc::new(Series::new(start, 1.0 / 30.0, 320))).collect()
+}
+
+/// What was measured until `now`.
+pub fn measure(all: &[Arc<Series>], now: f64) {
+    for (card, s) in all.iter().enumerate() {
+        let to = s.at(now) as u32;
+        for slot in (s.newest().0 + 1).max(to.saturating_sub(s.kept() as u32))..=to {
+            let t = s.begins(slot) + s.step() / 2.0;
+            s.push(t, measured(card, slot, t as f32));
+        }
+    }
+}
+
+/// A page of cards, each with a curve that glides over the last 10 s, and its value four times a second.
+pub fn graphs(theme: &Theme, px: (u32, u32), all: &[Arc<Series>], now: f64) -> Scene {
     let (l, t) = (&theme.layout, &theme.text);
     let size = vec2(l.width_dp, l.width_dp * px.1 as f32 / px.0.max(1) as f32);
-    let (hz, room) = (30.0, 300.0);
     let (mut items, mut live) = (vec![], vec![Item::Still]);
-    let newest = (time * hz).floor();
-    for n in 0..cards {
+    let asked = (now * 4.0).floor() / 4.0;
+    for (n, series) in all.iter().enumerate() {
         let r = rect(l.margin, 90.0 + n as f32 * 150.0, size.x - 2.0 * l.margin, 136.0);
         items.push(Item::Glass(Glass { shapes: vec![Shape { rect: r, radius: 26.0, tint: Color::hex(0) }], melt: 0.0, material: theme.glass.asleep, press: None, fill: None }));
         items.push(text(&["graphs", &n.to_string()], LOOKS[n % LOOKS.len()].0, vec2(r.x + 20.0, r.y + 14.0), Face::Bold, t.body_dot, t.normal, theme));
-        let value = |i: f32| {
-            let s = (newest - room - 1.0 + i) / hz + n as f32;
-            0.45 + 0.25 * (s * 1.7).sin() + 0.12 * (s * 5.3).sin() + 0.1 * (s * 23.0).sin() * (s * 0.9).sin().max(0.0)
-        };
-        let values = Arc::new((0..room as usize + 2).map(|i| if n == 2 && i % 90 < 8 { f32::NAN } else { value(i as f32) }).collect());
-        live.push(Item::Graph(Graph { rect: rect(r.x + 20.0, r.y + 46.0, r.w - 40.0, 64.0), values, room, shift: time * hz - newest - 1.0, color: t.normal, line: 1.6 }));
-        let shown = format!("{} %", (value(room / 4.0).clamp(0.0, 1.0) * 100.0) as u32);
-        live.push(text(&["graphs", "value", &n.to_string()], &shown, vec2(r.right() - 70.0, r.y + 14.0), Face::Bold, t.body_dot, t.bright, theme));
+        let seen = series.at(asked).clamp(0.0, u32::MAX as f64) as u32;
+        let graph = Graph { rect: rect(r.x + 20.0, r.y + 46.0, r.w - 40.0, 64.0), series: series.clone(), span: 10.0, delay: 0.1, top: 1.0, seen, color: t.normal, line: 1.6 };
+        live.push(Item::Graph(graph));
+        let value = measured(n, seen, asked as f32);
+        let shown = if value.is_nan() { "-".into() } else { format!("{} %", (value.clamp(0.0, 1.0) * 100.0) as u32) };
+        // the value is part of its name: it is there at once instead of flowing all the time
+        live.push(text(&["graphs", "value", &n.to_string(), &shown], &shown, vec2(r.right() - 70.0, r.y + 14.0), Face::Bold, t.body_dot, t.bright, theme));
     }
     items.append(&mut live);
     Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items }
@@ -198,6 +225,8 @@ pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     }
     s.items.push(Item::Solid(Solid { rect: rect(20.0, 20.0, 40.0, 10.0), radius: 5.0, color: m.tint }));
     s.items.extend(terminal(theme, px, 0).items.pop());
-    s.items.extend(graphs(theme, px, 1, 1.0).items.into_iter().filter(|i| matches!(i, Item::Still | Item::Graph(_))));
+    let curve = series(1, 0.0);
+    measure(&curve, 1.0);
+    s.items.extend(graphs(theme, px, &curve, 1.0).items.into_iter().filter(|i| matches!(i, Item::Still | Item::Graph(_))));
     sheet(theme, s, 0.5)
 }

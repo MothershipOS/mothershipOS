@@ -3,7 +3,8 @@ uniform shader samples;  // one texel each: the value's high and low byte, and w
 uniform float4 box;      // x, y, width, height
 uniform float n;
 uniform float apart;     // px from one sample to the next
-uniform float shift;     // how far left of the right edge the newest one is
+uniform float shift;     // how far left of the right edge the newest one is (px)
+uniform float full;      // the part of the height that a full texel means
 uniform float line;      // half the line's width
 uniform half4 color;     // alpha not multiplied in
 uniform half opacity;
@@ -14,7 +15,7 @@ float2 at(float i) {
         return float2(0.0);
     }
     float4 t = samples.eval(float2(i + 0.5, 0.5));
-    return float2(dot(t.rg, float2(65280.0, 255.0)) / 65535.0, t.b);
+    return float2(min(dot(t.rg, float2(65280.0, 255.0)) / 65535.0 * full, 1.0), t.b);
 }
 
 // how the curve leans at a sample, from both sides: never higher than what was measured
@@ -25,26 +26,47 @@ float lean(float a, float b) {
 half4 main(float2 p) {
     float x = n - 1.0 - (box.x + box.z - shift - p.x) / apart;
     float i = floor(x), t = x - i;
-    float2 b = at(i), c = at(i + 1.0);
-    if (b.y * c.y < 0.5) {
-        return half4(0.0);
-    }
-    float2 a = at(i - 1.0), d = at(i + 2.0);
-    float s = c.x - b.x;
-    float m = a.y > 0.5 ? lean(b.x - a.x, s) : s;
-    float k = d.y > 0.5 ? lean(s, d.x - c.x) : s;
-    float u = 1.0 - t;
-    float v = b.x * (1.0 + 2.0 * t) * u * u + m * t * u * u + c.x * t * t * (3.0 - 2.0 * t) - k * t * t * u;
-    float dv = 6.0 * t * u * s + m * u * (1.0 - 3.0 * t) + k * t * (3.0 * t - 2.0);
+    float high = box.w - 2.0 * line, low = box.y + line + high;
 
-    float high = box.w - 2.0 * line;
-    float y = box.y + line + (1.0 - v) * high;
-    float slope = dv * high / apart;
-    float far = abs(p.y - y) / sqrt(1.0 + slope * slope);
+    // the way to the line: here to the curve itself, to its neighbours as straight pieces. Without them a steep piece would
+    // end at its sample, and light would stand in columns
+    float far = 1e4;
+    float2 a = float2(0.0), b = a, c = a, d = a;
+    float2 q = at(i - 6.0);
+    for (int k = -6; k <= 6; k++) {
+        float2 r = at(i + float(k) + 1.0);
+        if (k == -1) { a = q; }
+        if (k == 1) { d = r; }
+        if (k == 0) {
+            b = q;
+            c = r;
+        } else if (q.y * r.y > 0.5) {
+            float2 from = float2((i + float(k) - x) * apart, low - q.x * high - p.y);
+            float2 way = float2(apart, (q.x - r.x) * high);
+            far = min(far, length(from + way * saturate(-dot(from, way) / dot(way, way))));
+        }
+        q = r;
+    }
+    half body = 0.0;
+    if (b.y * c.y > 0.5) {
+        float s = c.x - b.x;
+        float m = a.y > 0.5 ? lean(b.x - a.x, s) : s;
+        float k = d.y > 0.5 ? lean(s, d.x - c.x) : s;
+        float u = 1.0 - t;
+        float v = b.x * (1.0 + 2.0 * t) * u * u + m * t * u * u + c.x * t * t * (3.0 - 2.0 * t) - k * t * t * u;
+        float dv = 6.0 * t * u * s + m * u * (1.0 - 3.0 * t) + k * t * (3.0 * t - 2.0);
+        float y = low - v * high, slope = dv * high / apart;
+        // that is only right beside the piece: above and below it its end is nearest
+        float over = max(low - max(b.x, c.x) * high - p.y, p.y - low + min(b.x, c.x) * high);
+        far = min(far, max(abs(p.y - y) / sqrt(1.0 + slope * slope), over));
+        // by its height in the box, not by how far below the curve it is: a jagged one would make stripes
+        float up = saturate((box.y + box.w - p.y) / box.w);
+        body = half(saturate(p.y - y + 0.5) * saturate(box.y + box.w - p.y + 0.5) * mix(0.05, 0.34, sqrt(up)));
+    }
     half on = half(saturate(line + 0.5 - far));
-    half light = half(exp(-far / (3.0 * line))) * 0.28;
-    float below = (p.y - y) / max(box.y + box.w - y, 1.0);
-    half body = half(saturate(p.y - y + 0.5) * mix(0.34, 0.05, saturate(below)));
+    // no further than the neighbours that were looked at
+    half light = half(saturate(1.0 - far / min(9.0 * line, 6.0 * apart)));
+    light *= light * 0.28;
     float way = saturate((p.x - box.x) / box.z);
     half age = half(mix(0.45, 1.0, way) * saturate(way * 12.0));
     half alpha = max(on, body + light * (1.0 - body)) * age * color.a;

@@ -12,17 +12,18 @@ use mship_liquid::theme::Theme;
 const SCREENS: [(u32, u32); 2] = [(1080, 2160), (1080, 2520)];
 const HZ: f64 = 90.0;
 
-type Film = Box<dyn Fn(&Theme, (u32, u32), usize, usize) -> Scene>;
+type Film = Box<dyn Fn(&Theme, (u32, u32), usize, usize, f64) -> Scene>;
 
-/// The scenes: a name and the picture of frame `i` of `n`.
+/// The scenes: a name and the picture of frame `i` of `n`, at a time.
 fn films() -> Vec<(&'static str, Film)> {
+    let curves = sample::series(4, 0.0);
     vec![
-        ("idle, 3 pills", Box::new(|t, px, _, _| sample::home(t, px, 3, 0.0, "21:07"))),
-        ("idle, 8 pills", Box::new(|t, px, _, _| sample::home(t, px, 8, 0.0, "21:07"))),
-        ("scrolling", Box::new(|t, px, i, n| sample::home(t, px, 8, (i as f32 / n as f32 * 12.0).sin().abs() * 420.0, "21:07"))),
+        ("idle, 3 pills", Box::new(|t, px, _, _, _| sample::home(t, px, 3, 0.0, "21:07"))),
+        ("idle, 8 pills", Box::new(|t, px, _, _, _| sample::home(t, px, 8, 0.0, "21:07"))),
+        ("scrolling", Box::new(|t, px, i, n, _| sample::home(t, px, 8, (i as f32 / n as f32 * 12.0).sin().abs() * 420.0, "21:07"))),
         (
             "text flowing",
-            Box::new(|t, px, i, _| {
+            Box::new(|t, px, i, _, _| {
                 let mut s = sample::home(t, px, 5, 0.0, "21:07");
                 for x in &mut s.items {
                     // every line, another one each half second
@@ -37,7 +38,7 @@ fn films() -> Vec<(&'static str, Film)> {
         ),
         (
             "sheet opening",
-            Box::new(|t, px, i, _| {
+            Box::new(|t, px, i, _, _| {
                 // again and again a new one: 0.3 s up, a moment, 0.2 s down, a moment without it
                 let (n, x) = (i / 60, (i % 60) as f32);
                 let open = 1.0 - (1.0 - (x / 27.0).min(1.0)).powi(3) - ((x - 32.0) / 18.0).clamp(0.0, 1.0).powi(2);
@@ -57,7 +58,7 @@ fn films() -> Vec<(&'static str, Film)> {
         ),
         (
             "pill starting",
-            Box::new(|t, px, i, n| {
+            Box::new(|t, px, i, n, _| {
                 let mut s = sample::home(t, px, 5, 0.0, "21:07");
                 for x in &mut s.items {
                     if let Item::Glass(g) = x
@@ -69,9 +70,16 @@ fn films() -> Vec<(&'static str, Film)> {
                 s
             }),
         ),
-        ("live graphs", Box::new(|t, px, i, _| sample::graphs(t, px, 4, 20.0 + i as f32 / HZ as f32))),
+        (
+            "live graphs",
+            Box::new(move |t, px, _, _, now| {
+                // measured here, which isn't counted as the frame's
+                sample::measure(&curves, now);
+                sample::graphs(t, px, &curves, now)
+            }),
+        ),
         // each cell another letter in each frame
-        ("terminal", Box::new(|t, px, i, _| sample::terminal(t, px, i))),
+        ("terminal", Box::new(|t, px, i, _, _| sample::terminal(t, px, i))),
     ]
 }
 
@@ -138,7 +146,8 @@ fn main() -> Result<(), String> {
         for (name, film) in films() {
             // what appears at the start isn't what is measured
             for i in 0..60 {
-                o.draw(&film(&theme, px, 0, n), &theme, clock + i as f64 / 30.0)?;
+                let now = clock + i as f64 / 30.0;
+                o.draw(&film(&theme, px, 0, n, now), &theme, now)?;
             }
             clock += 3.0;
             let (mut cpu, mut gpu, mut whole, mut passes, mut draws, mut late) = (vec![], vec![], vec![], 0, 0, 0);
@@ -147,8 +156,8 @@ fn main() -> Result<(), String> {
             for timed in [false, true] {
                 let can = o.renderer.time_passes(timed);
                 for i in 0..n {
-                    let scene = film(&theme, px, i, n);
                     clock += 1.0 / HZ;
+                    let scene = film(&theme, px, i, n, clock);
                     let t = Instant::now();
                     o.draw(&scene, &theme, clock)?;
                     let s = o.renderer.stats();

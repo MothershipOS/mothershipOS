@@ -8,6 +8,7 @@ use mship_liquid::offscreen::Offscreen;
 use mship_liquid::render::Again;
 use mship_liquid::sample::{self, Look};
 use mship_liquid::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Graph, Grid, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
+use mship_liquid::series::Series;
 use mship_liquid::theme::Theme;
 
 const PX: (u32, u32) = (786, 800);
@@ -232,29 +233,145 @@ fn a_page_below_a_sheet_is_drawn_once() {
     }
 }
 
+const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+
+/// One value a second from 0 s on.
+fn series(values: &[f32]) -> Arc<Series> {
+    let s = Arc::new(Series::new(0.0, 1.0, 40));
+    values.iter().enumerate().for_each(|(i, v)| s.push(i as f64, *v));
+    s
+}
+
+/// 10 s wide, 30 dp each.
+fn curve(series: &Arc<Series>) -> Graph {
+    Graph { rect: rect(40.0, 40.0, 300.0, 100.0), series: series.clone(), span: 10.0, delay: 0.0, top: 1.0, seen: 0, color: RED, line: 2.0 }
+}
+
+/// How much red there is that `bare` doesn't have.
+fn red(p: &[u8], bare: &[u8], x: f32, y: f32) -> i32 {
+    at(p, x, y)[0] - at(bare, x, y)[0]
+}
+
 #[test]
 fn a_curve_goes_through_its_values_and_leaves_holes() {
     let Some(mut o) = gpu(PX) else { return };
     let t = Theme::default();
-    // 10 places of 30 dp; the newest at the right edge
-    let mut v: Vec<f32> = vec![0.5; 11];
+    let bare = rest(&mut o, &scene(vec![]), &t, &mut 0.0);
+    let mut v = [0.5; 11];
     (v[3], v[8]) = (f32::NAN, 1.0);
-    let g = |values: Vec<f32>, shift| Item::Graph(Graph { rect: rect(40.0, 40.0, 300.0, 100.0), values: Arc::new(values), room: 10.0, shift, color: Color::hex(0xff0000ff), line: 2.0 });
-    o.draw(&scene(vec![g(vec![], 0.0)]), &t, 0.0).unwrap();
-    let bare = o.pixels();
-    o.draw(&scene(vec![g(v.clone(), 0.0)]), &t, 0.0).unwrap();
+    let s = scene(vec![Item::Graph(curve(&series(&v)))]);
+    o.draw(&s, &t, 10.0).unwrap();
     let a = o.pixels();
-    let red = |p: &[u8], x: f32, y: f32| at(p, x, y)[0] - at(&bare, x, y)[0];
+    let r = |x, y| red(&a, &bare, x, y);
     // the line in the middle, more on the right; below it liquid, above it nothing
-    assert!(red(&a, 310.0, 90.0) > 120 && red(&a, 190.0, 90.0) > 60, "{} {}", red(&a, 310.0, 90.0), red(&a, 190.0, 90.0));
-    assert!(red(&a, 190.0, 110.0) > 5 && red(&a, 190.0, 60.0).abs() < 4);
-    assert!(red(&a, 280.0, 42.0) > 80, "the peak is where it was measured");
+    assert!(r(310.0, 90.0) > 120 && r(190.0, 90.0) > 60, "{} {}", r(310.0, 90.0), r(190.0, 90.0));
+    assert!(r(190.0, 110.0) > 5 && r(190.0, 60.0).abs() < 4);
+    assert!(r(280.0, 42.0) > 80, "the peak is where it was measured");
     for y in [60.0, 90.0, 130.0] {
-        assert!(red(&a, 130.0, y).abs() < 3 && red(&a, 110.0, y).abs() < 3, "there is something in the hole");
+        assert!(r(130.0, y).abs() < 3 && r(115.0, y).abs() < 3, "there is something in the hole");
     }
-    // a whole place further left
-    o.draw(&scene(vec![g(v, 1.0)]), &t, 0.0).unwrap();
-    assert!(red(&o.pixels(), 250.0, 42.0) > 60 && red(&o.pixels(), 325.0, 90.0).abs() < 3);
+    // the same scene a second later
+    o.draw(&s, &t, 11.0).unwrap();
+    let b = o.pixels();
+    assert!(red(&b, &bare, 250.0, 42.0) > 60 && red(&b, &bare, 325.0, 90.0).abs() < 3);
+}
+
+#[test]
+fn a_jagged_curve_has_no_light_far_above_it() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let bare = rest(&mut o, &scene(vec![]), &t, &mut 0.0);
+    // 1 dp from one to the next, between the lower edge and the middle
+    let s = Arc::new(Series::new(0.0, 1.0, 400));
+    (0..301).for_each(|i| s.push(i as f64, if i % 2 == 0 { 0.0 } else { 0.5 }));
+    o.draw(&scene(vec![Item::Graph(Graph { span: 300.0, ..curve(&s) })]), &t, 300.0).unwrap();
+    let a = o.pixels();
+    let (mut light, mut on) = (0, 0);
+    for x in 0..580 {
+        let x = 45.0 + x as f32 / 2.0;
+        light = (42..76).map(|y| red(&a, &bare, x, y as f32)).max().unwrap().max(light);
+        on += (red(&a, &bare, x, 95.0) > 30) as usize;
+    }
+    assert!(light < 3, "{light}");
+    assert!(on > 500, "{on}");
+}
+
+#[test]
+fn a_graph_glides_without_a_new_scene_until_all_has_left_it() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let bare = rest(&mut o, &scene(vec![]), &t, &mut 0.0);
+    let all = rect(0.0, 0.0, 393.0, 400.0);
+    for none in [&[][..], &[f32::NAN; 5]] {
+        assert!(!o.draw(&scene(vec![Item::Graph(curve(&series(none)))]), &t, 4.0).unwrap(), "nothing was measured");
+        assert_eq!(differ(&o.pixels(), &bare, all, 0), 0);
+    }
+    let v = series(&[0.5; 6]);
+    let s = scene(vec![Item::Still, Item::Graph(curve(&v))]);
+    assert!(o.draw(&s, &t, 5.0).unwrap());
+    assert_eq!(o.renderer.stats().again, [Again::Glides]);
+    assert!(red(&o.pixels(), &bare, 335.0, 90.0) > 100);
+    // what comes is there in the next frame
+    v.push(6.0, 0.5);
+    v.push(7.0, 1.0);
+    assert!(o.draw(&s, &t, 7.0).unwrap());
+    assert!(red(&o.pixels(), &bare, 338.0, 45.0) > 100);
+    assert!(o.draw(&s, &t, 16.9).unwrap());
+    assert!(!o.draw(&s, &t, 17.1).unwrap(), "its last value has left");
+    assert_eq!(differ(&o.pixels(), &bare, all, 0), 0);
+    assert_eq!(o.renderer.stats().passes.len(), 1);
+    // a later value starts it again, with a scene that says so
+    v.push(18.0, 0.5);
+    let later = scene(vec![Item::Still, Item::Graph(Graph { seen: v.newest().0, ..curve(&v) })]);
+    assert!(later != s && o.draw(&later, &t, 18.0).unwrap());
+}
+
+#[test]
+fn a_graph_below_a_sheet_stands_still() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let s = scene(vec![Item::Still, Item::Graph(curve(&series(&[0.5; 6]))), Item::Backdrop { blur: 0.3, dim: Color::hex(0) }]);
+    assert!(!o.draw(&s, &t, 5.0).unwrap());
+    let a = o.pixels();
+    assert!(!o.draw(&s, &t, 8.0).unwrap());
+    assert!(a == o.pixels());
+}
+
+#[test]
+fn a_graph_takes_what_its_layer_does() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let bare = rest(&mut o, &scene(vec![]), &t, &mut 0.0);
+    // the same layer twice: what rests in it, and what moves
+    let layer = Layer { offset: vec2(0.0, 50.0), clip: Some(rect(0.0, 100.0, 393.0, 60.0)), ..Default::default() };
+    let g = Item::Graph(curve(&series(&[0.5; 11])));
+    let all = |l: Layer| scene(vec![Item::Push(l.clone()), Item::Solid(Solid { rect: rect(0.0, 60.0, 20.0, 20.0), radius: 0.0, color: RED }), Item::Pop, Item::Still, Item::Push(l), g.clone(), Item::Pop]);
+    o.draw(&all(layer.clone()), &t, 10.0).unwrap();
+    o.draw(&all(layer.clone()), &t, 10.0).unwrap();
+    assert!(o.renderer.stats().passes.len() == 1, "{:?}", o.renderer.stats().passes);
+    let a = o.pixels();
+    assert!(red(&a, &bare, 330.0, 140.0) > 100 && red(&a, &bare, 330.0, 155.0) > 5, "moved");
+    assert!(red(&a, &bare, 330.0, 90.0).abs() < 3 && red(&a, &bare, 330.0, 165.0).abs() < 3, "clipped");
+    o.draw(&all(Layer { opacity: 0.5, ..layer }), &t, 10.0).unwrap();
+    let (half, full) = (red(&o.pixels(), &bare, 330.0, 140.0), red(&a, &bare, 330.0, 140.0));
+    assert!((half * 2 - full).abs() < 12, "{half} {full}");
+}
+
+#[test]
+fn a_graph_glides_to_another_scale() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let bare = rest(&mut o, &scene(vec![]), &t, &mut 0.0);
+    let v = series(&[1.0; 11]);
+    let to = |top| scene(vec![Item::Graph(Graph { top, ..curve(&v) })]);
+    // where the line is at the right
+    let mut y = |top: f32, now: f64| {
+        o.draw(&to(top), &t, now).unwrap();
+        let a = o.pixels();
+        (80..278).map(|y| y as f32 / 2.0).max_by_key(|y| red(&a, &bare, 300.0, *y)).unwrap()
+    };
+    let way = [y(1.0, 10.0), y(2.0, 10.0), y(2.0, 10.05), y(2.0, 10.15), y(2.0, 11.0)];
+    assert!(way.is_sorted() && way[0] < 45.0 && way[1] == way[0] && way[2] > way[1] + 5.0 && way[3] > way[2] + 5.0 && (way[4] - 90.0).abs() < 2.0, "{way:?}");
 }
 
 #[test]
@@ -263,12 +380,16 @@ fn what_rests_below_graphs_is_drawn_once() {
     let Some(mut o) = gpu(px) else { return };
     let t = Theme::default();
     o.renderer.warm_up(&t, px).unwrap();
-    for i in 0..20 {
-        o.draw(&sample::graphs(&t, px, 4, 20.0 + i as f32 / 60.0), &t, i as f64 / 60.0).unwrap();
+    let curves = sample::series(4, 0.0);
+    for i in 0..40 {
+        let now = 20.0 + i as f64 / 60.0;
+        sample::measure(&curves, now);
+        assert!(o.draw(&sample::graphs(&t, px, &curves, now), &t, now).unwrap());
         let s = o.renderer.stats();
         let n = |w: &str| s.passes.iter().filter(|p| p.name == w).count();
         // the first frame also has the background, blurred for the cards
         assert_eq!((n("page"), n("blur"), s.programs), if i == 0 { (1, 4, 0) } else { (0, 0, 0) }, "{i}");
+        assert!(s.again == [Again::Glides], "{i}: {:?}", s.again);
     }
 }
 
