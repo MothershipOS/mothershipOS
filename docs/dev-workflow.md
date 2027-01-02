@@ -80,6 +80,10 @@ under their packages' names and leave the user's names (`config/vm-names.json`),
 (`/home/mship/.config/mothership/ui.json`) and `config/theme.toml` as they are. A VM removed under them leaves its name
 behind: installed again under the same id, it has it again.
 
+The numbers of some system groups differ by one between the two (the newer images have no group `seat`). What is kept of
+them on the phone, old journals' group above all, then belongs to the neighbouring group; nothing of VMs, settings or
+`/home` is concerned.
+
 ## Kernel, device tree, initramfs
 
 One build makes them too, so what is tried is what ships. The loop:
