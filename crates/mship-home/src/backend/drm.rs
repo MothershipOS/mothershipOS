@@ -268,15 +268,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_touchscreens_reports_are_one_finger() {
+    fn a_touchscreens_reports_become_fingers() {
         let mut s = Slots::default();
         let mut say = |v: &[(u16, u16, i32)]| v.iter().flat_map(|(k, c, v)| s.event(*k, *c, *v, (0.5, 0.25))).collect::<Vec<_>>();
         // nothing before the report ends
         assert_eq!(say(&[(3, 0x2f, 0), (3, 0x39, 7), (3, ABS_X, 100), (3, ABS_Y, 200)]), []);
         assert_eq!(say(&[(0, 0, 0)]), [Input::Down(vec2(50.0, 50.0))]);
-        // a second finger in the next slot is nobody's business
-        assert_eq!(say(&[(3, ABS_X, 110), (3, 0x2f, 1), (3, 0x39, 8), (3, ABS_X, 900), (3, ABS_Y, 900), (0, 0, 0)]), [Input::Move(vec2(55.0, 50.0))]);
-        assert_eq!(say(&[(3, 0x39, -1), (3, 0x2f, 0), (3, 0x39, -1), (0, 0, 0)]), [Input::Up(vec2(55.0, 50.0))]);
+        // a second finger in the next slot is passed on as one more
+        let b = vec2(450.0, 225.0);
+        let two = [Input::Move(vec2(55.0, 50.0)), Input::Extra(1, crate::input::Touch::Down, b)];
+        assert_eq!(say(&[(3, ABS_X, 110), (3, 0x2f, 1), (3, 0x39, 8), (3, ABS_X, 900), (3, ABS_Y, 900), (0, 0, 0)]), two);
+        let both = [Input::Up(vec2(55.0, 50.0)), Input::Extra(1, crate::input::Touch::Up, b)];
+        assert_eq!(say(&[(3, 0x39, -1), (3, 0x2f, 0), (3, 0x39, -1), (0, 0, 0)]), both);
         // lost events let go
         say(&[(3, 0x39, 9), (0, 0, 0)]);
         assert_eq!(say(&[(0, 3, 0)]), [Input::Cancel]);

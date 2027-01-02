@@ -4,11 +4,13 @@ use mship_liquid::geom::Vec2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
-    /// one finger (the first; the backend ignores others)
+    /// the first finger
     Down(Vec2),
     Move(Vec2),
     Up(Vec2),
-    /// the system took the touch away
+    /// every finger that comes while another is down, by its number; only the screen's keyboard cares (two thumbs)
+    Extra(i32, Touch, Vec2),
+    /// the system took the touch away: all fingers
     Cancel,
     /// a mouse wheel on the PC: where, and dp down
     Wheel(Vec2, f32),
@@ -17,6 +19,13 @@ pub enum Input {
     /// typed text
     Text(String),
     Key(Key),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    Down,
+    Move,
+    Up,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
