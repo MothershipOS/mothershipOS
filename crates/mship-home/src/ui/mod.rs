@@ -107,11 +107,22 @@ enum Ask {
     Shop,
     Region,
     Topics,
-    Page(u64, &'static str),
+    /// true: it was to change something: a refusal is said even when the page is gone
+    Page(u64, &'static str, bool),
     /// the first of a line of work
     Work(&'static str),
     /// ... and everybody wants to know
-    News(News, u64, &'static str),
+    News(News, u64, &'static str, bool),
+}
+
+/// Whether it only asks how things are.
+fn reads(op: &Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        PowerGet | Resources | VmList | VmSize { .. } | HandlesList | HandoverStatus | WifiStatus | WifiScan | SshStatus | CpuStatus | RegionStatus
+            | RegionCountries | ScreenStatus | PowerStatus | BatteryStatus | BtStatus | BtScan | StoreList | StoreStatus | CheckRun
+    )
 }
 
 enum News {
@@ -697,6 +708,13 @@ impl App {
 
     /// The end of a page or a sheet: its last wishes.
     fn last_wishes(&mut self, fx: Fx) {
+        for (op, _) in fx.asks {
+            self.request(op, Ask::Quiet);
+        }
+        for (op, done) in fx.tells {
+            self.request(op, Ask::Tell(done));
+        }
+        fx.works.into_iter().for_each(|w| self.hand_over(w));
         fx.wishes.into_iter().for_each(|w| self.wish(w));
     }
 
@@ -887,11 +905,12 @@ impl App {
     /// `serial`: the page or sheet that wants it.
     fn apply(&mut self, fx: Fx, serial: u64, now: f64) {
         for (op, name) in fx.asks {
+            let changes = !reads(&op);
             let who = match op {
                 Op::StoreStatus if name.is_empty() => Ask::Store,
                 Op::StoreInstall { .. } if name.is_empty() => Ask::Install,
                 _ if name.is_empty() => Ask::Quiet,
-                _ => News::of(&op).map_or(Ask::Page(serial, name), |n| Ask::News(n, serial, name)),
+                _ => News::of(&op).map_or(Ask::Page(serial, name, changes), |n| Ask::News(n, serial, name, changes)),
             };
             self.request(op, who);
         }
@@ -913,7 +932,7 @@ impl App {
         }
         if let Some(r) = fx.sample.and_then(|want| self.daemon.sample(want)) {
             let r = serde_json::to_value(r).map_err(|e| e.to_string());
-            self.answer(Ask::Page(serial, "sample"), r, now);
+            self.answer(Ask::Page(serial, "sample", false), r, now);
         }
         if fx.unsheet && self.sheet.as_ref().is_some_and(|s| s.serial != serial) {
             self.close_sheet();
@@ -1122,14 +1141,22 @@ impl App {
                     self.feed.clock24(r.conf.clock24);
                 }
             }
-            Ask::News(news, serial, name) => {
+            Ask::News(news, serial, name, changes) => {
                 self.news(news, &r);
                 // the page reads it in the model
                 self.dirty = true;
                 self.learn(now);
-                self.answer(Ask::Page(serial, name), r, now);
+                self.answer(Ask::Page(serial, name, changes), r, now);
             }
-            Ask::Page(serial, name) => {
+            Ask::Page(serial, name, changes) => {
+                let gone = !self.pages.iter().any(|p| !p.closing && (p.serial == serial || p.under.as_ref().is_some_and(|s| s.serial == serial)))
+                    && !self.sheet.as_ref().is_some_and(|s| !s.closing && s.serial == serial);
+                if let Err(e) = r.as_ref()
+                    && gone
+                    && changes
+                {
+                    self.say(e.clone(), true);
+                }
                 let mut fx = Fx::default();
                 // one that closes may still be caught
                 let sheets = self.sheet.iter_mut();
@@ -1161,6 +1188,8 @@ impl App {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;
                 if seen {
+                    // the finger that is down now is for whoever has the screen
+                    self.take(Input::Cancel, now);
                     // no news any more for who comes back
                     self.toast.take_if(|t| way_back().is_some_and(|w| t.says(w)));
                 } else {

@@ -383,7 +383,7 @@ pub fn shots() -> Vec<Shot> {
         Shot::new("page-phone", Place::Phone),
         Shot::new("page-phone-low", Place::Phone).then(1.6, Do::Swipe(mship_liquid::geom::vec2(200.0, 600.0), mship_liquid::geom::vec2(0.0, -400.0), 0.3)).end(5.0),
         Shot::new("page-phone-bare", Place::Phone).sim(crate::sim::Sim::new("bare")),
-        Shot::new("page-phone-errors", Place::Phone).sim(crate::sim::Sim::new("errors")).then(1.6, Do::Tap(RADIO)),
+        Shot::new("page-phone-errors", Place::Phone).sim(crate::sim::Sim::new("errors")).then(1.6, Do::Tap(RADIO)).then(2.8, Do::Tap(Act::Page("yes"))),
         Shot::new("page-phone-down", Place::Phone).sim(crate::sim::Sim::new("down")),
     ]
 }

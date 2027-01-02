@@ -163,6 +163,7 @@ impl Page for Password {
         y += password(cx, out, rect(at.x, y, at.w, 0.0), &f.first, "ssh-password", "new password", first, FIRST, EYE) + 8.0;
         let second = !f.busy && f.on_second;
         y += entry(cx, out, rect(at.x, y, at.w - 60.0, 0.0), "", &f.second, "ssh-again", "once more", second, SECOND) + 8.0;
+        out.secret |= !f.second.masked && !f.second.text().is_empty();
         let (note, color) = match &f.why {
             Some(e) => (e.as_str(), t.text.error),
             None if f.busy => ("", t.text.dim),

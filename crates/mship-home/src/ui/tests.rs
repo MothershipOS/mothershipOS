@@ -132,6 +132,14 @@ impl Run {
         self.frame()
     }
 
+    /// As [`Run::pass`], in few frames: where only what comes of it matters.
+    pub fn skip(&mut self, s: f64) {
+        for _ in 0..(s * 10.0).ceil() as usize {
+            self.now += 0.1;
+            self.frame();
+        }
+    }
+
     pub fn input(&mut self, i: Input) {
         self.app.input(i, self.now);
         self.pass(0.3);
@@ -1188,12 +1196,12 @@ fn its_own_topics_are_subscribed_only_while_it_is_open_and_seen() {
 fn an_answer_finds_its_page_below_others_and_none_when_it_is_closed() {
     let (mut r, log) = demo(Demo::default());
     let serial = r.app.serial;
-    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi"));
+    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi", false));
     r.go(Place::Store);
     assert_eq!(log.take(), ["wifi"]);
     r.act(Act::Go(Place::About));
     r.pass(1.0);
-    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi"));
+    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi", false));
     r.app.input(Input::Key(Key::Back), r.now);
     r.pass(1.0);
     assert_eq!(log.take(), ["closed"]);
@@ -1243,7 +1251,7 @@ fn hammer(r: &mut Run, p: Vec2, gap: f64) {
         r.app.input(Input::Up(p), r.now);
         r.pass(gap - 0.03);
     }
-    r.pass(0.6);
+    r.skip(1.0);
 }
 
 /// Whatever opens a question: taps at the same place never answer it, at no size of the interface.
@@ -1261,9 +1269,9 @@ fn no_taps_confirm_in(scene: &str, what: &str, open: impl Fn(&mut Run), ask: Act
             r.app.set_keep(keep);
             r.pass(0.1);
             open(&mut r);
-            r.pass(1.0);
+            r.skip(1.0);
             let b = r.at(&ask);
-            r.pass(0.6);
+            r.skip(0.6);
             hammer(&mut r, vec2(b.x + b.w * across, b.center().y), gap);
             assert_eq!(r.sent().iter().filter(|o| sends(o)).count(), 0, "{what}, {size:?}: three taps every {gap} s");
         }
@@ -1572,4 +1580,53 @@ fn a_sheet_held_while_the_screen_goes_dark_is_let_go() {
         assert!(r.app.sheet.as_ref().is_none_or(|s| s.up()), "stuck");
         assert_eq!(r.app.sheet.is_some(), stays);
     }
+}
+
+#[test]
+fn a_change_refused_after_its_page_closed_is_said_and_an_unread_state_is_not() {
+    for (op, said) in [(Op::VmRename { vm: "nobody".into(), name: "x".into() }, true), (Op::VmSize { vm: "nobody".into() }, false)] {
+        let mut r = Run::open(Place::Phone);
+        let serial = r.app.pages[0].serial;
+        let fx = Fx { asks: vec![(op, "rename")], ..Fx::default() };
+        r.app.apply(fx, serial, r.now);
+        r.app.back(r.now);
+        r.pass(1.0);
+        assert_eq!(r.app.toast.is_some(), said);
+    }
+}
+
+#[test]
+fn what_a_page_asks_for_while_it_closes_is_sent() {
+    struct Last;
+    impl Page for Last {
+        fn draw(&mut self, _cx: &Cx, _out: &mut Out, _at: Rect) -> f32 {
+            60.0
+        }
+        fn closed(&mut self, fx: &mut Fx) {
+            fx.ask(Op::BrightnessSet { percent: 7 }, "");
+        }
+    }
+    let mut r = Run::new("3");
+    r.app.open(Box::new(Last), super::Of::Page);
+    r.pass(1.0);
+    r.app.back(r.now);
+    r.pass(1.0);
+    assert_eq!(r.asked_for(|o| *o == Op::BrightnessSet { percent: 7 }), 1);
+}
+
+#[test]
+fn a_sheet_held_while_the_screen_goes_to_a_vm_is_let_go() {
+    let mut r = Run::vm("3", "sailfish");
+    let top = r.app.sheet.as_ref().unwrap().at;
+    drag(&mut r, vec2(196.0, top.y + 10.0), 6.0, 5);
+    assert!(r.app.finger.is_some());
+    r.app.feed.topic(Topic::Handover, serde_json::json!({"assoc": {}, "holders": {"display": "pixelos"}}));
+    r.app.dirty = true;
+    r.app.learn(r.now);
+    assert!(!r.app.model.seen && r.app.finger.is_none());
+    r.app.feed.topic(Topic::Handover, serde_json::json!({"assoc": {}, "holders": {"display": "host"}}));
+    r.app.dirty = true;
+    r.app.learn(r.now);
+    r.pass(1.5);
+    assert!(r.app.sheet.as_ref().is_none_or(|s| s.up()), "it came to rest");
 }

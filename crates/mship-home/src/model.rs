@@ -418,8 +418,8 @@ impl Feed {
             shop: self.shop.clone(),
             work: vec![],
             jobs: BTreeMap::new(),
-            // (without mothershipd what it said last is old; whether anything is drawn is the lease's and the panel's business)
             day: Day::default(),
+            // (without mothershipd what it said last is old; whether anything is drawn is the lease's and the panel's business)
             seen: !self.connected || !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
             host: self.host.clone(),
             power: self.power.clone(),
