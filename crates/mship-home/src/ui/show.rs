@@ -121,6 +121,11 @@ mod tests {
         r.sent().iter().filter(|o| matches!(o, Op::VmScreen { .. })).count()
     }
 
+    /// Also when it is broken into lines.
+    fn told(r: &mut Run, s: &str) -> bool {
+        r.texts().join(" ").contains(s)
+    }
+
     /// Sailfish OS runs, the screen is PixelOS's.
     fn two() -> Run {
         let mut r = Run::new("3");
@@ -136,14 +141,13 @@ mod tests {
         let before = assoc(&r);
         r.tap(show("sailfish"));
         r.pass(1.0);
-        assert!(r.sheet() && r.says("Give the screen to Sailfish OS?") && r.says("belongs to PixelOS") && r.says("goes on running"), "{:?}", r.texts());
+        assert!(r.sheet() && told(&mut r, "Give the screen to Sailfish OS?") && told(&mut r, "belongs to PixelOS") && told(&mut r, "goes on running"), "{:?}", r.texts());
         assert!(!r.sent().iter().any(|o| matches!(o, Op::VmShow { .. } | Op::VmScreen { .. })), "nothing before the answer");
         r.tap(YES);
         r.pass(0.5);
         let after = assoc(&r);
         let moved: Vec<&str> = after.iter().filter(|(g, o)| before[*g] != **o).map(|x| x.0.as_str()).collect();
-        // (its vm.json has no place for keys)
-        assert_eq!((moved, after["display"].as_str()), (vec!["display"], "sailfish"));
+        assert_eq!((moved, after["display"].as_str()), (vec!["buttons", "display"], "sailfish"));
         let h = r.app.model.handover.clone().unwrap();
         assert!(h.holders["display"].ends_with("/sailfish") && r.app.toast.is_none(), "{h:?}");
         assert!(r.app.model.vm("pixelos").unwrap().running, "who had it goes on");
@@ -164,7 +168,7 @@ mod tests {
         let before = assoc(&r);
         r.act(show("pixelos"));
         r.pass(1.0);
-        assert!(r.says("volume keys belong to no VM yet"), "{:?}", r.texts());
+        assert!(told(&mut r, "volume keys belong to no VM yet"), "{:?}", r.texts());
         r.tap(YES);
         r.pass(0.5);
         let moved: Vec<String> = assoc(&r).into_iter().filter(|(g, o)| before[g] != *o).map(|x| x.0).collect();
@@ -221,10 +225,10 @@ mod tests {
         r.pass(1.0);
         r.act(show("sailfish"));
         r.pass(1.0);
-        assert!(r.says("still starting"), "{:?}", r.texts());
+        assert!(told(&mut r, "still starting"), "{:?}", r.texts());
         r.tap(YES);
         r.pass(0.5);
-        assert!(r.says("when it is up") && assoc(&r)["display"] == "sailfish", "{:?}", r.texts());
+        assert!(told(&mut r, "when it is up") && assoc(&r)["display"] == "sailfish", "{:?}", r.texts());
         assert!(!r.app.model.vm("sailfish").unwrap().shown);
         r.pass(5.0);
         assert!(r.app.model.vm("sailfish").unwrap().shown);
@@ -236,7 +240,7 @@ mod tests {
         assert_eq!(r.app.model.vm("ubuntu").unwrap().state, State::Asleep);
         r.act(show("ubuntu"));
         r.pass(1.0);
-        assert!(r.says("sleeps: it is woken"), "{:?}", r.texts());
+        assert!(told(&mut r, "sleeps: it is woken"), "{:?}", r.texts());
         assert!(!r.sent().iter().any(|o| matches!(o, Op::VmWake { .. })), "not before the answer");
         r.tap(YES);
         r.pass(0.5);
