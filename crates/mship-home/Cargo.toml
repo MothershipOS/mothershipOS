@@ -13,6 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true
 log.workspace = true
+# the terminal's emulator (term/); its own pty and event loop aren't used
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 # the window (backend/)
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
