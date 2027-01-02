@@ -22,7 +22,7 @@ fn sh(script: &str) {
 }
 
 /// The places an image has, over the PC's read-only ones.
-fn image(built: &Path) {
+pub fn image(built: &Path) {
     let me = std::env::current_exe().unwrap();
     sh(&format!(
         "modprobe overlay; modprobe vgem
@@ -35,10 +35,13 @@ fn image(built: &Path) {
          grep -q ^mship: /etc/group || echo mship:x:1000: >> /etc/group
          mkdir -p /etc/mothership /usr/share/mothership /usr/local/bin /usr/local/sbin /opt/mship-gpu/bin /opt/mship-gpu/lib /run/mothership
          printf 'MSHIP_PANEL={PANEL}\\nMSHIP_SOFTWARE_GL=1\\nLIBGL_ALWAYS_SOFTWARE=1\\n' > /usr/share/mothership/session.env
+         # this machine's root doesn't come back from a sleep
+         echo '{{\"screen_timeout\": 0, \"sleep\": false}}' > /etc/mothership/power.json
          for p in {PROGRAMS}; do cp {built}/$p /usr/local/sbin/; cp {built}/$p /usr/local/bin/; done
          cp {me} /opt/mship-gpu/bin/crosvm
          # vgem's render node lends its context and no memory for pictures: the VMs' presenter can use it, mship-home takes the lease
          echo rig-gpu:x:990:mship >> /etc/group
+         sed -i -E 's/^(input:[^:]*:[^:]*:)(.*)$/\\1mship,\\2/; s/,$//' /etc/group
          chgrp 990 /dev/dri/renderD*; chmod 660 /dev/dri/renderD*; chmod 666 /dev/udmabuf /dev/input/event*; mkdir -p /tmp/home && chown 1000:1000 /tmp/home
          mkdir -p /var/lib/mothership/vms; ls -l /dev/dri",
         built = built.display(),
@@ -67,6 +70,11 @@ fn vm(name: &str) {
 
 fn ask(op: Op) -> Value {
     client::call(op).unwrap_or_else(|e| panic!("mothershipd: {e}"))
+}
+
+/// (the one before may still be stopping)
+fn start(vm: &str) {
+    until("the VM may start", 40.0, || client::call(Op::VmStart { vm: vm.into() }).is_ok());
 }
 
 fn holder() -> String {
@@ -129,6 +137,8 @@ pub fn run(built: &Path) {
         f.send(&[(1, key, 1)]);
         std::thread::sleep(Duration::from_millis(ms));
         f.send(&[(1, key, 0)]);
+        // (two presses in a quarter of a second are one that bounced)
+        std::thread::sleep(Duration::from_millis(400));
     };
 
     let mut sd = Systemd::new();
@@ -146,7 +156,7 @@ pub fn run(built: &Path) {
 
     // a VM is started and shown
     ask(Op::HandoverAssign { item: "display".into(), owner: VM.into() });
-    ask(Op::VmStart { vm: VM.into() });
+    start(VM);
     until("the VM has the panel", 40.0, || lent(PANEL).as_deref() == Some(VM) && frames(VM) > 30);
     until("a picture", 5.0, || eye.now().is_some());
     let red = eye.now().unwrap();
@@ -200,16 +210,17 @@ pub fn run(built: &Path) {
     until("home after a dead presenter", 30.0, || home_there(&eye));
     until("mothershipd knows it", 10.0, || holder() == "host");
     say("the presenter killed: home, and mothershipd knows it");
-    ask(Op::VmStop { vm: VM.into() });
+    // (the client in place of crosvm ends with its presenter)
+    let _ = client::call(Op::VmStop { vm: VM.into() });
     until("it is stopped", 90.0, || !mship_core::vmm::launcher(Path::new("/var/lib/mothership/vms/rig-vm")).is_some());
 
     // another one; stopped while it is shown
     ask(Op::HandoverAssign { item: "display".into(), owner: SECOND_VM.into() });
-    ask(Op::VmStart { vm: SECOND_VM.into() });
+    start(SECOND_VM);
     until("the second VM", 40.0, || eye.now().as_ref() == Some(&red) && frames(SECOND_VM) > 30);
     ask(Op::VmStop { vm: SECOND_VM.into() });
     until("home after the VM's end", 20.0, || home_there(&eye) && holder() == "host");
-    ask(Op::VmStart { vm: SECOND_VM.into() });
+    start(SECOND_VM);
     until("the second VM", 40.0, || eye.now().as_ref() == Some(&red) && frames(SECOND_VM) > 30);
     kill("mship-launch");
     until("home after the launcher's end", 30.0, || home_there(&eye) && holder() == "host");
@@ -237,7 +248,7 @@ pub fn run(built: &Path) {
     say("the power key, with and without mothershipd");
 
     // the timeout: a touch counts, then nobody touches it
-    std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 6}).to_string()).unwrap();
+    std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 6, "sleep": false}).to_string()).unwrap();
     let ui = sd.running["ui"].id();
     until("the home screen reads the touchscreen", 5.0, || nodes(ui) > 0);
     touch.tap(500, 200);

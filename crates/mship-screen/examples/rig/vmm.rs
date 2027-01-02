@@ -25,6 +25,7 @@ pub fn main(args: &[String]) {
         std::process::exit(r.is_err() as i32);
     }
     let (socket, display) = (after("--socket").unwrap(), after("--wayland-sock").unwrap());
+    std::env::set_current_dir(socket.parent().unwrap()).unwrap();
     std::thread::spawn(move || control(&socket));
     while !ADDED.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(20));

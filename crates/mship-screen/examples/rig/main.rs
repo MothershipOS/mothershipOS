@@ -33,6 +33,11 @@ fn main() {
     if a.get(1).is_some_and(|x| x == "borrow") {
         return borrow(&a[2], u32::from_str_radix(&a[3], 16).unwrap(), a.get(4).is_some());
     }
+    // (on a phone: a test picture on its panel, docs/screen.md)
+    if a.get(1).is_some_and(|x| x == "front") {
+        front(&a[2], a.get(3).map(String::as_str));
+        return println!("{:#?}", Client::connect().unwrap().state().unwrap());
+    }
     if a[0].ends_with("/crosvm") {
         return vmm::main(&a[1..]);
     }
@@ -40,6 +45,10 @@ fn main() {
     std::fs::create_dir_all(DIR).unwrap();
     // SAFETY: no thread yet
     unsafe { std::env::set_var("MSHIP_PANEL", PANEL) };
+    // (only the places an image has: for a script)
+    if a.get(1).is_some_and(|x| x == "image") {
+        return stack::image(&PathBuf::from(&a[2]).canonicalize().unwrap());
+    }
     if a.get(1).is_some_and(|x| x == "stack") {
         // (llvmpipe compiles its shaders for the CPU)
         unsafe { std::env::set_var("MSHIP_SCREEN_SLOW", "12") };

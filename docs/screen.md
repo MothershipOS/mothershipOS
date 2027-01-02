@@ -64,6 +64,9 @@ render node, with llvmpipe (`MSHIP_SOFTWARE_GL=1`).
 
   It kills each program in turn, switches, pulls the second display, and compares what is scanned out (its CRCs). Without the last
   argument it leaves the real home screen out. `docs/dev-workflow.md` says what the machine needs.
+- All the programs of a phone together (mothershipd, launcher, presenter, input bridge, home screen; a small client in place of crosvm),
+  after `cargo build` of them: `cargo xtask screen-vm --timeout 500 -- target/debug/examples/rig stack target/debug`.
+- A test picture on a phone's panel, without a home screen: `RIG_OUTPUT=<connector> rig borrow t 2040ff &`, `rig front <connector> t`.
 - Every order of deaths and orders: `cargo test -p mship-screen` (`any_order_of_anything_ends_well`).
 
 ## Needs work
