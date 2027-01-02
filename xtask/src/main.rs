@@ -4,11 +4,13 @@
 //! - `check`: clippy (warnings are errors) and the tests
 //! - `handle-test`: the handle tests and their test VM, for `mship-dev handles` ([`handletest`])
 //! - `abl-dtb`: the nio's ABL-path board DTB ([`abldtb`])
+//! - `screen-vm`: run a program in a QEMU machine with a virtual display ([`screen_vm`])
 
 use anyhow::{Result, bail};
 
 mod abldtb;
 mod handletest;
+mod screen_vm;
 mod util;
 use util::*;
 
@@ -43,9 +45,10 @@ fn main() -> Result<()> {
         "check" => check(),
         "abl-dtb" => abldtb::abl_dtb(&std::env::args().skip(2).collect::<Vec<_>>()).map(|_| ()),
         "handle-test" => handletest::package(),
+        "screen-vm" => screen_vm::screen_vm(&std::env::args().skip(2).collect::<Vec<_>>()),
         "" | "help" => {
             println!(
-                "cargo xtask <task>\n  check        clippy (warnings are errors) and the tests\n  handle-test  the handle tests and their test VM (target/handle-test.tar; mship-dev handles install)\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n\nWhat goes on a phone is built with ./build; one program to try out with cargo build, then mship-dev try."
+                "cargo xtask <task>\n  check        clippy (warnings are errors) and the tests\n  handle-test  the handle tests and their test VM (target/handle-test.tar; mship-dev handles install)\n  abl-dtb [--diagnostic] [--dtbo <img>]  the ABL-path board DTB, checked\n  screen-vm -- <command>  run it in a QEMU machine with a virtual display (vkms)\n\nWhat goes on a phone is built with ./build; one program to try out with cargo build, then mship-dev try."
             );
             Ok(())
         }

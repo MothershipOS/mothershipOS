@@ -9,7 +9,7 @@ never emulated.
 | Tool | Where | What |
 |---|---|---|
 | `./build` | PC or build machine | a phone's complete images: `./build` lists the targets, `./build <target>` builds one, `./build --on <host> <target>` on a build machine ([ports](ports.md#building)) |
-| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `handle-test` (the hardware tests' package), `abl-dtb`; it needs the libraries of `xtask/docker/Dockerfile` |
+| `cargo xtask` | `xtask/` (PC) | `check` (clippy + tests), `handle-test` (the hardware tests' package), `abl-dtb`, [`screen-vm`](#the-screen-programs-on-a-virtual-display); it needs the libraries of `xtask/docker/Dockerfile` |
 | `mship-dev` | `crates/mship-dev` (PC) | `sh`, `push`, `pull`, `install`, `deploy`, `try`, `handles`, `proxy`, `console`, `edl`, `uart`, `backup`; `cargo run --release -p mship-dev -- --help`. It acts on the phone `MSHIP_PORT` names (default nio) and refuses another one |
 | `mship-system` | `crates/mship-system` (phone, root) | `vm-install <repository \| package>`, and the system jobs its units run |
 | `mship` | `crates/mship` (phone) | mothershipd's command line: VMs, hardware handover, screen, power; `mship check`: the self check (JSON, exit code 1 when something blocks) |
@@ -89,6 +89,27 @@ The look is the theme file, and saving it changes the window at once:
   it is in the next build), or a copy of it anywhere. Without `--theme` it is the built-in look
 - on the phone `/var/lib/mothership/config/theme.toml`, only the values that are to differ; it isn't there at first and is kept
   over updates
+
+## The screen programs on a virtual display
+`cargo xtask screen-vm -- <command>` runs a command in a QEMU/KVM machine of its own, so that what takes a display can be
+tried without touching the PC's session or DRM card. It needs `/dev/kvm`; the first run downloads QEMU and the running
+kernel's image from the distribution into `~/.cache/mothership/screen-vm` (nothing is installed; `--fetch` does only that).
+
+```
+cargo build -p <package>
+cargo xtask screen-vm --out /some/folder -- target/debug/<program>
+```
+
+- The guest is the PC's own `/`, read-only, with the PC's kernel and no network. The command runs as root in the
+  repository's folder with `MSHIP_SOFTWARE_GL=1`; its output (both streams as one) and its exit code come back.
+- `/tmp`, `/run`, `/root` and `/var/lib` are empty tmpfs: a file the PC has there isn't seen. `--out <folder>` is writable, at
+  the same path inside (also `$MSHIP_OUT`).
+- The display is vkms, `/dev/dri/card0`: `Virtual-1` (connected) and `Virtual-2` (the external screen, disconnected), each
+  with a CRTC, primary, overlay and cursor plane and a writeback connector; CRCs in `/sys/kernel/debug/dri/0/crtc-*/crc`.
+  `echo 1 > $MSHIP_EXTERNAL_STATUS` plugs the external screen in, `echo 2 >` pulls it (a kernel without vkms in configfs
+  has one screen and no such variable). udev runs; apart from a power button, the input devices are those made through `/dev/uinput`.
+- `--timeout <s>` (180; exit code 124), `--keep-log` keeps the guest's console; it is kept too when the time runs out or
+  the machine dies.
 
 ## VMs
 mothershipOS builds no VM. Each VM repository has its own build; the phone installs it with
