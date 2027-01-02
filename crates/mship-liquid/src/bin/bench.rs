@@ -57,6 +57,8 @@ fn films() -> Vec<(&'static str, Film)> {
                 s
             }),
         ),
+        // each cell another letter in each frame
+        ("terminal", Box::new(|t, px, i, _| sample::terminal(t, px, i))),
     ]
 }
 

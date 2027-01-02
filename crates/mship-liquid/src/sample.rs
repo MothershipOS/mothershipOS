@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::font;
 use crate::geom::{Color, Rect, Vec2, rect, vec2};
-use crate::scene::{Face, Fill, Glass, Image, Ink, Item, Layer, Material, Picture, Scene, Shape, Solid, Text, id};
+use crate::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Grid, Image, Ink, Item, Layer, Material, Picture, Scene, Shape, Solid, Text, id};
 use crate::theme::Theme;
 
 /// A VM's state as far as it shows.
@@ -143,6 +143,27 @@ pub fn sheet(theme: &Theme, mut scene: Scene, open: f32) -> Scene {
     scene
 }
 
+/// A terminal full of text, another one for each `n`.
+pub fn terminal(theme: &Theme, px: (u32, u32), n: usize) -> Scene {
+    let (l, t) = (&theme.layout, &theme.terminal);
+    let size = vec2(l.width_dp, l.width_dp * px.1 as f32 / px.0.max(1) as f32);
+    let scale = px.0 as f32 / l.width_dp;
+    let colors = t.sixteen().map(Color::rgba);
+    let (w, h) = font::cell(Face::Small);
+    let dot = font::dot_px(t.line / h as f32, scale);
+    let (cols, rows) = (px.0 as usize / (w as usize * dot as usize), px.1 as usize / (h as usize * dot as usize));
+    let cells = (0..cols * rows).map(|i| {
+        let k = i.wrapping_mul(7).wrapping_add(n * 13) ^ (i / cols);
+        let flags = [0, 0, 0, Cell::BOLD, Cell::UNDERLINE, 0, Cell::STRIKE, 0][k / 9 % 8];
+        Cell { c: char::from(b'!' + (k % 94) as u8), fg: colors[1 + k / 5 % 15], bg: if k / 11 % 9 == 0 { colors[0] } else { 0 }, flags }
+    });
+    let cells = Arc::new(Cells { cols, cells: cells.collect() });
+    let cursor = Some(Cursor { col: n % cols.max(1), row: rows / 2, wide: false, shape: CursorShape::Block, color: t.cursor, ink: t.background });
+    let back = Item::Solid(Solid { rect: rect(0.0, 0.0, size.x, size.y), radius: 0.0, color: t.background });
+    let grid = Item::Grid(Grid { pos: vec2(0.0, 0.0), face: Face::Small, dot: dot / scale, cells, cursor });
+    Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items: vec![back, grid] }
+}
+
 /// One of each thing the renderer can draw.
 pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     let mut s = home(theme, px, 5, 10.0, "12:34");
@@ -152,5 +173,6 @@ pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
         s.items.insert(0, Item::Glass(Glass { shapes, melt: 10.0, material: m, press: None, fill: None }));
     }
     s.items.push(Item::Solid(Solid { rect: rect(20.0, 20.0, 40.0, 10.0), radius: 5.0, color: m.tint }));
+    s.items.extend(terminal(theme, px, 0).items.pop());
     sheet(theme, s, 1.0 / 16.0)
 }

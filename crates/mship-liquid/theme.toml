@@ -172,3 +172,26 @@ wave_height = 3.5       # the liquid in a pill that starts
 wave_speed = 2.4
 scroll_friction = 2.2   # the list after a flick: more stops sooner
 toast_time = 4.0
+
+[terminal]              # the terminal's page; its 16 colours as programs name them
+background = "#04100bf4"
+text = "#b4ecca"
+cursor = "#7dffb0"
+selection = "#1f6b47"
+line = 13               # how high a line of text is: the nearest the two fonts can do in whole pixels
+black = "#12271d"       # a text that would be hard to read on what is behind it is drawn lighter or darker
+red = "#ff7b6e"
+green = "#4fe08e"
+yellow = "#e8c15a"
+blue = "#6db3ff"
+magenta = "#d69bff"
+cyan = "#4fd8d0"
+white = "#cfe8da"
+bright_black = "#7d9e8d"
+bright_red = "#ffa398"
+bright_green = "#8dffb8"
+bright_yellow = "#ffdf8a"
+bright_blue = "#a0ceff"
+bright_magenta = "#e8c2ff"
+bright_cyan = "#94f5ee"
+bright_white = "#f2fff8"

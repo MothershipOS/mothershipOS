@@ -1,10 +1,13 @@
 //! What the renderer draws, looked at pixel by pixel. Needs a GPU (or MSHIP_SOFTWARE_GL=1); without one each test says so and passes.
 
+use std::sync::Arc;
+
+use mship_liquid::font;
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::offscreen::Offscreen;
 use mship_liquid::render::Again;
 use mship_liquid::sample::{self, Look};
-use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
+use mship_liquid::scene::{Cell, Cells, Cursor, CursorShape, Face, Fill, Glass, Grid, Ink, Item, Layer, Picture, Scene, Shape, Solid, Text};
 use mship_liquid::theme::Theme;
 
 const PX: (u32, u32) = (786, 800);
@@ -12,7 +15,12 @@ const PX: (u32, u32) = (786, 800);
 const SIZE: Vec2 = vec2(393.0, 400.0);
 
 fn gpu(px: (u32, u32)) -> Option<Offscreen> {
-    Offscreen::new(px).map_err(|e| println!("skipped: {e}")).ok()
+    Offscreen::new(px)
+        .map_err(|e| {
+            assert!(!e.starts_with("shader"), "{e}");
+            println!("skipped: {e}")
+        })
+        .ok()
 }
 
 fn scene(items: Vec<Item>) -> Scene {
@@ -356,4 +364,96 @@ fn every_reason_for_another_frame_is_named_and_ends() {
     rest(&mut o, &scene(vec![sign("a", 20.0, 20.0, 22.0)]), &t, &mut now);
     assert!(o.draw(&scene(vec![sign("a", 20.0, 20.0, 40.0)]), &t, now).unwrap());
     assert_eq!(o.renderer.stats().again, [Again::Scaled("a".into())]);
+}
+
+/// Small letters at two px a font pixel, a cell is 12 x 24 px: 6 x 12 dp here.
+fn grid(text: &str, cols: usize, change: impl Fn(usize, &mut Cell)) -> Grid {
+    let cell = |(i, c)| {
+        let mut x = Cell { c, fg: 0xffffffff, bg: 0x000000ff, flags: 0 };
+        change(i, &mut x);
+        x
+    };
+    Grid { pos: vec2(60.0, 60.0), face: Face::Small, dot: 1.0, cells: Arc::new(Cells { cols, cells: text.chars().enumerate().map(cell).collect() }), cursor: None }
+}
+
+/// The cell's picture: '#' bright, '.' dark, '+' anything else, a character a font pixel.
+fn look(v: &[u8], col: usize, row: usize) -> Vec<String> {
+    let p = |x, y| at(v, 60.0 + col as f32 * 6.0 + x as f32 + 0.25, 60.0 + row as f32 * 12.0 + y as f32 + 0.25);
+    let sign = |p: [i32; 3]| if p == [255; 3] { '#' } else if p == [0; 3] { '.' } else { '+' };
+    (0..12).map(|y| (0..6).map(|x| sign(p(x, y))).collect()).collect()
+}
+
+/// A letter that stands half a font pixel further right is seen from its second px on.
+fn letter(c: char) -> Vec<String> {
+    let g = font::glyph(Face::Small, c);
+    let half = font::slot(Face::Small, c, false, None).half;
+    (0..12).map(|y| (0..6u32).map(|x| if if half { x > 0 && g.on(x - 1, y) } else { g.on(x, y) } { '#' } else { '.' }).collect()).collect()
+}
+
+#[test]
+fn a_terminals_cells_are_the_fonts_pixels() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let text = "Ag#~ é│█%j";
+    let g = grid(text, 5, |_, _| ());
+    assert!(!o.draw(&scene(vec![Item::Grid(g.clone())]), &t, 0.0).unwrap(), "a grid asks for another frame");
+    let v = o.pixels();
+    for (i, c) in text.chars().enumerate() {
+        assert_eq!(look(&v, i % 5, i / 5), letter(c), "{c}");
+    }
+    // the same again, moved by a layer and cut by its clip
+    let layer = Layer { clip: Some(rect(0.0, 0.0, 393.0, 66.0)), offset: vec2(6.0, 0.0), ..Default::default() };
+    o.draw(&scene(vec![Item::Push(layer), Item::Grid(g), Item::Pop]), &t, 0.0).unwrap();
+    let v = o.pixels();
+    assert_eq!(look(&v, 1, 0)[..6], letter('A')[..6]);
+    assert!(look(&v, 1, 0)[6..].iter().all(|l| l == "++++++"));
+}
+
+#[test]
+fn colours_lines_and_the_cursor_are_where_they_belong() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let cursor = |col, shape| Some(Cursor { col, row: 0, wide: false, shape, color: Color::hex(0xffffffff), ink: Color::hex(0x000000ff) });
+    let g = grid("    A", 5, |i, c| match i {
+        0 => c.bg = 0xff0000ff,
+        1 => c.flags = Cell::UNDERLINE,
+        2 => c.flags = Cell::STRIKE,
+        3 => c.bg = 0,
+        _ => {}
+    });
+    let mut draw = |cursor| {
+        o.draw(&scene(vec![Item::Grid(Grid { cursor, ..g.clone() })]), &t, 0.0).unwrap();
+        o.pixels()
+    };
+    let v = draw(None);
+    assert_eq!(at(&v, 63.0, 66.0), [255, 0, 0]);
+    let lines = |v: &[u8], col| look(v, col, 0).iter().enumerate().filter(|l| l.1 == "######").map(|l| l.0).collect::<Vec<_>>();
+    assert_eq!((lines(&v, 1), lines(&v, 2)), (vec![10], vec![6]));
+    assert!(look(&v, 3, 0).iter().all(|l| l == "++++++"), "the background isn't seen");
+    // the letter under a block is cut out of it
+    let inverse: Vec<String> = letter('A').iter().map(|l| l.chars().map(|c| if c == '#' { '.' } else { '#' }).collect()).collect();
+    assert_eq!(look(&draw(cursor(4, CursorShape::Block)), 4, 0), inverse);
+    // the edge is one px, half a font pixel: seen at the cell's first px, not in its middle
+    let v = draw(cursor(1, CursorShape::Hollow));
+    assert_eq!([at(&v, 66.0, 65.0), at(&v, 71.9, 65.0), at(&v, 69.0, 60.0), at(&v, 69.0, 71.9), at(&v, 69.0, 65.0)], [[255; 3], [255; 3], [255; 3], [255; 3], [0; 3]]);
+    let v = draw(cursor(1, CursorShape::Beam));
+    assert_eq!([at(&v, 66.0, 65.0), at(&v, 71.9, 65.0)], [[255; 3], [0; 3]]);
+    let v = draw(cursor(0, CursorShape::Underline));
+    assert_eq!([at(&v, 63.0, 71.9), at(&v, 63.0, 60.0)], [[255; 3], [255, 0, 0]]);
+}
+
+#[test]
+fn a_full_terminal_is_one_draw_and_no_new_shader() {
+    let Some(mut o) = gpu((1080, 2160)) else { return };
+    let t = Theme::default();
+    o.renderer.warm_up(&t, (1080, 2160)).unwrap();
+    o.draw(&scene(vec![]), &t, 0.0).unwrap();
+    for n in 0..5 {
+        let mut s = Scene { size: SIZE, ..sample::terminal(&t, (1080, 2160), n) };
+        assert!(!o.draw(&s, &t, n as f64).unwrap());
+        let with = o.renderer.stats().clone();
+        s.items.pop();
+        o.draw(&s, &t, n as f64).unwrap();
+        assert_eq!((with.draws - o.renderer.stats().draws, with.programs), (1, 0), "{with:?}");
+    }
 }

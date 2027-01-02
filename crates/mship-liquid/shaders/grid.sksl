@@ -1,0 +1,60 @@
+// A terminal's cells. Everything is read from two small pictures, so a screen full of changes is one draw.
+uniform shader cells;    // three texels below each other a cell: its glyph and flags, its colour, what is behind it
+uniform shader glyphs;   // font.rs, Sheet: a texel a font pixel
+uniform float3 place;    // its top left, px of the grid per pixel here
+uniform float2 cell;     // px
+uniform float pixel;     // px of a font pixel
+uniform float2 count;    // columns, rows
+uniform float2 line;     // the underline's top, the line through the middle
+uniform float2 thick;    // of these lines; how much wider a bold stroke is where the sheet has none
+uniform float4 cursor;   // column, row, columns wide, shape: 0 none, 1 block, 2 its edge, 3 a beam, 4 a line below
+uniform half4 cursor_color;
+uniform half4 cursor_ink;
+uniform half opacity;
+uniform float3 fade;
+
+float bit(float flags, float b) {
+    return mod(floor(flags / b), 2.0);
+}
+
+half4 main(float2 p) {
+    float2 q = floor((p - place.xy) * place.z);
+    // from a pixel's middle: a GPU's 12 / 12 may be a little less than 1
+    float2 at = floor((q + 0.5) / cell);
+    if (at.x < 0.0 || at.y < 0.0 || at.x >= count.x || at.y >= count.y) {
+        return half4(0.0);
+    }
+    float2 i = q - at * cell;
+    float2 t = float2(at.x + 0.5, at.y * 3.0 + 0.5);
+    float3 what = floor(float3(cells.eval(t).rgb) * 255.0 + 0.5);
+    half4 ink = cells.eval(t + float2(0.0, 1.0));
+    half4 back = cells.eval(t + float2(0.0, 2.0));
+    float n = what.x + what.y * 256.0;
+    float2 from = float2(mod(n, 64.0), floor(n / 64.0)) * (cell / pixel) + 0.5;
+    // half a font pixel further right, in whole px
+    float2 g = float2(i.x - bit(what.z, 8.0) * floor(pixel * 0.5), i.y);
+    half a = g.x >= 0.0 ? glyphs.eval(from + floor((g + 0.5) / pixel)).a : 0.0;
+    g.x -= thick.y;
+    if (bit(what.z, 1.0) > 0.5 && g.x >= 0.0) {
+        a = max(a, glyphs.eval(from + floor((g + 0.5) / pixel)).a);
+    }
+    if (bit(what.z, 2.0) > 0.5 && i.y >= line.x && i.y < line.x + thick.x) {
+        a = 1.0;
+    }
+    if (bit(what.z, 4.0) > 0.5 && i.y >= line.y && i.y < line.y + thick.x) {
+        a = 1.0;
+    }
+    float2 c = float2(q.x - cursor.x * cell.x, i.y);
+    if (cursor.w > 0.5 && at.y == cursor.y && c.x >= 0.0 && c.x < cursor.z * cell.x) {
+        float2 far = float2(cursor.z * cell.x, cell.y) - c;
+        bool rim = min(min(c.x, c.y), min(far.x, far.y) - 1.0) < thick.x;
+        if (cursor.w < 1.5) {
+            back = cursor_color;
+            ink = cursor_ink;
+        } else if (cursor.w < 2.5 ? rim : cursor.w < 3.5 ? c.x < thick.x : far.y <= thick.x) {
+            a = 1.0;
+            ink = cursor_color;
+        }
+    }
+    return mix(back, ink, a) * opacity * edge(p.y, fade);
+}

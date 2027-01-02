@@ -98,6 +98,10 @@ impl Color {
             a: (rgba & 255) as f32 / 255.0,
         }
     }
+    /// As [`Color::hex`] takes it.
+    pub fn rgba(self) -> u32 {
+        [self.r, self.g, self.b, self.a].iter().fold(0, |h, v| h << 8 | (v.clamp(0.0, 1.0) * 255.0).round() as u32)
+    }
     pub fn alpha(self, a: f32) -> Color {
         Color { a: self.a * a, ..self }
     }

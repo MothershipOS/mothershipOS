@@ -23,6 +23,7 @@ pub enum Item {
     Text(Text),
     Picture(Picture),
     Solid(Solid),
+    Grid(Grid),
     /// what follows, until [`Item::Pop`], is clipped, moved and faded as one
     Push(Layer),
     Pop,
@@ -174,6 +175,79 @@ pub struct Solid {
     pub rect: Rect,
     pub radius: f32,
     pub color: Color,
+}
+
+/// A terminal's cells: the bitmap font as it is, pixel by pixel, at once: nothing flows or glows. One draw, however much changes.
+#[derive(Debug, Clone)]
+pub struct Grid {
+    /// top left of the first cell
+    pub pos: Vec2,
+    /// [`Face::Small`] or [`Face::Regular`]; bold is a cell's own
+    pub face: Face,
+    /// one font pixel (dp); the renderer rounds it to whole device pixels ([`crate::font::dot_px`])
+    pub dot: f32,
+    pub cells: Arc<Cells>,
+    pub cursor: Option<Cursor>,
+}
+
+impl PartialEq for Grid {
+    fn eq(&self, o: &Grid) -> bool {
+        (self.pos, self.face, self.dot, self.cursor) == (o.pos, o.face, o.dot, o.cursor) && (Arc::ptr_eq(&self.cells, &o.cells) || self.cells == o.cells)
+    }
+}
+
+/// Row after row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cells {
+    pub cols: usize,
+    pub cells: Vec<Cell>,
+}
+
+impl Cells {
+    pub fn rows(&self) -> usize {
+        self.cells.len().checked_div(self.cols).unwrap_or(0)
+    }
+}
+
+/// Colours as 0xrrggbbaa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cell {
+    pub c: char,
+    pub fg: u32,
+    /// alpha 0: what is behind the grid
+    pub bg: u32,
+    /// of [`Cell::BOLD`] and the others
+    pub flags: u8,
+}
+
+impl Cell {
+    pub const BOLD: u8 = 1;
+    pub const UNDERLINE: u8 = 2;
+    pub const STRIKE: u8 = 4;
+    /// a letter two cells wide: its left half, and the cell after it
+    pub const WIDE: u8 = 8;
+    pub const WIDE_END: u8 = 16;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cursor {
+    pub col: usize,
+    pub row: usize,
+    /// on a letter two cells wide
+    pub wide: bool,
+    pub shape: CursorShape,
+    pub color: Color,
+    /// the letter in a [`CursorShape::Block`]
+    pub ink: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    /// only its edge: the keys go elsewhere
+    Hollow,
+    Beam,
+    Underline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

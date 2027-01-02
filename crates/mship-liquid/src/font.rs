@@ -38,6 +38,87 @@ pub fn glyph(face: Face, c: char) -> Glyph<'static> {
     Glyph { w, h, rows }
 }
 
+/// How many glyphs a [`Sheet`] has in a row.
+pub const SHEET_COLS: usize = 64;
+
+/// A face's letters side by side, a byte a font pixel (0 or 255): what a terminal's cells are drawn from. Regular has the bold ones too.
+pub struct Sheet {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>,
+}
+
+/// The letters' places in a [`Sheet`]: those of the font, then these.
+enum Extra {
+    Box,
+    WideLeft,
+    WideRight,
+}
+const EXTRAS: usize = 3;
+
+fn bold_of(face: Face) -> Option<Face> {
+    (face != Face::Small).then_some(Face::Bold)
+}
+
+pub fn sheet(face: Face) -> Sheet {
+    let (w, h) = cell(face);
+    let missing = glyph(face, '\u{fffe}').rows;
+    // a box over two cells: its left edge with the lines to the right border, and the other way round
+    let edge = |right: bool| -> Vec<u32> {
+        let all = (1u32 << w) - 1;
+        let (side, line) = if right { (2, all & !1) } else { (1 << (w - 2), all >> 1) };
+        let ink: Vec<usize> = (0..h as usize).filter(|y| missing[*y] != 0).collect();
+        let (top, bottom) = (ink[0], ink[ink.len() - 1]);
+        (0..h as usize).map(|y| if y == top || y == bottom { line } else if (top..bottom).contains(&y) { side } else { 0 }).collect()
+    };
+    let mut rows: Vec<u32> = font(face).rows.clone();
+    rows.extend(missing.iter().copied().chain(edge(false)).chain(edge(true)));
+    rows.extend(bold_of(face).iter().flat_map(|b| &font(*b).rows));
+    let n = rows.len() / h as usize;
+    let (sw, sh) = (SHEET_COLS * w as usize, n.div_ceil(SHEET_COLS) * h as usize);
+    let mut px = vec![0; sw * sh];
+    for (i, bits) in rows.iter().enumerate() {
+        let (g, y) = (i / h as usize, i % h as usize);
+        let at = (g / SHEET_COLS * h as usize + y) * sw + g % SHEET_COLS * w as usize;
+        (0..w as usize).filter(|x| bits >> (w as usize - 1 - x) & 1 == 1).for_each(|x| px[at + x] = 255);
+    }
+    Sheet { w: sw, h: sh, px }
+}
+
+/// A cell's letter in the [`Sheet`].
+pub struct Slot {
+    pub n: u16,
+    /// the sheet has it bold
+    pub bold: bool,
+    /// it stands in the middle of its cell half a font pixel further right
+    pub half: bool,
+}
+
+/// `wide`: the left (false) or the right half of a letter two cells wide.
+pub fn slot(face: Face, c: char, bold: bool, wide: Option<bool>) -> Slot {
+    let f = font(face);
+    let n = f.codes.len();
+    if let Some(right) = wide {
+        return Slot { n: (n + if right { Extra::WideRight } else { Extra::WideLeft } as usize) as u16, bold: false, half: false };
+    }
+    let h = f.h;
+    let half = |f: &Font, i: usize| {
+        // lines and blocks meet those of the next cell
+        let joins = ('\u{2500}'..='\u{259f}').contains(&c);
+        let all = f.rows[i * h..][..h].iter().fold(0, |a, r| a | r);
+        !joins && all != 0 && all.trailing_zeros() == all.leading_zeros() + cell(face).0 - 32 + 1
+    };
+    let find = |f: &Font, c: char| f.codes.binary_search(&c).ok().or_else(|| f.codes.binary_search(&plain(c)?).ok());
+    if bold
+        && let Some(b) = bold_of(face).map(font)
+        && let Some(i) = find(b, c)
+    {
+        return Slot { n: (n + EXTRAS + i) as u16, bold: true, half: half(b, i) };
+    }
+    let i = find(f, c);
+    Slot { n: i.unwrap_or(n + Extra::Box as usize) as u16, bold: false, half: i.is_some_and(|i| half(f, i)) }
+}
+
 const BOX_SMALL: [u32; 12] = [0, 0, 0x1e, 0x12, 0x12, 0x12, 0x12, 0x12, 0x12, 0x1e, 0, 0];
 const BOX: [u32; 16] = [0, 0, 0, 0x7e, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x7e, 0, 0, 0];
 
@@ -376,6 +457,34 @@ mod tests {
                 assert!(font(face).rows(c).is_some(), "{face:?} {c}");
             }
             assert_ne!(art(face, 'š'), art(face, 's'));
+        }
+    }
+
+    #[test]
+    fn a_cells_letter_is_found_in_the_sheet_and_stands_in_the_middle() {
+        for face in [Face::Small, Face::Regular] {
+            let (w, h) = cell(face);
+            let s = sheet(face);
+            let ink = |n: u16| -> Vec<u32> {
+                let (x0, y0) = (n as usize % SHEET_COLS * w as usize, n as usize / SHEET_COLS * h as usize);
+                (0..h as usize).map(|y| (0..w as usize).fold(0, |r, x| r << 1 | (s.px[(y0 + y) * s.w + x0 + x] != 0) as u32)).collect()
+            };
+            for c in ('!'..='~').chain("éŽ█│".chars()) {
+                let p = slot(face, c, false, None);
+                assert_eq!(ink(p.n), glyph(face, c).rows, "{face:?} {c}");
+                // half pixels at its left and right
+                let (left, wide) = super::ink(glyph(face, c)).unwrap();
+                let (left, right) = (left * 2 + p.half as i32, (w as i32 - left - wide) * 2 - p.half as i32);
+                assert!(!c.is_ascii_alphanumeric() || (left - right).abs() <= 2, "{face:?} {c}: {left} {right}");
+                let b = slot(face, c, true, None);
+                assert_eq!((b.bold, ink(b.n)), if face == Face::Small { (false, glyph(face, c).rows.to_vec()) } else { (true, glyph(Face::Bold, c).rows.to_vec()) });
+            }
+            assert!(!slot(face, '│', false, None).half);
+            // a letter it lacks is a box, over both cells of a wide one
+            assert_eq!(ink(slot(face, '\u{4e00}', false, None).n), glyph(face, '\u{4e00}').rows);
+            let (left, right) = (ink(slot(face, '\u{4e00}', false, Some(false)).n), ink(slot(face, '\u{4e00}', false, Some(true)).n));
+            let top = left.iter().position(|r| *r != 0).unwrap();
+            assert!(left[top] & 1 == 1 && right[top] >> (w - 1) == 1 && left[top + 1].count_ones() == 1 && right[top + 1].count_ones() == 1);
         }
     }
 

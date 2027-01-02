@@ -64,6 +64,7 @@ pub struct Shaders {
     pub solid: Fx,
     pub surface: Fx,
     pub ink: Fx,
+    pub grid: Fx,
     pub drops: MeshSpecification,
 }
 
@@ -95,6 +96,7 @@ impl Shaders {
             solid: Fx::new("solid", &format!("{fade}{}", include_str!("../../shaders/solid.sksl")))?,
             surface: Fx::new("surface", include_str!("../../shaders/surface.sksl"))?,
             ink: Fx::new("ink", &format!("{fade}{}", include_str!("../../shaders/ink.sksl")))?,
+            grid: Fx::new("grid", &format!("{fade}{}", include_str!("../../shaders/grid.sksl")))?,
             drops,
         })
     }

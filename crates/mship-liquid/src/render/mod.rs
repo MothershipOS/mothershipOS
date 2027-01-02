@@ -6,6 +6,7 @@
 
 mod fx;
 mod gl;
+mod grid;
 mod picture;
 mod steps;
 mod text;
@@ -19,7 +20,7 @@ use skia_safe::{AlphaType, BlendMode, Canvas, Color4f, ColorType, Image, ImageIn
 
 use crate::font;
 use crate::geom::{Color, Rect, Vec2, rect, vec2};
-use crate::scene::{Glass, Item, MAX_SHAPES, Material, Scene};
+use crate::scene::{Glass, Grid, Item, MAX_SHAPES, Material, Scene};
 use crate::theme::Theme;
 use fx::{SHAPES, Shaders, Uniforms};
 use gl::Gl;
@@ -175,6 +176,7 @@ pub struct Renderer {
     // Skia's objects first, its context last
     shaders: Shaders,
     lines: text::Lines,
+    grids: grid::Grids,
     pictures: picture::Pictures,
     back: Option<(Theme, (u32, u32), Steps)>,
     pages: Vec<Page>,
@@ -220,6 +222,7 @@ impl Renderer {
         Ok(Renderer {
             shaders,
             lines: Default::default(),
+            grids: Default::default(),
             pictures: Default::default(),
             back: None,
             pages: vec![],
@@ -255,6 +258,7 @@ impl Renderer {
         self.back = None;
         self.pages.clear();
         self.lines = Default::default();
+        self.grids = Default::default();
         self.pictures = Default::default();
         Ok(())
     }
@@ -318,6 +322,12 @@ impl Renderer {
         }
         let mut again = self.lines.prepare(&mut self.gpu, &self.shaders, theme, &keys, now, self.frame)?;
 
+        for p in &placed {
+            if let Item::Grid(g) = p.item {
+                self.grids.prepare(&mut self.gpu, g, self.frame)?;
+            }
+        }
+
         // pages that lie under something, the lowest first
         let backdrops: Vec<(usize, f32, Color)> = (scene.items.iter().enumerate())
             .filter_map(|(i, x)| if let Item::Backdrop { blur, dim } = x { Some((i, blur.clamp(0.0, 1.0), *dim)) } else { None })
@@ -339,7 +349,7 @@ impl Renderer {
         }
         let Some((_, _, mut surface)) = self.screen.take() else { return Err("no screen".into()) };
         let sh = &self.shaders;
-        let (lines, pictures, frame) = (&self.lines, &mut self.pictures, self.frame);
+        let (lines, grids, pictures, frame) = (&self.lines, &self.grids, &mut self.pictures, self.frame);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         // what is under a page that hides it isn't drawn
         let first = backdrops.iter().rposition(|b| b.1 >= PAGE_GONE).map_or(0, |i| i + 1);
@@ -349,7 +359,7 @@ impl Renderer {
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
             let all = skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32);
             c.clear(Color4f::new(0.0, 0.0, 0.0, 1.0));
-            let look = Look { sh, theme, scale, steps: &steps, parallax, tilt: scene.tilt, backdrops: &backdrops };
+            let look = Look { sh, theme, grids, scale, steps: &steps, parallax, tilt: scene.tilt, backdrops: &backdrops };
             for depth in first..=backdrops.len() {
                 if depth == 0 {
                     look.sharp(c, 0, all, 1.0, Color::hex(0))?;
@@ -386,14 +396,14 @@ impl Renderer {
         let k = 1.0 / PAGE_DIV as f32;
         let mut later = vec![];
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth <= d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
-        let (sh, lines) = (&self.shaders, &self.lines);
+        let (sh, lines, grids) = (&self.shaders, &self.lines, &self.grids);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         let scale = px.0 as f32 / scene.size.x;
         let first = backdrops[..d].iter().rposition(|b| b.1 >= PAGE_GONE).map_or(0, |i| i + 1);
         let sharp = self.gpu.pass("page", (small.0 as i32, small.1 as i32), self.gpu.plain, |c| {
             c.scale((k, k));
             let all = skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32);
-            let look = Look { sh, theme, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, backdrops };
+            let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, backdrops };
             for depth in first..=d {
                 if depth == 0 {
                     look.sharp(c, 0, all, 1.0, Color::hex(0))?;
@@ -528,9 +538,20 @@ fn bounds(p: &Placed) -> Option<Rect> {
             (!t.text.is_empty()).then(|| p.rect(rect(t.pos.x, t.pos.y, size.x, size.y)).grown(t.dot * p.scale * 8.0))
         }
         Item::Picture(i) => (i.rect.w > 0.0 && i.rect.h > 0.0 && i.opacity > 0.0).then(|| p.rect(i.rect)),
+        Item::Grid(g) => {
+            let (w, h) = grid_cell(g, p.scale);
+            (!g.cells.cells.is_empty()).then(|| p.rect(rect(g.pos.x, g.pos.y, g.cells.cols as f32 * w, g.cells.rows() as f32 * h)))
+        }
         Item::Solid(s) => (s.rect.w > 0.0 && s.rect.h > 0.0 && s.color.a > 0.0).then(|| p.rect(s.rect)),
         _ => None,
     }
+}
+
+/// A cell's size in dp at `scale` px a dp.
+fn grid_cell(g: &Grid, scale: f32) -> (f32, f32) {
+    let (w, h) = font::cell(g.face);
+    let d = font::dot_px(g.dot, scale) / scale;
+    (w as f32 * d, h as f32 * d)
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -542,6 +563,7 @@ fn union(a: Rect, b: Rect) -> Rect {
 struct Look<'a> {
     sh: &'a Shaders,
     theme: &'a Theme,
+    grids: &'a grid::Grids,
     scale: f32,
     /// the background's, then the pages'
     steps: &'a [&'a Steps],
@@ -626,6 +648,18 @@ impl Look<'_> {
                 u.premul(i.tint.unwrap_or(Color::hex(0))).put(&[i.tint.is_some() as u8 as f32]).put(&p.fade);
                 let tex = image.to_shader((TileMode::Decal, TileMode::Decal), linear(), None).ok_or("picture: no shader")?;
                 fill(c, r.grown(1.0), p.clip, self.sh.picture.shader(&u, &[tex.into()])?);
+                Ok(())
+            }
+            Item::Grid(g) => {
+                let k = p.scale / self.scale;
+                let at = p.point(g.pos);
+                let at = if (k - 1.0).abs() < 1e-3 { vec2(at.x.round(), at.y.round()) } else { at };
+                let dot = font::dot_px(g.dot, self.scale);
+                let (w, h) = font::cell(g.face);
+                let r = rect(at.x, at.y, g.cells.cols as f32 * w as f32 * dot * k, g.cells.rows() as f32 * h as f32 * dot * k);
+                if let Some(s) = self.grids.shader(&self.sh.grid, g, at, k, dot, p.opacity, &p.fade)? {
+                    fill(c, r, p.clip, s);
+                }
                 Ok(())
             }
             Item::Text(t) => {
