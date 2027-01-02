@@ -433,7 +433,9 @@ impl Performance {
                 gpu.push(mhz(r.gpu_hz / 1000));
             }
         }
-        y += Self::metric(cx, out, at_y(y), "gpu", "GPU", &percent(self.gpu_load), &gpu.join(" · "), (&self.gpu, 100.0), |_, _| 0.0);
+        // its load is mothershipd's to say
+        let load = if cx.model.connected { percent(self.gpu_load) } else { "–".into() };
+        y += Self::metric(cx, out, at_y(y), "gpu", "GPU", &load, &gpu.join(" · "), (&self.gpu, 100.0), |_, _| 0.0);
 
         if let Some(p) = r.and_then(|r| r.power) {
             let sub = if p.charging { "into the battery: charging" } else { "from the battery" };
@@ -816,7 +818,7 @@ impl Votes {
         }
         let g = &p.guard;
         let limit = g.limit.map_or("none".into(), |l| format!("{l:.0} °C"));
-        let hottest = format!("{:.0} °C", g.hottest);
+        let hottest = if g.hottest > 0.0 { format!("{:.0} °C", g.hottest) } else { "–".into() };
         let floors = pairs(&p.floors);
         let floors = if floors.is_empty() { "nothing".into() } else { floors };
         let guard = [line("Limit", &limit), line("Hottest", &hottest), line("Holding back", if g.throttled { "yes" } else { "no" })];

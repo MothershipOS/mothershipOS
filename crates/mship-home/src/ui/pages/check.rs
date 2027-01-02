@@ -171,8 +171,10 @@ impl Check {
         };
         card(cx, out, at, |out, at| {
             out.symbol(symbol, rect(at.x + 2.0, at.y + 14.0, 34.0, 34.0), color, 1.0);
-            let ls = layout::lines(&cx.m, &title, vec2(at.x + 48.0, at.y + 12.0), Face::Bold, t.text.name_dot, at.w - 50.0, 3);
+            let mut ls = layout::lines(&cx.m, &title, vec2(at.x + 48.0, at.y + 12.0), Face::Bold, t.text.name_dot, at.w - 50.0, 3);
             let tall: f32 = ls.iter().map(|l| l.size.y).sum();
+            // one line sits beside the middle of the symbol
+            ls.iter_mut().for_each(|l| l.pos.y += ((38.0 - tall) / 2.0).max(0.0));
             out.lines("check-title", "", &ls, cx.ink(color));
             let y = at.y + 12.0 + tall.max(38.0) + 8.0;
             let h = para(cx, out, rect(at.x + 2.0, y, at.w - 4.0, 0.0), "check-rest", &rest, t.text.dim, 3);
