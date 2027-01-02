@@ -12,6 +12,7 @@
 //! - `errors`: every change is refused
 //! - `many`: 60 networks, 30 Bluetooth devices, 40 VMs in the store
 
+mod bt;
 mod wifi;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +80,7 @@ enum Do {
     /// a request that had to wait (scene `slow`)
     Handle(Ticket, Op),
     Wifi(wifi::Later),
+    Bt(bt::Later),
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +146,7 @@ pub struct Sim {
     /// topic `cpu` is read only for who asks
     subscribed: BTreeSet<Topic>,
     wifi: wifi::Wifi,
+    bt: bt::Bt,
     now: f64,
     connected: bool,
     seen: bool,
@@ -214,6 +217,7 @@ impl Sim {
             slow: scene == "slow",
             subscribed: BTreeSet::new(),
             wifi: wifi::Wifi::new(scene == "offline", scene == "many"),
+            bt: bt::Bt::new(scene == "bare", scene == "many"),
             now: 0.0,
             connected: false,
             seen: true,
@@ -267,6 +271,11 @@ impl Sim {
     fn live(&mut self, id: &str) -> Result<&mut Vm, String> {
         let v = self.vm(id)?;
         if v.running { Ok(v) } else { Err(format!("{id} is not running")) }
+    }
+
+    /// A VM holds this group now.
+    fn lent(&self, _group: &str) -> bool {
+        false
     }
 
     fn release(&mut self, id: &str) {
@@ -324,6 +333,7 @@ impl Sim {
             Do::Script(Script::Charger(on)) => (self.battery, self.battery_since, self.charging) = (self.percent(t), t, on),
             Do::Handle(ticket, op) => self.handle(ticket, op),
             Do::Wifi(what) => self.wifi_later(what),
+            Do::Bt(what) => self.bt_later(what),
         }
     }
 
@@ -441,6 +451,17 @@ impl Sim {
             | Op::WifiForget { .. }
             | Op::WifiRadio { .. }
             | Op::OwnerSet { .. }) => match self.wifi_op(t, op) {
+                Some(r) => r,
+                None => return,
+            },
+            op @ (Op::BtStatus
+            | Op::BtPower { .. }
+            | Op::BtDiscoverable { .. }
+            | Op::BtScan
+            | Op::BtPair { .. }
+            | Op::BtConnect { .. }
+            | Op::BtDisconnect { .. }
+            | Op::BtRemove { .. }) => match self.bt_op(t, op) {
                 Some(r) => r,
                 None => return,
             },
@@ -856,7 +877,7 @@ pub(super) mod tests {
             assert!(ask(&mut s, 1.0, op.clone()).unwrap().is_ok(), "{op:?}");
         }
         assert_eq!(vm(&s, "sailfish").unwrap().memory_mb, Some(2048));
-        assert!(ask(&mut s, 1.0, Op::BtScan).unwrap().is_err());
+        assert!(ask(&mut s, 1.0, Op::CheckRun).unwrap().is_err());
         assert!(ask(&mut s, 1.0, Op::VmSize { vm: "nobody".into() }).unwrap().is_err());
 
         let t = s.request(Op::VmRepair { vm: id() });
