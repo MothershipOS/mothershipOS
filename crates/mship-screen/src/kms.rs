@@ -260,6 +260,16 @@ impl Kms {
         r
     }
 
+    /// The same for a buffer that was made with this lease's own descriptor: (handle, offset, stride) of each plane.
+    pub fn add_own(&self, size: (u32, u32), format: DrmFourcc, modifier: u64, planes: &[(u32, u32, u32)]) -> io::Result<framebuffer::Handle> {
+        let mut spec = Spec { size, format, modifier: DrmModifier::from(modifier), handles: [None; 4], pitches: [0; 4], offsets: [0; 4] };
+        for (i, (h, offset, stride)) in planes.iter().enumerate().take(4) {
+            (spec.handles[i], spec.offsets[i], spec.pitches[i]) = (drm::control::from_u32(*h), *offset, *stride);
+        }
+        let known = spec.modifier != DrmModifier::Invalid;
+        self.card.add_planar_framebuffer(&spec, if known { drm::control::FbCmd2Flags::MODIFIERS } else { drm::control::FbCmd2Flags::empty() })
+    }
+
     /// Copy a CPU frame (XRGB/ARGB rows) into the next dumb buffer; its framebuffer.
     pub fn copy(&mut self, data: &[u8], w: u32, h: u32, stride: usize) -> Option<framebuffer::Handle> {
         let (mw, mh) = self.size();

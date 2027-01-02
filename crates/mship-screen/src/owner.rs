@@ -70,6 +70,12 @@ pub const NOTE: &str = "THE HOME SCREEN DOES NOT START\n\n\
     FROM A COMPUTER ON THE USB CABLE:\nTELNET OR SSH TO THE PHONE, THEN\nJOURNALCTL -U MSHIP-HOME\n\n\
     RUNNING VMS GO ON RUNNING";
 
+/// A test machine without a GPU takes so many times longer for its shaders (MSHIP_SCREEN_SLOW).
+fn slow() -> f64 {
+    static N: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("MSHIP_SCREEN_SLOW").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Loan {
     who: String,
@@ -486,7 +492,7 @@ impl Display {
             _ if !self.connected => None,
             Some(l) if l.conn.is_none() => Some(self.since + COME),
             // only the home screen can be started again like that; a guest may take minutes to its first picture
-            Some(_) => (ui && self.on && !self.shown).then_some(self.since + if self.known { SHOW } else { FIRST }),
+            Some(_) => (ui && self.on && !self.shown).then_some(self.since + if self.known { SHOW } else { FIRST } * slow()),
             // systemd starts the home screen again, however long it takes; the note comes once
             None if ui => (self.on && !self.note && self.fails < FAILS).then_some(self.since + ABSENT),
             None => self.panel.then_some(self.since + COME),

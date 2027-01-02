@@ -3,7 +3,7 @@
 //! - the socket /run/mothership/screen.sock for root and the session's user
 //! - what it knows is in /run/mothership/screen.json, and the card's descriptor with systemd: a new process finds the leases as
 //!   they were, and no picture goes
-//! - MSHIP_SCREEN_SOCKET, MSHIP_SCREEN_STATE, MSHIP_PANEL: for a test in a virtual machine
+//! - MSHIP_SCREEN_SOCKET, MSHIP_SCREEN_STATE, MSHIP_PANEL, MSHIP_SCREEN_SLOW: for a test in a virtual machine
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
