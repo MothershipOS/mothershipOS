@@ -44,58 +44,58 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Performance
 
-- [ ] "CPU mode" row `Cool / Balanced / Performance, clocks per core cluster` opens CPU & performance | - | system.rs:162 |
-- [ ] Says: updated every 2 s, graphs show the last 2 minutes, each VM's use is on its page | - | system.rs:170 | 60 samples (ui.rs:113); sampled only while page is open and shell seen
-- [ ] CPU total `N %` with graph 0..100 | - (`/proc/stat`: busy = total - idle - iowait) | system.rs:18,224 | `…` until the second sample
-- [ ] Each cluster's clock `A55 1.80 GHz · A77 … · prime …` | - (`cpuN/cpufreq/scaling_cur_freq`, first CPU of the cluster) | system.rs:222 | `prime`: 3+ clusters, the last one, at most 2 CPUs
-- [ ] Load bar and number per core, grouped by cluster (name under its first core) | - | system.rs:141,226 | no `%` sign on the numbers
-- [ ] Memory `X.X of Y.Y GB`, `available A GB · swap s of S GB`, graph | - (`/proc/meminfo`; used = MemTotal - MemAvailable; GB = kB/1048576) | system.rs:231 | graph top = total
-- [ ] `GPU (Adreno NNN)` load `N %`, clock `F MHz`, graph 0..100 | `resources` `gpu_ns`, `t`: delta/dt, capped 100; clock from `/sys/class/devfreq/*.gpu/cur_freq` | system.rs:188 | name falls back to `GPU`; needs two answers; errors silent
-- [ ] Battery power `N.N W`, `charging` / `from the battery`, graph (own scale) | - (`power_supply` Battery `power_now` µW absolute, `current_now` > 0 = charging) | system.rs:237 | no battery: 0.0 W
-- [ ] Temperatures `CPU n °C · GPU n °C · video n °C · battery n °C` | - (thermal zones, highest per type prefix, only -40..150 °C) | system.rs:87,241 | missing kinds left out
-- [ ] Network (Wi-Fi + USB): total rate, `↓ rx · ↑ tx`, graph | - (`/proc/net/dev`: the Wi-Fi interface and `usb0`) | system.rs:45,244 | units B/s, KB/s, MB/s, GB/s in 1000s; one decimal, none for B/s (ui.rs:199)
-- [ ] Storage: total rate, `read r · write w`, graph | - (`/proc/diskstats`, whole `sdX` disks, sectors x 512) | system.rs:60,246 |
-- [ ] "Video decoder (Venus)" `core clock N MHz` | `resources` `venus_hz` / 1e6 | system.rs:192 | `…` while 0. BUG: keeps the last clock when it returns to 0; shown on phones without Venus
-- [ ] Top 6 processes, "% of one core": name, `N % · pid P`, busiest first | - (`/proc/<pid>/stat` utime+stime / CLK_TCK / dt) | system.rs:180,249 |
+- [x] "CPU mode" row `Cool / Balanced / Performance, clocks per core cluster` opens CPU & performance | - | system.rs:162 | new: ui/pages/performance.rs, the mode is chosen on the page itself
+- [x] Says: updated every 2 s, graphs show the last 2 minutes, each VM's use is on its page | - | system.rs:170 | 60 samples (ui.rs:113); sampled only while page is open and shell seen; new: ui/pages/performance.rs
+- [x] CPU total `N %` with graph 0..100 | - (`/proc/stat`: busy = total - idle - iowait) | system.rs:18,224 | `…` until the second sample; new: ui/pages/performance.rs
+- [x] Each cluster's clock `A55 1.80 GHz · A77 … · prime …` | - (`cpuN/cpufreq/scaling_cur_freq`, first CPU of the cluster) | system.rs:222 | `prime`: 3+ clusters, the last one, at most 2 CPUs; new: ui/pages/performance.rs
+- [x] Load bar and number per core, grouped by cluster (name under its first core) | - | system.rs:141,226 | no `%` sign on the numbers; new: ui/pages/performance.rs, the name is centred under its cluster
+- [x] Memory `X.X of Y.Y GB`, `available A GB · swap s of S GB`, graph | - (`/proc/meminfo`; used = MemTotal - MemAvailable; GB = kB/1048576) | system.rs:231 | graph top = total; new: ui/pages/performance.rs
+- [x] `GPU (Adreno NNN)` load `N %`, clock `F MHz`, graph 0..100 | `resources` `gpu_ns`, `t`: delta/dt, capped 100; clock from `/sys/class/devfreq/*.gpu/cur_freq` | system.rs:188 | name falls back to `GPU`; needs two answers; errors silent; new: ui/pages/performance.rs
+- [x] Battery power `N.N W`, `charging` / `from the battery`, graph (own scale) | - (`power_supply` Battery `power_now` µW absolute, `current_now` > 0 = charging) | system.rs:237 | no battery: 0.0 W; new: ui/pages/performance.rs; no battery: no card
+- [x] Temperatures `CPU n °C · GPU n °C · video n °C · battery n °C` | - (thermal zones, highest per type prefix, only -40..150 °C) | system.rs:87,241 | missing kinds left out; new: ui/pages/performance.rs, a row each
+- [x] Network (Wi-Fi + USB): total rate, `↓ rx · ↑ tx`, graph | - (`/proc/net/dev`: the Wi-Fi interface and `usb0`) | system.rs:45,244 | units B/s, KB/s, MB/s, GB/s in 1000s; one decimal, none for B/s (ui.rs:199); new: ui/pages/performance.rs
+- [x] Storage: total rate, `read r · write w`, graph | - (`/proc/diskstats`, whole `sdX` disks, sectors x 512) | system.rs:60,246 | new: ui/pages/performance.rs
+- [x] "Video decoder (Venus)" `core clock N MHz` | `resources` `venus_hz` / 1e6 | system.rs:192 | `…` while 0. BUG: keeps the last clock when it returns to 0; shown on phones without Venus; new: ui/pages/performance.rs, `idle` at 0, no row without a decoder
+- [x] Top 6 processes, "% of one core": name, `N % · pid P`, busiest first | - (`/proc/<pid>/stat` utime+stime / CLK_TCK / dt) | system.rs:180,249 | new: ui/pages/performance.rs
 
 ## CPU & performance (from Performance)
 
-- [ ] Mode: Cool, Balanced, Performance, Custom | `cpu.profile name="cool"/"balanced"/"performance"` | settings.rs:523,559 | choosing Custom sends nothing. BUG: it then shows Custom until the next update
-- [ ] Text for the mode: Cool "Coolest and longest battery: lower clocks, ramps up only under heavy load and drops back quickly; slows down further above 70 °C." Balanced "Scales with the load, prime core a little below its top clock; slows down above 80 °C." Performance "Every core at full clock all the time. Runs hot: only the kernel slows it down, at 90 °C." Custom "Set per cluster below; no temperature limit." | `CpuStatus.profile` | settings.rs:450 | BUG: "no temperature limit" is wrong, `cpu.set` keeps the former mode's limit
-- [ ] ` Throttling now: N °C.` after that text | `.throttled`, `.hottest` | settings.rs:482 |
-- [ ] A group per cluster: `Efficiency cores (A55 ×4)`, `Performance cores (A77 ×3)`, `Prime core (A77)`, `Cores (..)` | - (`mship_core::device::clusters`, `cluster_label`) | settings.rs:530 | slowest first; none: only mode and temperatures
-- [ ] Current frequency `X  (hardware min – max)` | `policies[].cur, hw_min, hw_max` kHz | settings.rs:488 | >= 1000000 kHz `%.2f GHz`, else whole MHz (ui.rs:195)
-- [ ] Governor of a cluster, from those it has | `cpu.set policy="policyN" governor=<g> max_khz=<current choice>` | settings.rs:536,572 | makes the mode Custom
-- [ ] Maximum frequency of a cluster, from its table | `cpu.set` same fields, `max_khz` from `policies[].freqs` | settings.rs:538,572 | BUG: shows the CPU guard's lowered cap while throttling, and changing the governor saves that cap as the user's
-- [ ] Temperatures: one row per zone group, e.g. `CPU 0`, `GPUSS`, `N °C` | `temps{zone:°C}`, grouped by the text before the first `-`, highest | settings.rs:506 | cpu first, then by name (`10` sorts before `2`)
-- [ ] Live while open | `cpu.status` once, then subscribe topic `cpu` (mothershipd reads it every 4 s), unsubscribe on leaving | settings.rs:579 |
+- [x] Mode: Cool, Balanced, Performance, Custom | `cpu.profile name="cool"/"balanced"/"performance"` | settings.rs:523,559 | choosing Custom sends nothing. BUG: it then shows Custom until the next update; new: ui/pages/performance.rs; Custom is only offered while it is set
+- [x] Text for the mode: Cool "Coolest and longest battery: lower clocks, ramps up only under heavy load and drops back quickly; slows down further above 70 °C." Balanced "Scales with the load, prime core a little below its top clock; slows down above 80 °C." Performance "Every core at full clock all the time. Runs hot: only the kernel slows it down, at 90 °C." Custom "Set per cluster below; no temperature limit." | `CpuStatus.profile` | settings.rs:450 | BUG: "no temperature limit" is wrong, `cpu.set` keeps the former mode's limit; new: ui/pages/performance.rs, own shorter texts, true for Custom
+- [x] ` Throttling now: N °C.` after that text | `.throttled`, `.hottest` | settings.rs:482 | new: ui/pages/performance.rs
+- [x] A group per cluster: `Efficiency cores (A55 ×4)`, `Performance cores (A77 ×3)`, `Prime core (A77)`, `Cores (..)` | - (`mship_core::device::clusters`, `cluster_label`) | settings.rs:530 | slowest first; none: only mode and temperatures; new: ui/pages/performance.rs, behind "Details"
+- [x] Current frequency `X  (hardware min – max)` | `policies[].cur, hw_min, hw_max` kHz | settings.rs:488 | >= 1000000 kHz `%.2f GHz`, else whole MHz (ui.rs:195); new: ui/pages/performance.rs
+- [x] Governor of a cluster, from those it has | `cpu.set policy="policyN" governor=<g> max_khz=<current choice>` | settings.rs:536,572 | makes the mode Custom; new: ui/pages/performance.rs
+- [x] Maximum frequency of a cluster, from its table | `cpu.set` same fields, `max_khz` from `policies[].freqs` | settings.rs:538,572 | BUG: shows the CPU guard's lowered cap while throttling, and changing the governor saves that cap as the user's; new: ui/pages/performance.rs, keeps the user's cap (`policies[].set_max`), not the guard's
+- [x] Temperatures: one row per zone group, e.g. `CPU 0`, `GPUSS`, `N °C` | `temps{zone:°C}`, grouped by the text before the first `-`, highest | settings.rs:506 | cpu first, then by name (`10` sorts before `2`); new: ui/pages/performance.rs, in number order
+- [x] Live while open | `cpu.status` once, then subscribe topic `cpu` (mothershipd reads it every 4 s), unsubscribe on leaving | settings.rs:579 | new: ui/pages/performance.rs
 
 ## Power votes (diagnostic, from About)
 
-- [ ] Raw table, monospace, selectable: `sleep ALLOWED/BLOCKED` and a `blocker` line each | topic `power` and `power.get` `sleep.allowed, .blockers` | system.rs:282 | title of the group `mship.power`, "mothershipd power state, live"
-- [ ] `floors cpu=high …`, `applied cpu.policy0=<kHz> gpu=<Hz> codec=-`, `cpu guard limit= hottest= throttled= caps=` | `floors, applied, guard` | system.rs:287 | `-` when empty, `None` without a limit
-- [ ] Per participant `[id]  name`: state, may_sleep, demand, source, seq, `updated Ns ago`, reason | `participants{}` (`state` active/idle/screen_off/sleeping/suspended/unknown) | system.rs:294 | `-` without update time or reason
-- [ ] `slept N times, S s; woken by user=1 …` | `slept[id].sleeps, .asleep_ms/1000, .wakes` | system.rs:304 | only for those that slept
-- [ ] Without data: `mothershipd: NOT CONNECTED (not running, or restarting)` | - | system.rs:283 |
-- [ ] "VM actions": per VM participant its id, state, and `Sleep now` | `vm.sleep vm=<id> by_guest=false alarm_ms=null` | system.rs:327 | toast `Putting <name> to sleep…`; not for mothershipOS or ids without a folder
-- [ ] ... or `Wake` for a suspended one | `vm.wake vm=<id> reason="user"` | system.rs:331 | toast `Waking <name>…`
-- [ ] Changes at once; ages and temperature move | topic `power`, plus `power.get` every 2 s | system.rs:347 |
+- [x] Raw table, monospace, selectable: `sleep ALLOWED/BLOCKED` and a `blocker` line each | topic `power` and `power.get` `sleep.allowed, .blockers` | system.rs:282 | title of the group `mship.power`, "mothershipd power state, live"; new: ui/pages/performance.rs, as cards, no raw table and nothing to select
+- [x] `floors cpu=high …`, `applied cpu.policy0=<kHz> gpu=<Hz> codec=-`, `cpu guard limit= hottest= throttled= caps=` | `floors, applied, guard` | system.rs:287 | `-` when empty, `None` without a limit; new: ui/pages/performance.rs
+- [x] Per participant `[id]  name`: state, may_sleep, demand, source, seq, `updated Ns ago`, reason | `participants{}` (`state` active/idle/screen_off/sleeping/suspended/unknown) | system.rs:294 | `-` without update time or reason; new: ui/pages/performance.rs
+- [x] `slept N times, S s; woken by user=1 …` | `slept[id].sleeps, .asleep_ms/1000, .wakes` | system.rs:304 | only for those that slept; new: ui/pages/performance.rs
+- [x] Without data: `mothershipd: NOT CONNECTED (not running, or restarting)` | - | system.rs:283 | new: ui/pages/performance.rs
+- [x] "VM actions": per VM participant its id, state, and `Sleep now` | `vm.sleep vm=<id> by_guest=false alarm_ms=null` | system.rs:327 | toast `Putting <name> to sleep…`; not for mothershipOS or ids without a folder; new: ui/pages/performance.rs
+- [x] ... or `Wake` for a suspended one | `vm.wake vm=<id> reason="user"` | system.rs:331 | toast `Waking <name>…`; new: ui/pages/performance.rs
+- [x] Changes at once; ages and temperature move | topic `power`, plus `power.get` every 2 s | system.rs:347 | new: ui/pages/performance.rs
 
 ## Wi-Fi
 
-- [ ] Switch "Wi-Fi" | `wifi.radio on=true/false` → WifiStatus; shows `radio` | settings.rs:264,296 | off-limits while lent; a failure shows as a toast and the 4 s poll corrects the switch
-- [ ] Connected: SSID, `ip · N dBm · 2.4 GHz/5 GHz` | `wifi.status` `state="connected"`, `ssid, ip, signal, freq` (MHz > 4900 = 5 GHz) | settings.rs:146 | BUG: 6 GHz is called 5 GHz; unknown signal reads `0 dBm`
-- [ ] Not connected: `Not connected` and NetworkManager's state word | `wifi.status` `state` | settings.rs:153 |
-- [ ] Disconnect button (only when connected) | `wifi.disconnect` | settings.rs:267,307 |
-- [ ] Banner `Wi-Fi is lent to <name>. Take it back to change networks.` with "Take back" | `owner!="host"`; `handover.take items=["internet"]` | settings.rs:142,281 | toast `Wi-Fi is back with mothershipOS`; switch, current row, networks disabled meanwhile, saved ones not. BUG: networks aren't rescanned after
-- [ ] Networks, scanned on opening and by the header's Scan button | `wifi.scan` → `[{ssid,signal,security,band,active,saved}]` | settings.rs:174,271 | `Scanning…`; error is a toast, old list stays; connected first then signal, one per SSID (mothershipd). No text for an empty list
-- [ ] Per network: `connected · ` if active, `band · security or "open" · strength`, signal icon | signal %: 76+ excellent, 51..75 good, 26..50 ok, else weak | settings.rs:186 | the active one can't be tapped
-- [ ] Tap a saved network: joins without asking | `wifi.connect ssid=<s> password=""` | settings.rs:208 | a changed password can only be entered after Forget
-- [ ] Tap a secured network: dialog with SSID, `Password (WPA2)`, field, Cancel / Connect; Enter connects | `wifi.connect ssid, password` | settings.rs:212 | field focused at once; it has a show/hide eye; no length check
-- [ ] Tap an open network: `Open network: traffic is not encrypted. Connect?` | `wifi.connect ssid, password=""` | settings.rs:212 | never joined without confirming
-- [ ] Toasts `Connecting to X…`, `Connected to X` (then rescan), `X: <error>` | - | settings.rs:246 | up to 30 s in mothershipd; `Wi-Fi is lent to …; take it back first`
-- [ ] Saved networks: name, `connected` on the current one, Forget | `wifi.status` `saved[]`; `wifi.forget ssid=<name>` | settings.rs:157,164 | no question asked; no text when none; shown also out of range
-- [ ] Status live | `wifi.status` every 4 s | settings.rs:317 | BUG: a failing poll toasts every 4 s
+- [x] Switch "Wi-Fi" | `wifi.radio on=true/false` → WifiStatus; shows `radio` | settings.rs:264,296 | off-limits while lent; a failure shows as a toast and the 4 s poll corrects the switch; new: ui/pages/wifi.rs, shows what was asked while at work, goes back and says why under the switch
+- [x] Connected: SSID, `ip · N dBm · 2.4 GHz/5 GHz` | `wifi.status` `state="connected"`, `ssid, ip, signal, freq` (MHz > 4900 = 5 GHz) | settings.rs:146 | BUG: 6 GHz is called 5 GHz; unknown signal reads `0 dBm`; new: ui/pages/wifi.rs, 6 GHz from 5925 MHz; an unknown signal is not said
+- [x] Not connected: `Not connected` and NetworkManager's state word | `wifi.status` `state` | settings.rs:153 | new: ui/pages/wifi.rs, the state word only where it says more than the title
+- [x] Disconnect button (only when connected) | `wifi.disconnect` | settings.rs:267,307 | new: ui/pages/wifi.rs
+- [x] Banner `Wi-Fi is lent to <name>. Take it back to change networks.` with "Take back" | `owner!="host"`; `handover.take items=["internet"]` | settings.rs:142,281 | toast `Wi-Fi is back with mothershipOS`; switch, current row, networks disabled meanwhile, saved ones not. BUG: networks aren't rescanned after; new: ui/pages/wifi.rs, a card with "Take back"; no scan while lent, scans once it is back
+- [x] Networks, scanned on opening and by the header's Scan button | `wifi.scan` → `[{ssid,signal,security,band,active,saved}]` | settings.rs:174,271 | `Scanning…`; error is a toast, old list stays; connected first then signal, one per SSID (mothershipd). No text for an empty list; new: ui/pages/wifi.rs, the round button in the bar; says so when none is found; the connected one is on top, not in the list
+- [x] Per network: `connected · ` if active, `band · security or "open" · strength`, signal icon | signal %: 76+ excellent, 51..75 good, 26..50 ok, else weak | settings.rs:186 | the active one can't be tapped; new: ui/pages/wifi.rs, also "saved"; an open one says "not encrypted"
+- [x] Tap a saved network: joins without asking | `wifi.connect ssid=<s> password=""` | settings.rs:208 | a changed password can only be entered after Forget; new: ui/pages/wifi.rs, after it failed, a tap asks for the password again
+- [x] Tap a secured network: dialog with SSID, `Password (WPA2)`, field, Cancel / Connect; Enter connects | `wifi.connect ssid, password` | settings.rs:212 | field focused at once; it has a show/hide eye; no length check; new: ui/pages/wifi.rs, a sheet; Connect from 8 letters (WEP 5); it stays with the reason when wrong; the password is not kept
+- [ ] Tap an open network: `Open network: traffic is not encrypted. Connect?` | `wifi.connect ssid, password=""` | settings.rs:212 | never joined without confirming; new: ui/pages/wifi.rs, left out on purpose: one tap joins, the row says "open, not encrypted" before
+- [x] Toasts `Connecting to X…`, `Connected to X` (then rescan), `X: <error>` | - | settings.rs:246 | up to 30 s in mothershipd; `Wi-Fi is lent to …; take it back first`; new: ui/pages/wifi.rs, "connecting…" in the row, toast only for success, the reason in the row or on the sheet
+- [x] Saved networks: name, `connected` on the current one, Forget | `wifi.status` `saved[]`; `wifi.forget ssid=<name>` | settings.rs:157,164 | no question asked; no text when none; shown also out of range; new: ui/pages/wifi.rs, asks before forgetting; says so when there is none
+- [x] Status live | `wifi.status` every 4 s | settings.rs:317 | BUG: a failing poll toasts every 4 s; new: ui/pages/wifi.rs, every 4 s while the page is seen; a failing one is said once at the top
 
 ## Bluetooth
 
@@ -114,16 +114,16 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## SSH
 
-- [ ] Switch "SSH server" `OpenSSH, port 22` | `ssh.set key="enabled" value="on"/"off"` → SshStatus | settings.rs:367,399 | BUG: a failed `ssh.set` leaves any of these switches in the wrong position
-- [ ] "Reachable from": `USB only` / `USB and Wi-Fi` | `ssh.set key="listen" value="usb"/"all"` | settings.rs:368,407 | disabled while the server is off
-- [ ] "Password login" `off = public keys only` | `ssh.set key="password-auth" value="on"/"off"` | settings.rs:369 | disabled while off
-- [ ] "Root login" `root can log in with a key (never a password)` | `ssh.set key="root-login" value="on"/"off"` | settings.rs:370 | disabled while off
-- [ ] "Connect with": `ssh mship@<ip>` with `(USB)` / `(Wi-Fi)`, selectable | `addresses[]` = `"ip (how)"` | settings.rs:343 | empty list: `server is off`; USB is 10.42.0.2
-- [ ] "Set new password" for mship, with an apply button and show/hide eye | `ssh.passwd user="mship" password` | settings.rs:412,417 | toast `Password set`; field emptied at once; `password too short` under 4 characters
-- [ ] "Add public key (ssh-ed25519 AAAA…)" with apply button | `ssh.addkey user="mship" key` | settings.rs:425,430 | toast `Key added`; field emptied even if refused (`not an OpenSSH public key`)
-- [ ] "Authorized keys": their comments, comma separated | `keys.mship[]` (comment, else first 16 characters) | settings.rs:353 | `none`; no way to remove one; root's are not shown
-- [ ] Host key fingerprints: type and `SHA256:…`, selectable | `hostkeys[]` = `"TYPE SHA256:…"` | settings.rs:356 |
-- [ ] Loaded on opening | `ssh.status`, once | settings.rs:444 | no polling; if it fails the controls do nothing, without a word after the toast
+- [x] Switch "SSH server" `OpenSSH, port 22` | `ssh.set key="enabled" value="on"/"off"` → SshStatus | settings.rs:367,399 | BUG: a failed `ssh.set` leaves any of these switches in the wrong position; new: ui/pages/ssh.rs, a refused change goes back and says why there; warns in words when open to the network with a password
+- [x] "Reachable from": `USB only` / `USB and Wi-Fi` | `ssh.set key="listen" value="usb"/"all"` | settings.rs:368,407 | disabled while the server is off; new: ui/pages/ssh.rs, dimmed while off
+- [x] "Password login" `off = public keys only` | `ssh.set key="password-auth" value="on"/"off"` | settings.rs:369 | disabled while off; new: ui/pages/ssh.rs
+- [x] "Root login" `root can log in with a key (never a password)` | `ssh.set key="root-login" value="on"/"off"` | settings.rs:370 | disabled while off; new: ui/pages/ssh.rs
+- [x] "Connect with": `ssh mship@<ip>` with `(USB)` / `(Wi-Fi)`, selectable | `addresses[]` = `"ip (how)"` | settings.rs:343 | empty list: `server is off`; USB is 10.42.0.2; new: ui/pages/ssh.rs, a row per address; left out: selecting the text (there is no clipboard)
+- [x] "Set new password" for mship, with an apply button and show/hide eye | `ssh.passwd user="mship" password` | settings.rs:412,417 | toast `Password set`; field emptied at once; `password too short` under 4 characters; new: ui/pages/ssh.rs, a sheet, typed twice; refusals on it
+- [x] "Add public key (ssh-ed25519 AAAA…)" with apply button | `ssh.addkey user="mship" key` | settings.rs:425,430 | toast `Key added`; field emptied even if refused (`not an OpenSSH public key`); new: ui/pages/ssh.rs, a sheet; a refused key stays to be corrected; left out: a paste key on the screen keyboard (none exists yet)
+- [x] "Authorized keys": their comments, comma separated | `keys.mship[]` (comment, else first 16 characters) | settings.rs:353 | `none`; no way to remove one; root's are not shown; new: ui/pages/ssh.rs, a row each
+- [x] Host key fingerprints: type and `SHA256:…`, selectable | `hostkeys[]` = `"TYPE SHA256:…"` | settings.rs:356 | new: ui/pages/ssh.rs, left out: selecting the text
+- [x] Loaded on opening | `ssh.status`, once | settings.rs:444 | no polling; if it fails the controls do nothing, without a word after the toast; new: ui/pages/ssh.rs, asked again when the host topic says SSH changed; a failure says why and offers "Try again"
 
 ## Battery
 
@@ -188,22 +188,22 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Self check
 
-- [ ] Runs on opening, and again by the header button "Check again" (disabled while it runs) | `check.run` → `{areas,items,tests,took_ms}` | selfcheck.rs:145 | `Checking…` (about 1 s); not polled
-- [ ] Failure: `The check didn't run` and the error | - | selfcheck.rs:168 |
-- [ ] Summary: `Everything is there` / `Everything needed is there` / `1 thing doesn't work` / `N things don't work`, with green, yellow, red icon | blocking = items `blocks` + tests `fail`; missing = items `state="missing"` | selfcheck.rs:20 |
-- [ ] Second line: `N smaller thing(s) · M in order · K not on this phone` | smaller = missing + failed - blocking; `ok`, `not_here` counts | selfcheck.rs:22 | zero parts left out except "in order"
-- [ ] Problems grouped by area title, areas with a blocking one first, blocking items first | `items[state=missing]` by `area` | selfcheck.rs:180 |
-- [ ] Per problem: title and what it stops; red (blocks) or yellow icon | `title, stops, blocks` | selfcheck.rs:51 | folded
-- [ ] Opened: `Found`, `Needed`, `Fix`, each selectable to copy | `detail, need, fix` | selfcheck.rs:65 | Fix only when not empty
-- [ ] Opened: `Matters to` VM names | `vms[]` | selfcheck.rs:71 |
-- [ ] "Hardware tests" never run: `Not run yet` + "The checks above only look whether everything is there. These tests send data through each piece of hardware." | `tests=null` | selfcheck.rs:103 | they can't be started from here
-- [ ] ... else `Run on 2 January, 14:30` | `tests.time` `%-d %B, %H:%M` | selfcheck.rs:106 |
-- [ ] Per class: `works` / `fails` / `not on this phone` / `to be tried by hand` / `no result`, `: text`, icon | `result` pass/fail/not_here/manual/unknown | selfcheck.rs:109 | failures first, then by hand, then by class
-- [ ] Class names: Screen, Touchscreen, Screen on and off, Graphics; others by area title | `display, touch, display-power, gpu`; audio→sound, bt→bluetooth, modem→cellular, gnss→location, camera→cameras, net-shared→internet, keys→buttons | selfcheck.rs:118,132 | else the class itself
-- [ ] "The rest", folded with counts: `Can't tell (N)` `only trying it shows`, `Not on this phone (N)` `nothing to repair`, `In order (N)` | `state` unknown / not_here / ok | selfcheck.rs:191 | empty ones left out
-- [ ] Opened: each item's title, with its area (and for the first two, what was found) | `area title`, `detail` | selfcheck.rs:86 |
-- [ ] "Needs attention" on a VM's page: a row per problem, tap opens Self check | `check.run`: blocking items of area `run` with no `vms`, plus missing items naming the VM | selfcheck.rs:210 | hidden when none or on error; asked once per page
-- [ ] "Needs attention" in the store, likewise | blocking items of area `install` | selfcheck.rs:219 |
+- [x] Runs on opening, and again by the header button "Check again" (disabled while it runs) | `check.run` → `{areas,items,tests,took_ms}` | selfcheck.rs:145 | `Checking…` (about 1 s); not polled; new: ui/pages/check.rs
+- [x] Failure: `The check didn't run` and the error | - | selfcheck.rs:168 | new: ui/pages/check.rs
+- [x] Summary: `Everything is there` / `Everything needed is there` / `1 thing doesn't work` / `N things don't work`, with green, yellow, red icon | blocking = items `blocks` + tests `fail`; missing = items `state="missing"` | selfcheck.rs:20 | new: ui/pages/check.rs
+- [x] Second line: `N smaller thing(s) · M in order · K not on this phone` | smaller = missing + failed - blocking; `ok`, `not_here` counts | selfcheck.rs:22 | zero parts left out except "in order"; new: ui/pages/check.rs
+- [x] Problems grouped by area title, areas with a blocking one first, blocking items first | `items[state=missing]` by `area` | selfcheck.rs:180 | new: ui/pages/check.rs
+- [x] Per problem: title and what it stops; red (blocks) or yellow icon | `title, stops, blocks` | selfcheck.rs:51 | folded; new: ui/pages/check.rs; what blocks is open at first
+- [x] Opened: `Found`, `Needed`, `Fix`, each selectable to copy | `detail, need, fix` | selfcheck.rs:65 | Fix only when not empty; new: ui/pages/check.rs, the text can't be selected or copied
+- [x] Opened: `Matters to` VM names | `vms[]` | selfcheck.rs:71 | new: ui/pages/check.rs
+- [x] "Hardware tests" never run: `Not run yet` + "The checks above only look whether everything is there. These tests send data through each piece of hardware." | `tests=null` | selfcheck.rs:103 | they can't be started from here; new: ui/pages/check.rs
+- [x] ... else `Run on 2 January, 14:30` | `tests.time` `%-d %B, %H:%M` | selfcheck.rs:106 | new: ui/pages/check.rs
+- [x] Per class: `works` / `fails` / `not on this phone` / `to be tried by hand` / `no result`, `: text`, icon | `result` pass/fail/not_here/manual/unknown | selfcheck.rs:109 | failures first, then by hand, then by class; new: ui/pages/check.rs
+- [x] Class names: Screen, Touchscreen, Screen on and off, Graphics; others by area title | `display, touch, display-power, gpu`; audio→sound, bt→bluetooth, modem→cellular, gnss→location, camera→cameras, net-shared→internet, keys→buttons | selfcheck.rs:118,132 | else the class itself; new: ui/pages/check.rs
+- [x] "The rest", folded with counts: `Can't tell (N)` `only trying it shows`, `Not on this phone (N)` `nothing to repair`, `In order (N)` | `state` unknown / not_here / ok | selfcheck.rs:191 | empty ones left out; new: ui/pages/check.rs
+- [x] Opened: each item's title, with its area (and for the first two, what was found) | `area title`, `detail` | selfcheck.rs:86 | new: ui/pages/check.rs
+- [ ] "Needs attention" on a VM's page: a row per problem, tap opens Self check | `check.run`: blocking items of area `run` with no `vms`, plus missing items naming the VM | selfcheck.rs:210 | hidden when none or on error; asked once per page; `check::Notice` is there (ui/pages/check.rs), the page doesn't draw it yet
+- [ ] "Needs attention" in the store, likewise | blocking items of area `install` | selfcheck.rs:219 | `check::Notice` is there (ui/pages/check.rs), the page doesn't draw it yet
 
 ## About
 
