@@ -21,6 +21,7 @@ use crate::ui::field::Field;
 use crate::ui::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, scaled};
 use crate::ui::layout::{Line, lines};
 use crate::ui::page::Page;
+use crate::ui::pages::check::Notice;
 use crate::ui::place::Place;
 use crate::ui::shots::{Do, Shot};
 use crate::ui::vmpage;
@@ -151,6 +152,7 @@ impl Desk {
     fn load(&mut self, fx: &mut Fx) {
         if !self.loading {
             self.loading = true;
+            self.refused.clear();
             fx.ask(Op::StoreList, "list");
         }
     }
@@ -193,6 +195,8 @@ impl Desk {
         match name {
             "list" => {
                 self.loading = false;
+                // reading it may have found updates
+                fx.ask(Op::StoreStatus, "status");
                 self.failed = r.and_then(|v| serde_json::from_value::<StoreList>(v).map_err(|e| e.to_string())).err();
                 return true;
             }
@@ -248,13 +252,16 @@ impl Desk {
             What::Lacks => (format!("Needs {}, which this phone doesn't have.", v.missing.join(", ")), t.warn),
             What::New => {
                 let s = v.summary.trim().trim_end_matches('.');
-                (if s.is_empty() { size(v) } else if v.size == 0 { s.into() } else { format!("{s}. {}", size(v)) }, t.dim)
+                // the size first: a long summary is cut
+                (if s.is_empty() { size(v) } else if v.size == 0 { s.into() } else { format!("{}. {s}", size(v)) }, t.dim)
             }
             What::Update(_) if runs => ("It is running: stop it first, then update.".into(), t.warn),
             What::Update("") => (list(&[&format!("to {}", version(&v.version)), &size(v)]), t.dim),
             // another package under the same number
             What::Update(h) if *h == v.version => (list(&[&format!("a newer package of {h}"), &size(v)]), t.dim),
             What::Update(h) => (list(&[&format!("{h} to {}", version(&v.version)), &size(v)]), t.dim),
+            // nobody can know before the store was read once
+            What::Has(h) if cx.model.store.as_ref().is_none_or(|s| s.checked == 0) => (list(&[h, "the store wasn't read yet"]), t.dim),
             What::Has("") => ("installed".into(), t.dim),
             What::Has(h) => (format!("{h}, up to date"), t.dim),
         }
@@ -400,7 +407,7 @@ pub(super) fn notice(cx: &Cx, out: &mut Out, at: Rect, title: &str, sub: &str, t
 /// mothershipd is gone, or the list isn't here: why, and what helps. Returns its height.
 fn trouble(cx: &Cx, out: &mut Out, at: Rect, desk: &Desk) -> f32 {
     if !cx.model.connected {
-        return notice(cx, out, at, "mothershipOS doesn't answer", "Nothing can be installed until it does.", Tail::None, true);
+        return notice(cx, out, at, "mothershipOS's service doesn't answer", "Nothing can be installed until it does.", Tail::None, true);
     }
     let retry = if desk.loading { Tail::Busy } else { Tail::Button("Retry", Tone::Main, &RELOAD) };
     if let Some(e) = &desk.failed {
@@ -437,12 +444,14 @@ pub struct Store {
     typing: bool,
     desk: Desk,
     parts: BTreeMap<String, Part>,
+    /// what of the phone stands in the way of an install
+    check: Notice,
     moves: Moves,
 }
 
 impl Store {
     pub fn new(search: &str) -> Store {
-        Store { search: Field::new(search, LONG), typing: false, desk: Desk::default(), parts: BTreeMap::new(), moves: Moves::default() }
+        Store { search: Field::new(search, LONG), typing: false, desk: Desk::default(), parts: BTreeMap::new(), check: Notice::of_install(), moves: Moves::default() }
     }
 
     fn stop_typing(&mut self, fx: &mut Fx) {
@@ -549,6 +558,7 @@ impl Page for Store {
         let mut y = at.y;
         y += self.search(cx, out, at);
         y += trouble(cx, out, Rect { y, ..at }, &self.desk);
+        y += self.check.draw(cx, out, Rect { y, ..at });
         // without a list there may still be something at work
         let none = StoreList { error: Some(String::new()), ..StoreList::default() };
         if let Some(st) = &cx.model.store {
@@ -595,13 +605,16 @@ impl Page for Store {
     }
 
     fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
-        if self.desk.answer(cx, name, r, fx) {
+        if !self.check.answer(name, &r) && self.desk.answer(cx, name, r, fx) {
             self.parts.clear();
         }
     }
 
     fn tick(&mut self, cx: &Cx, fx: &mut Fx) -> Option<f64> {
         self.desk.tick(cx, true, fx);
+        if cx.model.connected {
+            self.check.ask(fx);
+        }
         None
     }
 
@@ -628,7 +641,7 @@ impl StoreVm {
     }
 
     /// Its picture, which version and how large it is.
-    fn head(&self, cx: &Cx, out: &mut Out, at: Rect, v: &Entry, w: &What) -> f32 {
+    fn head(&self, cx: &Cx, out: &mut Out, at: Rect, v: &Entry, w: &What, st: &StoreStatus) -> f32 {
         let t = cx.theme;
         card(cx, out, at, |out, at| {
             let h = 112.0;
@@ -643,7 +656,8 @@ impl StoreVm {
             };
             let size = size(v);
             let how = match w {
-                What::Has(_) => "installed, up to date".to_string(),
+                What::Has(_) if st.checked == 0 => "installed, the store wasn't read yet".to_string(),
+                What::Has(_) => "installed, up to date".into(),
                 _ if size.is_empty() => "the store doesn't say how large it is".into(),
                 _ => format!("{size} to download"),
             };
@@ -699,7 +713,7 @@ impl Page for StoreVm {
             return y - at.y;
         };
         let w = self.desk.what(st, v);
-        y += self.head(cx, out, Rect { y, ..at }, v, &w);
+        y += self.head(cx, out, Rect { y, ..at }, v, &w, st);
         let here = cx.model.vm(&self.id);
         let runs = here.is_some_and(|m| m.running);
         let (words, color) = self.desk.words(cx, v, &w);
@@ -849,7 +863,7 @@ impl Page for Address {
         match a {
             Act::Page("field") => {
                 self.typing = true;
-                fx.wish(Wish::Keyboard(Some(Kind::Text)));
+                fx.wish(Wish::Keyboard(Some(Kind::Url)));
             }
             Act::Page("empty") => {
                 self.url = Field::new("", URL_MAX);
@@ -900,7 +914,8 @@ pub fn shots() -> Vec<Shot> {
     let store = |name, scene: &str| Shot::new(name, Place::Store).sim(sim(scene));
     let vm = |name, id: &str| Shot::new(name, Place::StoreVm(id.into()));
     vec![
-        store("page-store", "states").then(1.6, Do::Act(install("debian"))).end(6.5),
+        store("page-store", "states"),
+        store("page-store-work", "3").then(1.6, Do::Act(install("debian"))).end(6.0),
         store("page-store-many", "many"),
         store("page-store-errors", "errors").then(1.6, Do::Act(install("debian"))),
         store("page-store-offline", "offline"),
@@ -911,7 +926,7 @@ pub fn shots() -> Vec<Shot> {
         store("page-store-failed", "3").then(1.6, Do::Act(install("alpine"))).then(8.0, Do::Act(RELOAD)),
         store("page-store-address", "3").then(1.6, Do::Act(ADDRESS)),
         store("page-store-address-wrong", "3").then(1.6, Do::Act(ADDRESS)).then(2.4, Do::Act(Act::Page("empty"))).then(2.5, Do::Act(Act::Page("field")))
-            .then(2.6, Do::Type("store.example.org")).then(2.8, Do::Act(Act::Page("save"))),
+            .then(2.6, Do::Type("store.example.org")).then(5.0, Do::Act(Act::Page("save"))).end(6.0),
         vm("page-store-vm", "debian"),
         vm("page-store-vm-lacks", "postmarket"),
         vm("page-store-vm-work", "sailfish").then(1.6, Do::Act(install("sailfish"))).end(6.0),
@@ -1056,7 +1071,7 @@ mod tests {
         r.pass(0.5);
         assert!(r.says("No store is set") && r.has(ADDRESS), "{:?}", r.texts());
         let mut r = open("down");
-        assert!(r.says("mothershipOS doesn't answer") && !r.has(RELOAD) && !r.says("No store"), "{:?}", r.texts());
+        assert!(r.says("mothershipOS's service") && !r.has(RELOAD) && !r.says("No store"), "{:?}", r.texts());
         assert_eq!(lists(&r), 0);
         let mut desk = Desk::default();
         let r = open("3");
@@ -1092,6 +1107,17 @@ mod tests {
         r.tap(Act::Page("empty"));
         r.tap(Act::Page("save"));
         assert!(r.sent().contains(&Op::StoreSet { url: String::new() }), "empty: mothershipOS's own");
+    }
+
+    #[test]
+    fn before_the_store_was_read_nothing_is_called_up_to_date() {
+        let mut r = open("3");
+        let mut st = r.app.model.store.clone().unwrap();
+        st.checked = 0;
+        r.app.feed.store(st);
+        r.app.dirty = true;
+        r.pass(0.5);
+        assert!(r.says("the store wasn't read yet") && !r.says("up to date") && !r.says("Looked for updates"), "{:?}", r.texts());
     }
 
     #[test]
