@@ -5,11 +5,11 @@ inherit systemd useradd features_check
 inherit mothership-skia
 REQUIRED_DISTRO_FEATURES = "wayland opengl systemd"
 
-DEPENDS = "gtk4 libadwaita libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus gdk-pixbuf glib-2.0-native"
+DEPENDS = "libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus"
 
 SBIN = "mothershipd mship-screen mship-system mship-audio mship-battery mship-bt-bridge mship-camera mship-fingerprint mship-gnss mship-modem mship-nfc \
         mship-net mship-sensors mship-usb mship-wifi-bridge"
-BIN = "mship mship-shell mship-home mship-launch mship-presenter mship-inputd"
+BIN = "mship mship-home mship-launch mship-presenter mship-inputd"
 CARGO_BUILD_FLAGS += "${@' '.join('--bin ' + b for b in (d.getVar('SBIN') + ' ' + d.getVar('BIN')).split())}"
 # mship-home's default feature is a window on a PC's desktop (no other crate has one)
 CARGO_BUILD_FLAGS += "--no-default-features"
@@ -54,10 +54,10 @@ do_install() {
 FILES:${PN} += "${prefix}/local ${systemd_system_unitdir} ${prefix}/lib/systemd ${nonarch_libdir}/tmpfiles.d ${datadir}/mothership /home/mship ${localstatedir}/lib/mothership"
 
 # what the programs start: mship_core::programs (HOST_PACKAGES), by Yocto's names
-RDEPENDS:${PN} = "ncurses-terminfo ttf-dejavu-sans ttf-dejavu-sans-mono xkeyboard-config \
+RDEPENDS:${PN} = "ncurses-terminfo xkeyboard-config \
     networkmanager networkmanager-nmcli networkmanager-wifi wpa-supplicant iw wireless-regdb-static rfkill dnsmasq iptables iptables-modules iproute2 iproute2-tc ethtool kmod bluez5 \
     alsa-utils-amixer alsa-utils-aplay alsa-ucm-conf pipewire pipewire-tools pipewire-alsa pipewire-pulse wireplumber wireplumber-scripts wireplumber-modules-meta pipewire-spa-plugins-meta pipewire-modules-meta pipewire-alsa-card-profile \
-    libcamera libcamera-gst gstreamer1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good-video4linux2 gdk-pixbuf shared-mime-info \
+    libcamera libcamera-gst gstreamer1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good-video4linux2 \
     curl wget ca-certificates xz zstd tar gzip git python3-core python3-io python3-netclient python3-json f2fs-tools e2fsprogs e2fsprogs-e2fsck e2fsprogs-resize2fs \
     openssh-sshd openssh-ssh openssh-keygen openssh-sftp-server tzdata systemd-networkd util-linux util-linux-runuser util-linux-logger coreutils procps gawk grep sed bash shadow \
     crosvm vhost-device-sound hexagonrpcd mship-busybox"

@@ -1,6 +1,5 @@
-"""The phone's own screen: a screen program, an icon or a letter that would fail on the phone stops the images"""
+"""The phone's own screen: without its programs, or with a compositor beside them, there are no images"""
 import os
-import struct
 import sys
 import tempfile
 import unittest
@@ -11,19 +10,10 @@ REPO = os.path.join(HERE, "../..")
 sys.path.insert(0, os.path.join(HERE, "../meta-mothership/lib"))
 from mothership import screen, tree as T
 
+
 def source(path):
     with open(os.path.join(REPO, path)) as f:
         return f.read()
-
-
-def font(kind, first, last):
-    """A font with nothing but a cmap for the characters first..last"""
-    if kind == 12:
-        sub = struct.pack(">HHIII3I", 12, 0, 28, 0, 1, first, last, 1)
-    else:
-        sub = struct.pack(">7H", 4, 32, 0, 4, 0, 0, 0) + struct.pack(">2H H 2H 2H 2H", last, 0xFFFF, 0, first, 0xFFFF, (1 - first) & 0xFFFF, 1, 0, 0)
-    cmap = struct.pack(">2H2HI", 0, 1, 3, 10, 12) + sub
-    return struct.pack(">I4H", 0x10000, 1, 0, 0, 0) + struct.pack(">4s3I", b"cmap", 0, 28, len(cmap)) + cmap
 
 
 class Case(unittest.TestCase):
@@ -58,28 +48,11 @@ class Case(unittest.TestCase):
         for u in screen.SERVICES:
             self.enable(u)
         there = ["usr/bin/sway", "usr/local/bin/sway-mship", "usr/bin/swaybg", "usr/bin/wvkbd-mobintl", "usr/bin/foot", "usr/bin/grim",
-                 "usr/sbin/seatd", "usr/lib/libwlroots-0.19.so", "usr/lib/libseat.so.1", "usr/lib/systemd/system/mship-sway.service"]
+                 "usr/sbin/seatd", "usr/lib/libwlroots-0.19.so", "usr/lib/libseat.so.1", "usr/lib/libgtk-4.so.1", "usr/lib/libadwaita-1.so.0", "usr/lib/systemd/system/mship-sway.service"]
         # names that only look alike
         for p in there + ["usr/bin/footprint", "usr/share/X11/xkb/symbols/foot", "usr/lib/libseatbelt.so"]:
             self.put(p)
         self.assertEqual([x.split(":")[0] for x in screen.session(T.Tree(self.d))], sorted("/" + p for p in there))
-
-    def test_icons(self):
-        self.put("usr/lib/libgtk-4.so.1", b"\0go-next-symbolic\0/icons/go-next-symbolic.svg\0use-symbolic\0")
-        self.put("usr/lib/libadwaita-1.so.0", b"\x16document-edit-symbolic\0tab-new-symbolic\0")
-        self.put("usr/local/bin/mship-shell", b"xtab-new-symbolic.svg")
-        r = screen.icons(T.Tree(self.d))
-        self.assertEqual([x.split(":")[0] for x in r], ["document-edit-symbolic"])
-
-    def test_letters(self):
-        self.assertEqual(screen.letters(font(12, 0x26A0, 0x26A2)), {0x26A0, 0x26A1, 0x26A2})
-        self.assertEqual(screen.letters(font(4, 0xB0, 0xB2)), {0xB0, 0xB1, 0xB2})
-        self.put("system/usr/share/fonts/a.ttf", font(4, 0xB0, 0xB2))
-        self.put("crates/shell/src/a.rs", '// \u2014\nlet a = "\u00b0 \U0001F512";\n')
-        self.put("crates/mship-dev/src/a.rs", 'let a = "\u2713";\n')
-        r = screen.glyphs(T.Tree(self.d + "/system"), self.d + "/crates")
-        self.assertEqual(len(r), 1, r)
-        self.assertIn("U+1F512, shell/src/a.rs", r[0])
 
 
 if __name__ == "__main__":

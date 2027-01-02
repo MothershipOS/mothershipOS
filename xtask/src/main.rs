@@ -16,11 +16,13 @@ use util::*;
 
 pub const TARGET: &str = "aarch64-unknown-linux-gnu";
 
-/// crates that only link for the phone (GTK, GBM): checked there, not tested on the build host
-const PHONE_ONLY: &[&str] = &["mship-shell", "mship-presenter"];
+/// crates that only link for the phone (GBM): checked there, not tested on the build host
+const PHONE_ONLY: &[&str] = &["mship-presenter"];
+/// in no image, and it needs GTK
+const NOT_BUILT: &str = "mship-shell";
 
 fn check() -> Result<()> {
-    let mut host = vec!["clippy", "--workspace", "--all-targets"];
+    let mut host = vec!["clippy", "--workspace", "--all-targets", "--exclude", NOT_BUILT];
     for c in PHONE_ONLY {
         host.extend(["--exclude", c]);
     }
@@ -32,7 +34,7 @@ fn check() -> Result<()> {
     }
     phone.extend(["--", "-D", "warnings"]);
     cargo(&phone)?;
-    let mut test = vec!["test", "--workspace"];
+    let mut test = vec!["test", "--workspace", "--exclude", NOT_BUILT];
     for c in PHONE_ONLY {
         test.extend(["--exclude", c]);
     }

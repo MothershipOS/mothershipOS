@@ -51,7 +51,6 @@ const NAMED_ELSEWHERE: &[(&str, &str, &[&str], &str)] = &[
     ("mship-system/src/vminstall.rs", "prog", &[], "a VM package's own step; what it runs is its host_programs"),
     ("mothershipd/src/vms.rs", "launcher", &["/usr/local/bin/mship-launch"], "vm.json's launcher comes with the VM's package"),
     ("mship-devices/src/bin/usb.rs", "args", &["/opt/mship-gpu/bin/crosvm"], "timeout 10 crosvm"),
-    ("mship-home/src/backend/outside.rs", "shell", &["/usr/local/bin/mship-shell"], "on a PC the one built next to it"),
     ("mship-host/src/bt.rs", "args", &["bluetoothctl"], "timeout's first arguments"),
     ("mship-home/src/term/mod.rs", "set", &["/bin/sh"], "the terminal runs the user's own shell"),
 ];

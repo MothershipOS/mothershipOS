@@ -77,8 +77,6 @@ python do_compile() {
         "services": T.units(tree, lambda u: u in ours or u.startswith(('mship', 'mothership', 'var-lib-mothership'))),
         "scripts": T.scripts(tree, '/usr/local/lib/mothership'),
         "the session": screen.session(tree),
-        "icons": screen.icons(tree),
-        "letters": screen.glyphs(tree, d.getVar('MOTHERSHIP_DIR') + '/crates'),
         "camera plugins": T.camera_plugins(tree),
         "camera tuning": T.camera_tuning(tree),
         "kernel modules": T.module_names(tree, modules),

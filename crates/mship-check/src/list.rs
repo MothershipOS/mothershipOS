@@ -281,7 +281,6 @@ pub const CHECKS: &[Check] = &[
     check("phone", "phone.home-runs", "mothershipOS's screen running", "The screen stays empty.", Unit("mship-home.service"))
         .fix("journalctl -u mship-home").covers(&["/run/mship-session"]),
     check("phone", "phone.terminal", "The terminal's description", "Programs in the terminal draw wrongly.", Dir("/usr/share/mothership/terminfo")).soft(),
-    check("phone", "phone.shell", "mothershipOS's older pages", "The pages of the older screen don't open.", Exec("/usr/local/bin/mship-shell", &[])).soft(),
     check("phone", "phone.command", "The mship command", "Nothing of mothershipOS works from a terminal.", Exec("/usr/local/bin/mship", &[])).soft(),
     check("phone", "phone.systemctl", "Starting and stopping services", "Settings can't change services, and the phone can't be switched off from the screen.", Program("systemctl"))
         .covers(&["systemd-run", "udevadm", "timedatectl"]),

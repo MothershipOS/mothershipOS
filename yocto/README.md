@@ -83,9 +83,7 @@ such files, except the settings a phone is meant to change (`phone_files` in hos
 | `system.erofs` isn't the one built for another phone from the same sources | `mothership-images` |
 | `device.json`: a key misspelt, a panel fact unanswered | `mothership-images` |
 | a program the Rust sources, a unit or a script starts isn't in the images | `mothership-images` |
-| `mship-screen.service` or `mship-home.service` isn't enabled, or a compositor or its tools are in the images | `mothership-images` |
-| an icon the sources name isn't in `crates/mship-shell/icons`, all of them compiled into the shell | `mothershipos` |
-| an icon of GTK's own widgets is in neither GTK nor the shell; a character in the sources' texts is in no font of the images | `mothership-images` |
+| `mship-screen.service` or `mship-home.service` isn't enabled, or a compositor, its tools or GTK are in the images | `mothership-images` |
 | a library, a loader, a user, a unit or a folder something needs is missing | `mothership-images` |
 | a module loaded by name isn't in this kernel | `mothership-images` |
 | a device enabled in the device tree has no driver, or names firmware that isn't there (a file taken from the phone's own partitions at boot counts when its service's configuration names it and a unit fetches it) | `mothership-images` |

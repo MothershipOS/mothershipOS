@@ -1,6 +1,28 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
+# all but mship-shell, the older GTK screen: no image has it, and its code goes once mship-home has all its pages
+default-members = [
+    "crates/mothershipd",
+    "crates/mship",
+    "crates/mship-check",
+    "crates/mship-core",
+    "crates/mship-dev",
+    "crates/mship-devices",
+    "crates/mship-disk",
+    "crates/mship-handle-test",
+    "crates/mship-home",
+    "crates/mship-host",
+    "crates/mship-init",
+    "crates/mship-inputd",
+    "crates/mship-launch",
+    "crates/mship-liquid",
+    "crates/mship-presenter",
+    "crates/mship-screen",
+    "crates/mship-system",
+    "crates/mship-testguest",
+    "xtask",
+]
 
 [workspace.package]
 version = "2026.1.0"	# mothershipOS release 2026.1 (VERSION)

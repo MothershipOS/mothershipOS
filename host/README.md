@@ -17,7 +17,6 @@ images (`yocto/meta-mothership`).
 | `mothershipd` | `/usr/local/sbin/mothershipd` + `mothershipd.service` | the host daemon, owner of the live state: VMs, the handle registry and hardware handover, mship.power votes, VM sleep/wake and display power, CPU guard, host status and settings; API and events on `/run/mothership/mothershipd.sock` |
 | `mship-screen` | `/usr/local/sbin/mship-screen` + `mship-screen.service` | has the displays (DRM master) and lends each one as a DRM lease to the home screen or a VM's presenter |
 | `mship` | `/usr/local/bin/mship` | command line client of mothershipd (VMs, handover, screen, power) and screenshots |
-| `mship-shell` | `/usr/local/bin/mship-shell` | the touch UI (GTK 4 + libadwaita) |
 | `mship-home` | `/usr/local/bin/mship-home` | the home screen in liquid glass (Skia on the GPU): draws on its lease, reads touch and keyboard itself, with its own on-screen keyboard, terminal and screen timeout |
 | `mship-launch` | `/usr/local/bin/mship-launch` | runs a VM (crosvm) and its helpers from its `vm.json`, relays its console slots to the device services for the VM's whole life; stop: the guest's power button, then `crosvm stop` |
 | `mship-presenter` | `/usr/local/bin/mship-presenter` | a VM on a display through a DRM lease, zero-copy page flips, follows the guest's display power |
