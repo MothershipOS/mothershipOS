@@ -1,5 +1,6 @@
-//! The user's settings for a VM, `config/vms/<id>.json`: its name and its memory limit. Not in the VM's folder, which is
-//! its package's; gone with the VM ([`crate::vmdata::PLACES`]). `root` is the phone's / (a test has its own).
+//! The user's settings for a VM: its memory limit in `config/vms/<id>.json`, its name in `config/vm-names.json` (see
+//! [`crate::vmdata::USER_NAMES`]). Not in the VM's folder, which is its package's; gone with the VM
+//! ([`crate::vmdata::PLACES`], [`crate::vmdata::MAPS`]). `root` is the phone's / (a test has its own).
 //!
 //! Also the name to show for a VM ([`shown_name`]) and what a new one may be ([`check_name`]).
 
@@ -27,18 +28,24 @@ pub fn file(root: &Path, vm: &str) -> PathBuf {
     vmdata::at(root, DIR).join(format!("{vm}.json"))
 }
 
-fn read(root: &Path, vm: &str) -> BTreeMap<String, Value> {
-    std::fs::read_to_string(file(root, vm)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+fn names(root: &Path) -> PathBuf {
+    vmdata::at(root, vmdata::USER_NAMES)
+}
+
+fn read(file: &Path) -> BTreeMap<String, Value> {
+    std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 /// Whole or not at all, one writer at a time; what else is in the file stays.
-fn change(root: &Path, vm: &str, f: impl FnOnce(&mut BTreeMap<String, Value>)) -> io::Result<()> {
-    std::fs::create_dir_all(vmdata::at(root, DIR))?;
-    vmdata::change(&file(root, vm), None, f)
+fn change(file: &Path, f: impl FnOnce(&mut BTreeMap<String, Value>)) -> io::Result<()> {
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    vmdata::change(file, None, f)
 }
 
-fn set(root: &Path, vm: &str, key: &str, value: Option<Value>) -> io::Result<()> {
-    change(root, vm, |m| match value {
+fn set(file: &Path, key: &str, value: Option<Value>) -> io::Result<()> {
+    change(file, |m| match value {
         Some(v) => drop(m.insert(key.into(), v)),
         None => drop(m.remove(key)),
     })
@@ -46,30 +53,41 @@ fn set(root: &Path, vm: &str, key: &str, value: Option<Value>) -> io::Result<()>
 
 /// The most RAM the user gives the VM (MB); None: no limit of the user's.
 pub fn memory_limit(root: &Path, vm: &str) -> Option<u64> {
-    read(root, vm).get("memory_mb")?.as_u64()
+    read(&file(root, vm)).get("memory_mb")?.as_u64()
 }
 
 pub fn set_memory_limit(root: &Path, vm: &str, mb: Option<u64>) -> io::Result<()> {
-    set(root, vm, "memory_mb", mb.map(Value::from))
+    set(&file(root, vm), "memory_mb", mb.map(Value::from))
 }
 
-/// The name the user gave the VM ([`clean`]: one stored before, or by hand, may not be).
+/// The name the user gave the VM ([`clean`]: one stored before, or by hand, may not be). Without an entry of the names
+/// it may be `name` in the settings file, where it was kept before; an entry wins, also an empty one.
 pub fn user_name(root: &Path, vm: &str) -> Option<String> {
-    read(root, vm).get("name")?.as_str().map(clean).filter(|n| !n.is_empty())
+    let name = read(&names(root)).remove(vm).or_else(|| read(&file(root, vm)).remove("name"))?;
+    name.as_str().map(clean).filter(|n| !n.is_empty())
 }
 
-/// `name` as [`check_name`] made it; None: the package's again.
+/// `name` as [`check_name`] made it; None: the package's again (an empty entry, which says so).
 pub fn set_name(root: &Path, vm: &str, name: Option<&str>) -> io::Result<()> {
-    set(root, vm, "name", name.map(Value::from))
+    set(&names(root), vm, Some(Value::from(name.unwrap_or(""))))
 }
 
 /// The settings of `from` are `to`'s too (a VM that gets another id).
 pub fn copy(root: &Path, from: &str, to: &str) -> io::Result<()> {
-    let old = read(root, from);
-    if old.is_empty() {
-        return Ok(());
+    let old = read(&file(root, from));
+    if !old.is_empty() {
+        change(&file(root, to), |m| m.extend(old))?;
     }
-    change(root, to, |m| m.extend(old))
+    set(&names(root), to, read(&names(root)).remove(from))
+}
+
+/// The settings of `vm` are gone (they are another id's now).
+pub fn forget(root: &Path, vm: &str) -> io::Result<()> {
+    set(&names(root), vm, None)?;
+    match std::fs::remove_file(file(root, vm)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Takes no room, or shows nothing: format characters (soft hyphen, zero width, direction marks, tags), variant
@@ -138,13 +156,43 @@ mod tests {
         set_name(r, "a", None).unwrap();
         assert!(!file(r, "a").exists(), "nothing to say, no file");
         set_memory_limit(r, "a", Some(2048)).unwrap();
-        change(r, "a", |m| drop(m.insert("later".into(), true.into()))).unwrap();
+        change(&file(r, "a"), |m| drop(m.insert("later".into(), true.into()))).unwrap();
         set_name(r, "a", Some("Work")).unwrap();
         assert_eq!((memory_limit(r, "a"), user_name(r, "a").as_deref()), (Some(2048), Some("Work")));
         set_memory_limit(r, "a", None).unwrap();
         assert_eq!((memory_limit(r, "a"), user_name(r, "a").as_deref()), (None, Some("Work")));
         set_name(r, "a", None).unwrap();
-        assert_eq!(read(r, "a"), BTreeMap::from([("later".to_string(), Value::from(true))]));
+        assert_eq!(read(&file(r, "a")), BTreeMap::from([("later".to_string(), Value::from(true))]));
+    }
+
+    #[test]
+    fn an_older_mothershipd_that_writes_the_memory_limit_keeps_the_name() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        set_name(r, "a", Some("Work")).unwrap();
+        set_memory_limit(r, "a", Some(1024)).unwrap();
+        // what it writes, byte for byte: the file anew, with the limit or null
+        for (written, limit) in [("{\"memory_mb\":2048}\n", Some(2048)), ("{\"memory_mb\":null}\n", None)] {
+            std::fs::write(file(r, "a"), written).unwrap();
+            assert_eq!((memory_limit(r, "a"), user_name(r, "a").as_deref()), (limit, Some("Work")));
+        }
+        set_memory_limit(r, "a", Some(512)).unwrap();
+        assert_eq!((memory_limit(r, "a"), user_name(r, "a").as_deref()), (Some(512), Some("Work")));
+    }
+
+    #[test]
+    fn a_name_in_the_settings_file_is_read_until_the_names_say_otherwise() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(file(r, "a").parent().unwrap()).unwrap();
+        std::fs::write(file(r, "a"), r#"{"memory_mb": 2048, "name": "Old"}"#).unwrap();
+        assert_eq!(user_name(r, "a").as_deref(), Some("Old"));
+        set_name(r, "a", Some("New")).unwrap();
+        assert_eq!(user_name(r, "a").as_deref(), Some("New"));
+        // the package's name again: the old field stays in its file and stays unread
+        set_name(r, "a", None).unwrap();
+        assert_eq!((user_name(r, "a"), memory_limit(r, "a")), (None, Some(2048)));
+        assert!(std::fs::read_to_string(file(r, "a")).unwrap().contains("Old"));
     }
 
     #[test]
@@ -167,7 +215,10 @@ mod tests {
         set_name(r, "old", Some("Work")).unwrap();
         set_memory_limit(r, "old", Some(1024)).unwrap();
         copy(r, "old", "new").unwrap();
-        assert_eq!(read(r, "new"), read(r, "old"));
+        assert_eq!((memory_limit(r, "new"), user_name(r, "new").as_deref()), (Some(1024), Some("Work")));
+        forget(r, "old").unwrap();
+        assert_eq!((memory_limit(r, "old"), user_name(r, "old"), file(r, "old").exists()), (None, None, false));
+        assert_eq!(user_name(r, "new").as_deref(), Some("Work"));
     }
 
     #[test]

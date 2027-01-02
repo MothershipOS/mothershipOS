@@ -366,7 +366,7 @@ fn rename(from: &str, to: &str) -> Res<()> {
     }
     std::fs::rename(&old, &new).map_err(|e| format!("{}: {e}", new.display()))?;
     installed::forget(Path::new(installed::RECORDS), from);
-    let _ = std::fs::remove_file(vmconf::file(Path::new("/"), from));
+    let _ = vmconf::forget(Path::new("/"), from);
     println!("{from} is {to} now");
     Ok(())
 }

@@ -112,7 +112,8 @@ fn mounted<'a>(mountinfo: &'a str, dir: &Path) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mship_core::vmdata::{HARDWARE, PLACES};
+    use mship_core::vmconf::user_name;
+    use mship_core::vmdata::{HARDWARE, PLACES, USER_NAMES};
     use std::path::PathBuf;
 
     struct Tmp(PathBuf);
@@ -142,6 +143,7 @@ mod tests {
         }
         put(&at(&t, HARDWARE), &format!(r#"{{"cameras": "a", "usb": "{VMS}/a", "location": "a-2", "speaker": "host"}}"#));
         put(&at(&t, mship_core::check::VM_TESTS), r#"{"a": {"time": 1}, "a-2": {"time": 2}}"#);
+        put(&at(&t, USER_NAMES), r#"{"a": "Work", "a-2": "Play"}"#);
         put(&at(&t, "/var/lib/mothership/fingerprint/tz-store.bin"), "every VM's");
         Tmp(t)
     }
@@ -162,7 +164,18 @@ mod tests {
         let json = |f: &str| serde_json::from_str::<Value>(&std::fs::read_to_string(at(t, f)).unwrap()).unwrap();
         assert_eq!(json(HARDWARE), serde_json::json!({"location": "a-2", "speaker": "host"}));
         assert_eq!(json(mship_core::check::VM_TESTS), serde_json::json!({"a-2": {"time": 2}}));
+        assert_eq!(json(USER_NAMES), serde_json::json!({"a-2": "Play"}));
         assert!(at(t, "/var/lib/mothership/fingerprint/tz-store.bin").exists());
+    }
+
+    #[test]
+    fn a_new_vm_of_a_removed_ones_id_has_not_its_name() {
+        let t = phone("names");
+        put(&at(&t.0, "/var/lib/mothership/config/vms/a.json"), r#"{"name": "Older"}"#);
+        assert_eq!(user_name(&t.0, "a").as_deref(), Some("Work"));
+        remove_in(&t.0, "a", &|_| false).unwrap();
+        put(&at(&t.0, VMS).join("a/vm.json"), "{}");
+        assert_eq!((user_name(&t.0, "a"), user_name(&t.0, "a-2").as_deref()), (None, Some("Play")));
     }
 
     #[test]

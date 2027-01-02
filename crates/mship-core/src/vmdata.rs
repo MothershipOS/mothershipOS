@@ -22,7 +22,7 @@ const LOCKS: &str = "/run/mothership/changing";
 pub const PLACES: &[&str] = &[
     "/var/lib/mothership/installed/{vm}.json",
     "/var/lib/mothership/installed/{vm}.tmp",
-    // the user's settings for it: its name, its memory limit
+    // the user's settings for it: its memory limit (its name: USER_NAMES)
     "/var/lib/mothership/config/vms/{vm}.json",
     "/var/lib/mothership/config/vms/{vm}.json.tmp",
     "/var/lib/mothership/config/vms/{vm}.tmp",
@@ -45,8 +45,11 @@ pub const PLACES: &[&str] = &[
 
 /// Which hardware is whose: {group: VM}
 pub const HARDWARE: &str = "/var/lib/mothership/config/hardware.json";
+/// The names the user gave VMs: {VM: name}. Not in a VM's settings file: an older mothershipd writes that one anew with
+/// the memory limit alone.
+pub const USER_NAMES: &str = "/var/lib/mothership/config/vm-names.json";
 /// JSON files with entries for several VMs, and whether an entry's value (else its key) names the VM.
-pub const MAPS: &[(&str, bool)] = &[(HARDWARE, true), (crate::check::VM_TESTS, false)];
+pub const MAPS: &[(&str, bool)] = &[(HARDWARE, true), (crate::check::VM_TESTS, false), (USER_NAMES, false)];
 
 /// A phone path under `root` (the phone's is /, a test has its own).
 pub fn at(root: &Path, p: &str) -> PathBuf {

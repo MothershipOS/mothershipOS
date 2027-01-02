@@ -38,7 +38,8 @@ mship-system vm-install <store>/pixelos-17/package.tar.xz --from pixelos
 Only for the same VM: another system's data (PixelOS 16's for 17) isn't checked for.
 
 ## The user's name and memory limit
-Both are settings of the user's, not the package's: `/var/lib/mothership/config/vms/<id>.json`. An update keeps them. The
+Both are settings of the user's, not the package's: the limit in `/var/lib/mothership/config/vms/<id>.json`, the names in
+`/var/lib/mothership/config/vm-names.json`. An update keeps them. The
 name is set with `mship vm rename <id> <name>` (`vm.rename` of mothershipd; `""`: the package's again), 40 characters at
 most and no other VM's. It is only what is shown: the id and the folder stay.
 

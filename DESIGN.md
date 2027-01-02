@@ -111,6 +111,7 @@ as long as something measured is in view. Below a sheet a graph is part of the p
 - `term/`: `alacritty_terminal` (Apache-2.0) on a pty of our own, read in the event loop. One shell, which goes on when its page is left.
 
 ## Renaming
-The user's name is a setting of the VM, `name` in `/var/lib/mothership/config/vms/<id>.json`, next to its memory limit: outside the
+The user's name is a setting of the VM, in `/var/lib/mothership/config/vm-names.json` (not in its settings file, which an older
+mothershipd writes anew with the memory limit alone; a `name` there counts while there is no entry): outside the
 VM's folder, which belongs to its package, and gone with the VM. `vm.rename {vm, name}`; an empty name goes back to the package's.
 Id and folder never change.
