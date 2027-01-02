@@ -425,7 +425,7 @@ impl Sim {
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
-    use crate::sim::tests::{ask, of, wait};
+    use crate::sim::answers::{ask, of, wait};
 
     fn assign(item: &str, owner: &str) -> Op {
         Op::HandoverAssign { item: item.into(), owner: owner.into() }

@@ -74,7 +74,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::tests::{ask, of};
+    use crate::sim::answers::{ask, of};
 
     #[test]
     fn every_country_and_time_zone_is_there_and_a_choice_stays() {

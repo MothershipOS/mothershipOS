@@ -293,7 +293,7 @@ impl Sim {
 mod tests {
     use super::*;
     use crate::daemon::Daemon;
-    use crate::sim::tests::{answer, ask, of, wait};
+    use crate::sim::answers::{answer, ask, of, wait};
 
     fn connect(ssid: &str, password: &str) -> Op {
         Op::WifiConnect { ssid: ssid.into(), password: password.into() }

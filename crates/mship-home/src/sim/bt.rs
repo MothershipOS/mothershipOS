@@ -246,7 +246,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::tests::{ask, of, wait};
+    use crate::sim::answers::{ask, of, wait};
 
     fn status(s: &mut Sim) -> BtStatus {
         of(ask(s, 30.0, Op::BtStatus).unwrap())

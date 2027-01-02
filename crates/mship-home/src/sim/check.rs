@@ -153,7 +153,7 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::tests::{of, wait};
+    use crate::sim::answers::{of, wait};
     use mship_core::api::Op;
 
     #[test]
