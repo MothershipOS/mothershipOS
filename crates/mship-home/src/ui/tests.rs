@@ -532,6 +532,21 @@ fn back_twice_in_a_hurry_goes_two_levels_up_and_a_page_can_open_while_one_leaves
 }
 
 #[test]
+fn the_home_screen_never_shines_through_a_page_on_its_way() {
+    let mut r = Run::new("3");
+    for a in [Act::Settings, Act::Back] {
+        r.act(a);
+        for _ in 0..90 {
+            r.now += 1.0 / 60.0;
+            let all = r.frame().scene.unwrap().items;
+            let says = |s: &str| all.iter().any(|i| matches!(i, Item::Text(t) if t.text == s));
+            let slab = all.iter().any(|i| matches!(i, Item::Glass(g) if g.shapes[0].rect.w > 700.0));
+            assert_eq!(says("PixelOS") && says("Phone"), slab);
+        }
+    }
+}
+
+#[test]
 fn a_swipe_from_the_left_edge_takes_the_page_along() {
     let mut r = Run::open(Place::Phone);
     r.touch(vec2(6.0, 400.0), vec2(40.0, 0.0));

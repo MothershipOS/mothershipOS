@@ -12,7 +12,7 @@ use super::layout;
 use super::place::Place;
 use super::scroll::Scroll;
 use super::sheet::Sheet;
-use crate::input::Input;
+use crate::input::{Input, Stroke};
 
 /// What is on a sheet, or a full page.
 pub trait Page {
@@ -24,6 +24,10 @@ pub trait Page {
     fn slide(&mut self, _cx: &Cx, _a: &Act, _k: f32, _end: bool, _fx: &mut Fx) {}
     /// Typed text and keys but Back; false: not wanted.
     fn typed(&mut self, _cx: &Cx, _i: &Input, _fx: &mut Fx) -> bool {
+        false
+    }
+    /// A key with all that is held with it, before it is made [`Page::typed`] or [`Page::back`] of: true: that is all.
+    fn stroke(&mut self, _cx: &Cx, _s: &Stroke, _fx: &mut Fx) -> bool {
         false
     }
     /// True: it went back by itself (a field, a question); false: it closes.
@@ -139,9 +143,13 @@ impl Full {
         self.scroll.pos * self.k()
     }
 
+    /// Move on, before it is asked what is seen of it and of what lies below.
+    pub fn step(&mut self, cx: &Cx, out: &mut Out) {
+        out.spring(cx, &mut self.open, cx.theme.motion.spring_time, 1.0);
+    }
+
     pub fn draw(&mut self, cx: &Cx, out: &mut Out) {
         let (t, m) = (cx.theme, &cx.m);
-        out.spring(cx, &mut self.open, t.motion.spring_time, 1.0);
         let k = self.k();
         self.scroll.step(cx.dt, t.motion.scroll_friction);
         let all = rect(0.0, 0.0, m.size.x, m.size.y);

@@ -40,6 +40,7 @@ use serde_json::Value;
 use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::input::{Input, Key};
 use crate::model::{Feed, Model, State, blocked, way_back};
+use crate::term;
 use home::Home;
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
@@ -164,6 +165,8 @@ pub struct App {
     dirty: bool,
     asks: HashMap<Ticket, Ask>,
     wishes: Vec<Wish>,
+    /// the shell behind the terminal's page
+    term: term::Handle,
     home: Home,
     /// over the home screen, the last one on top
     pages: Vec<Full>,
@@ -218,6 +221,7 @@ impl App {
             dirty: false,
             asks: HashMap::new(),
             wishes: vec![],
+            term: term::Handle::new(term::Source::picture()),
             home: Home::default(),
             pages: vec![],
             sheet: None,
@@ -244,6 +248,11 @@ impl App {
 
     pub fn daemon(&self) -> &dyn Daemon {
         &*self.daemon
+    }
+
+    /// A picture's bytes until the backend gives it a real shell, and waits for that.
+    pub fn terminal(&self) -> term::Handle {
+        self.term.clone()
     }
 
     /// since the last call
@@ -279,7 +288,9 @@ impl App {
                 None => self.scroll().wheel(d),
             },
             Input::Stroke(s) => {
-                if let Some(i) = s.plain() {
+                let mut taken = false;
+                self.with_live(now, |p, cx, fx| taken = p.stroke(cx, &s, fx));
+                if let Some(i) = s.plain().filter(|_| !taken) {
                     self.input(i, now);
                 }
             }
@@ -533,7 +544,7 @@ impl App {
         self.close_sheet();
         self.serial += 1;
         self.scroll().fling(0.0);
-        self.pages.push(Full::new(place.page(), place, self.serial, under));
+        self.pages.push(Full::new(place.page(&self.term), place, self.serial, under));
     }
 
     fn close_page(&mut self, i: usize) {
@@ -818,6 +829,7 @@ impl App {
         // a motion that begins now has not been going on since the last frame, which may be minutes ago
         let dt = if self.moving { (now - self.last).clamp(0.0, 1.0) as f32 } else { 0.0 };
         self.last = now;
+        self.term.look_away();
         self.metrics = Metrics::new(screen, &self.theme);
         self.incoming(now);
         self.dirty |= crate::icons::collect();
@@ -858,6 +870,7 @@ impl App {
         let cx = cx!(self, now, dt);
         self.home.sync(&cx);
         // what a page covers isn't drawn; the home screen and the pages never have a finger for the one above them
+        self.pages.iter_mut().for_each(|p| p.step(&cx, &mut out));
         let first = self.pages.iter().rposition(Full::covers);
         let top = self.pages.iter().rposition(|p| !p.closing);
         let sheets = || self.pages.iter().filter_map(|p| p.under.as_ref()).chain(&self.sheet).filter(|s| !s.hidden());
