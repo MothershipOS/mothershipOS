@@ -46,6 +46,8 @@ pub struct Hit {
     /// only the circle in it
     pub round: bool,
     pub clip: Option<Rect>,
+    /// a slider: where the finger is in this, from left to right, is its value
+    pub slide: Option<Rect>,
     pub act: Act,
 }
 
@@ -129,7 +131,11 @@ impl Out {
     }
 
     pub fn hit(&mut self, rect: Rect, round: bool, act: Act) {
-        self.hits.push(Hit { rect, round, clip: self.clips.last().copied().flatten(), act });
+        self.hits.push(Hit { rect, round, clip: self.clips.last().copied().flatten(), slide: None, act });
+    }
+
+    pub fn slide(&mut self, rect: Rect, track: Rect, act: Act) {
+        self.hits.push(Hit { rect, round: false, clip: self.clips.last().copied().flatten(), slide: Some(track), act });
     }
 
     /// `role` and `who` name the line: the same names, another text: the letters flow.

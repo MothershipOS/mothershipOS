@@ -7,6 +7,7 @@
 //! - [`scroll`], [`field`], [`toast`]
 
 pub mod add;
+pub mod cards;
 pub mod field;
 pub mod home;
 pub mod kit;
