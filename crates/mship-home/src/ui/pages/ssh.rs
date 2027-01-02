@@ -31,6 +31,7 @@ const KEY_MAX: usize = 4096;
 const ENABLED: Act = Act::Page("enabled");
 /// agreed to, on the question
 const OFF: Act = Act::Page("off");
+const USB_AGREED: Act = Act::Page("usb-agreed");
 const USB: Act = Act::Page("usb");
 const ALL: Act = Act::Page("all");
 const PASSWORD_AUTH: Act = Act::Page("password-auth");
@@ -613,6 +614,20 @@ impl Page for Ssh {
         } else if !c.enabled && (*a == USB || *a == ALL || *a == PASSWORD_AUTH || *a == ROOT_LOGIN) {
             // dead while the server is off
         } else if *a == USB && c.listen != "usb" {
+            // whoever works on the phone over its Wi-Fi is cut off; without an address there nobody can
+            if cx.model.host.as_ref().is_some_and(|h| h.wifi.ip.is_none()) {
+                self.change("listen", "usb", fx);
+            } else if self.set.is_none() {
+                fx.sheet(Question {
+                    symbol: "usb",
+                    title: "Reachable over USB only?".into(),
+                    text: "SSH over Wi-Fi stops. Whoever works that way is cut off until this is changed back.".into(),
+                    verb: "USB only",
+                    tone: Tone::Main,
+                    act: USB_AGREED,
+                });
+            }
+        } else if *a == USB_AGREED {
             self.change("listen", "usb", fx);
         } else if *a == ALL && c.listen != "all" {
             self.change("listen", "all", fx);
@@ -756,8 +771,13 @@ mod tests {
     fn every_switch_sends_its_key_and_value() {
         let mut r = open("3");
         for a in [PASSWORD_AUTH, ROOT_LOGIN, USB] {
-            r.tap(a);
+            r.tap(a.clone());
             r.pass(0.5);
+            if a == USB {
+                r.pass(0.5);
+                r.tap(Act::Page("yes"));
+                r.pass(0.5);
+            }
         }
         assert_eq!(sets(&r), [set("password-auth", "on"), set("root-login", "off"), set("listen", "usb")]);
         assert!(!r.says("192.0.2.23"), "USB only: {:?}", r.texts());
@@ -785,13 +805,34 @@ mod tests {
     }
 
     #[test]
+    fn usb_only_asks_while_the_phone_has_a_wifi_address() {
+        let mut r = open("3");
+        r.tap(USB);
+        r.pass(1.0);
+        assert!(r.sheet() && r.says("SSH over Wi-Fi stops") && sets(&r).is_empty(), "{:?}", r.texts());
+        r.tap(Act::Page("no"));
+        r.pass(1.0);
+        assert!(!r.sheet() && sets(&r).is_empty() && r.says("192.0.2.23"));
+        r.tap(USB);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(1.0);
+        assert_eq!(sets(&r), [set("listen", "usb")]);
+        // without a Wi-Fi there is nobody to cut off
+        let mut r = open("offline");
+        r.tap(USB);
+        r.pass(1.0);
+        assert!(!r.sheet() && sets(&r) == [set("listen", "usb")], "{:?}", r.texts());
+    }
+
+    #[test]
     fn a_refused_switch_goes_back_and_says_why() {
         let mut r = open("errors");
         let was = r.texts();
         for (a, key) in [(ENABLED, "enabled"), (PASSWORD_AUTH, "password-auth"), (USB, "listen")] {
             r.tap(a.clone());
             r.pass(1.0);
-            if a == ENABLED {
+            if a == ENABLED || a == USB {
                 r.tap(Act::Page("yes"));
                 r.pass(1.0);
             }
