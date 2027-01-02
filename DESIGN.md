@@ -1,22 +1,22 @@
 # mothershipOS home: design
 
-The touch UI in liquid glass: a home screen with one large pill per VM, and the VMs' pages. Everything a frame shows is drawn
-by the GPU. The rest of the shell (settings, store, terminal, a VM's hardware) stays in the GTK shell for now and opens from
-here.
+The touch UI in liquid glass: a home screen with one large pill per VM, and everything else the phone is set up with: the VMs' pages,
+the phone's settings, the store, hardware, a terminal, a keyboard on the screen. Everything a frame shows is drawn by the GPU. Who owns
+the display is in [docs/screen.md](docs/screen.md).
 
 ## Parts
 | Crate | What | Knows |
 |---|---|---|
 | `mship-liquid` | theme, scene, fonts, springs, the renderer, pictures without a window | Skia on GLES; no window system, no mothershipd |
-| `mship-home` | model, mothershipd or a simulation, input, screens, backends | scene and theme; only `backend/` knows Wayland |
+| `mship-home` | model, mothershipd or a simulation, input, screens, terminal, backends | scene and theme; only `backend/` knows DRM, evdev and, for a window, Wayland |
 
 ```
 mothershipd / sim --Incoming--> ui::App --Scene--> render::Renderer --> bound framebuffer
-backend --Input, time, size--> ui::App --Wish--> backend (keyboard, a GTK page)
+backend --Input, time, size--> ui::App --Wish--> backend
 theme.toml --reload--> App and Renderer
 ```
 - Lengths are dp: the screen is `layout.width_dp` (393) wide.
-- `ui` is pure: no clock, no GL, no Wayland. Time comes in, a scene goes out, so tests and recordings are exact.
+- `ui` is pure: no clock, no GL, no window system. Time comes in, a scene goes out, so tests and recordings are exact.
 - Time only moves forward in seconds; springs are exact for any step.
 - A backend draws when `Next` says so, or when the renderer says text still flows. `Idle` = no frame at all.
 
@@ -25,7 +25,7 @@ Skia draws everything, on the GPU only (`skia-safe` 0.159.0, MIT; Skia itself BS
 Skia's; the glass and the liquid text are our own shaders in it (SkSL runtime effects, `Mesh`). Without a GPU context there is an
 error, never a picture drawn by the CPU.
 
-Ganesh on GLES: freedreno's GLES is what both phones already run, one EGL context serves a Wayland surface and a GBM one, and Ganesh
+Ganesh on GLES: freedreno's GLES is what both phones already run, one EGL context serves a GBM surface and a window, and Ganesh
 is what has run on Adreno for years. Ganesh on Vulkan and Graphite would bring a second driver (turnip) and, with Graphite, a young
 backend, for gains (many draws, many threads) that a frame with a handful of draws doesn't have.
 
@@ -38,13 +38,16 @@ end once, the vertex shader moves them.
 | blur (of the background, of a page) | 1/4, 1/8, 1/16 of the screen, by halves | with the picture it is made from |
 | text field (drops added up) | half float, one atlas for all lines that need it | only lines that are new, changed or flow |
 | text light | 1/4 of the atlas | the same |
-| text (edge, glow, slope) | 8 bits; a texture a line at rest, a shared one while it flows | the same |
-| page (what lies below a sheet) | 1/2 | when a sheet opens, or the page below changes or its text flows |
+| text (edge, glow, slope) | 8 bits; all lines that are new in a frame share one, flowing ones another | the same |
+| page (what lies below a sheet, or rests below something that moves) | full size | once, and when something on it changes |
 | screen: background, glass, text, pictures | full size, one pass | every frame that is due |
 
 One full-size pass a frame, no reading back of it and no `saveLayer`: what a tile GPU (Adreno 630/650) is good at. Opacity and the
 soft edge of a clip are in each item's own shader. Glass samples the blur steps, so blur costs a few texture lookups per pixel. A
 scene at rest is the screen pass alone, and no frame at all when nothing asks for one.
+
+What rests is drawn once: everything before an `Item::Backdrop` (a sheet over it) or an `Item::Still` (something small that moves all
+the time) becomes a picture that is kept until an item on it changes. So a sheet on its way costs less than the home screen does.
 
 The half floats are RGBA16F: Ganesh doesn't draw into RG16F on GLES. Drops are added up with plain `SrcOver` and an alpha of 0,
 because `Plus` on a float target makes Ganesh read the target. Without half floats it is 8 bits and less smooth; which formats were
@@ -53,8 +56,8 @@ taken is in the log and in the bench. Software GL is refused (`MSHIP_SOFTWARE_GL
 Every shader is made before the first frame is shown (`Renderer::warm_up`; a test checks that none is made later). Skia has no cache
 on disk for them here, Mesa has its own (`MESA_SHADER_CACHE_DIR`).
 
-Budget on the phone: 8 ms for polaris (60 Hz), 6 ms for the nio (90 Hz). Not measured there yet: `mship-liquid-bench` prints each
-pass; PC numbers say nothing about the phone.
+Budget on the phone: 60 Hz on polaris, 90 Hz on the nio. `mship-liquid-bench` prints GPU and CPU time of each kind of frame and of each
+pass; PC numbers say nothing about the phone. polaris (Adreno 630): 3 pills at rest 4 ms GPU and 4 ms CPU, 8 pills 6 and 6.
 
 **Glass** has thickness: a signed distance to the union of up to 8 rounded rectangles (smooth minimum: they flow together like
 drops) gives a height with a curved bevel, that gives a normal, and the normal bends what is behind (by thickness), splits colours
@@ -64,7 +67,9 @@ glass doesn't see the pixels below it: it takes that glass's colour, its liquid'
 **Liquid text**: a terminal bitmap font, each pixel a drop. A drop is a B-spline, and those of neighbours add up to exactly one: a
 straight stroke has a straight edge, corners are round, holes in letters stay open. Smaller drops join pixels that touch only at a
 corner. The surface is a level of the sum; the field also gives the slope (highlights) and the light around. A changed text sends its
-drops to the new letters; those too many or too few sink or rise, as a whole stroke.
+drops to the new letters; those too many or too few sink or rise, as a whole stroke. A new text is simply there.
+
+**A terminal** (`Item::Grid`) is the same font as it is, pixel by pixel, in one draw: nothing flows or glows.
 
 ## Keys
 - Every key press, from a real keyboard or ours on the screen, is `Input::Stroke(Stroke { typed, mods })`: `Stroke::text("c", mods)` or
@@ -74,19 +79,24 @@ drops to the new letters; those too many or too few sink or rise, as a whole str
 - A page asks for the keyboard with `Wish::Keyboard(Some(kind))` and lets go of it with `None`; `keyboard::Kind` is `Text`, `Password`, `Number`,
   `Url` or `Terminal`.
 
-## Who owns what
-| Files | Owner |
-|---|---|
-| `mship-liquid/src/{render,offscreen}*`, shaders, the bench | renderer |
-| `mship-liquid/src/theme.rs`, `theme.toml` | theme |
-| `mship-liquid/src/font.rs`, `fonts/` | font |
-| `mship-home/src/ui/`, `model.rs`, `icons.rs` | UI |
-| `mship-home/src/{backend,broker,sim,main,daemon,input}*`, the GTK shell's `--page`, `docs/` | platform |
-| Skia in the images: `yocto/` recipe, `docs/skia.md` | skia |
-| renaming in `mship-core`, `mothershipd`, `mship`, `mship-system` | renaming |
+## Pages and sheets
+- `ui/page.rs`: trait `Page`. A page draws itself from the model into an `Out` (items and what can be touched), answers taps (`act`), sliders
+  (`slide`) and keys (`typed`), and asks for things through `Fx`: `ask` a request whose answer comes to `answer`, `sheet` a question or a
+  form, `go` to a `Place`, `wish`, `say`. It is told when it is `closed`.
+- `ui/place.rs` has the names of all full pages, `ui/pages/` one file each. A full page lies on a stack over the home screen; its title
+  stands beside the way back.
+- `ui/sheet.rs`: the one bottom sheet, for a VM's page, adding, the power menu and every question. It comes from below as one piece with
+  its content complete, hangs on the finger, and turns into the next content instead of closing for it.
+- `ui/cards.rs`: what pages are made of (cards, rows, switches, sliders, choices, tiles, paragraphs). Texts to read are calm; titles,
+  values and what is changing are liquid.
+- Nothing that can't be undone happens without a question. What mothershipd refuses is said where it was asked, and the old value is back.
+- Every page works without mothershipd, without the hardware (`device.json` has none) and with a phone full of it: the simulation has a
+  scene for each (`--sim=<scene>`), and `shots()` of a page names the pictures `examples/shot.rs` takes of it.
 
-`scene.rs`, `geom.rs`, `daemon.rs`, `model.rs`, `input.rs` and `App`'s functions are the borders: a change there is told to everybody
-it concerns first.
+## Keyboard and terminal
+- `ui/keyboard.rs`: our own keyboard on the screen, English and German, one layout for each `Kind`. It lifts what is typed in on one curve.
+  Nothing typed is kept; while a password can be read, no screenshot is given out.
+- `term/`: `alacritty_terminal` (Apache-2.0) on a pty of our own, read in the event loop. One shell, which goes on when its page is left.
 
 ## Renaming
 The user's name is a setting of the VM, `name` in `/var/lib/mothership/config/vms/<id>.json`, next to its memory limit: outside the
