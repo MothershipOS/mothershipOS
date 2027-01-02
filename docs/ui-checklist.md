@@ -202,7 +202,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Class names: Screen, Touchscreen, Screen on and off, Graphics; others by area title | `display, touch, display-power, gpu`; audio→sound, bt→bluetooth, modem→cellular, gnss→location, camera→cameras, net-shared→internet, keys→buttons | selfcheck.rs:118,132 | else the class itself; new: ui/pages/check.rs
 - [x] "The rest", folded with counts: `Can't tell (N)` `only trying it shows`, `Not on this phone (N)` `nothing to repair`, `In order (N)` | `state` unknown / not_here / ok | selfcheck.rs:191 | empty ones left out; new: ui/pages/check.rs
 - [x] Opened: each item's title, with its area (and for the first two, what was found) | `area title`, `detail` | selfcheck.rs:86 | new: ui/pages/check.rs
-- [ ] "Needs attention" on a VM's page: a row per problem, tap opens Self check | `check.run`: blocking items of area `run` with no `vms`, plus missing items naming the VM | selfcheck.rs:210 | hidden when none or on error; asked once per page; `check::Notice` is there (ui/pages/check.rs), the page doesn't draw it yet
+- [x] "Needs attention" on a VM's page: a row per problem, tap opens Self check | `check.run`: blocking items of area `run` with no `vms`, plus missing items naming the VM | selfcheck.rs:210 | hidden when none or on error; asked once per page; new: `check::Notice` (ui/pages/check.rs) on the VM's sheet (ui/vmpage.rs)
 - [x] "Needs attention" in the store, likewise | blocking items of area `install` | selfcheck.rs:219 | new: ui/pages/store.rs `attention`, check::Notice; grows in above the list, not while searching
 
 ## About
@@ -257,7 +257,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Running or asleep: Stop | `vm.stop` | vm.rs:371,375 | no question; toast `Stopping <name>…`; new: ui/vmpage.rs; no toast
 - [x] Asleep: Wake | `vm.wake reason="user"` | vm.rs:370 | `<id> is not asleep`; new: ui/vmpage.rs
 - [x] No actions while busy | `VmInfo.busy` | vm.rs:368 | new: ui/vmpage.rs: `One moment…`
-- [ ] "Needs attention" (see Self check) | `check.run` | vm.rs:308 |
+- [x] "Needs attention" (see Self check) | `check.run` | vm.rs:308 | new: ui/vmpage.rs
 - [x] "Not working": per hardware group that stopped working, its label and why, red sign, full text | `handover.states` with `trouble` | vm.rs:379 | hidden when none; new: ui/vmpage.rs: amber warning cards
 - [x] "Hardware" (next section) | - | vm.rs:313 | new: ui/vmpage.rs row, ui/pages/hardware.rs
 - [x] Performance CPU `N % of one core` | `resources.vms[dir=id].ticks` delta / CLK_TCK / dt | vm.rs:417 | every 2 s, and once on opening; `…` until the second answer; new: ui/vmpage.rs CPU tile, which says of how much (all cores)
@@ -312,7 +312,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Toasts, 4 s | - | main.rs:100 | new: ui/toast.rs: 4 s and a little more for a long one
 - [x] A refused request is a toast with mothershipd's sentence | `{ok:false,error}` | main.rs:104,117 | many polls swallow errors instead (noted per line); new: ui/mod.rs; pages also say it where it was touched
 - [x] `mothershipd is not running` / `mothershipd restarted` / `unexpected answer: …` | - | broker.rs:91,192,207 | requests have no timeout; new: broker.rs; an answer that can't be read is only logged
-- [ ] "Needs attention" on the store and a VM's page | `check.run` | selfcheck.rs:210 | the store: new: ui/pages/store.rs `attention`
+- [x] "Needs attention" on the store and a VM's page | `check.run` | selfcheck.rs:210 | new: ui/pages/store.rs `attention`, ui/vmpage.rs `notice`
 - [x] Anything mothershipd changes shows at once on the open page | `subscribe topics=["power","vms","handover","host","handles","keys"]`, `cpu` while its page is open | main.rs:578; broker.rs:62 | new: broker.rs, ui/mod.rs; `cpu` while a page that wants it is open
 
 ## Behaviour everywhere: reconnecting and resting
