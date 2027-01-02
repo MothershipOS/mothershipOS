@@ -338,6 +338,13 @@ fn a_home_screen_that_never_comes_is_told_on_the_panel() {
     assert_eq!((p.shows(P), p.lights), (Shows::Black, 0));
     p.later(2.0);
     assert_eq!((p.shows(P), p.lights), (Shows::Note, 1));
+    // off and on, by hand or after it went dark by itself: it is there at once
+    for off in [1.0, READ + 1.0] {
+        p.later(off);
+        p.power(false);
+        p.power(true);
+        assert_eq!(p.shows(P), Shows::Note);
+    }
     // late is better than never
     p.want(1, UI, P);
     p.show(1, P);
@@ -397,8 +404,15 @@ fn the_note_doesnt_burn_for_ever() {
     assert!(p.dark == [P] && !p.o.pipes.lit[P] && p.o.due().is_none());
     p.later(10.0 * READ);
     assert_eq!(p.dark.len(), 1);
+    // who switches it on reads it again, and it goes dark again
     p.power(true);
-    assert_eq!(p.shows(P), Shows::Black);
+    assert_eq!(p.shows(P), Shows::Note);
+    p.later(READ + 1.0);
+    assert_eq!(p.dark.len(), 2);
+    // a home screen that waits comes first
+    p.want(1, UI, P);
+    p.power(true);
+    assert_eq!(p.lent(P).as_deref(), Some(UI));
 }
 
 #[test]

@@ -414,7 +414,10 @@ impl<P: Pipes> Owner<P> {
     }
 
     fn power(&mut self, output: &str, on: bool, now: f64) -> Result<(), String> {
+        let comes = self.wants.iter().any(|w| w.who == UI && w.output == output);
         let d = self.displays.get_mut(output).ok_or_else(|| format!("there is no display {output}"))?;
+        // what the note says is still so, until a home screen comes
+        let note = d.note && !comes;
         if let Some(l) = d.loan.as_ref().filter(|l| l.who != UI && (!on || d.on)) {
             return if on { Ok(()) } else { Err(format!("{} has the display", l.who)) };
         }
@@ -427,7 +430,7 @@ impl<P: Pipes> Owner<P> {
         }
         let Some(l) = &d.loan else {
             if on {
-                self.own(output, false, now);
+                self.own(output, note, now);
                 self.settle(output, now);
                 return Ok(());
             }
