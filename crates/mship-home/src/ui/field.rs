@@ -96,6 +96,7 @@ impl Field {
         }
         if focused {
             out.focus = Some(r);
+            out.before = (!self.masked).then(|| self.text[..self.caret].iter().map(|l| l.0).collect());
             let x = r.x + caret(&shown, face, self.caret - from) as f32 * px;
             out.solid(rect(x - 1.0, r.center().y - 13.0, 2.5, 26.0), 1.25, t.text.bright);
         }

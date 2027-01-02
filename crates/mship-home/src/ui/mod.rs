@@ -11,7 +11,9 @@
 pub mod add;
 pub mod cards;
 pub mod field;
+pub mod glide;
 pub mod home;
+pub mod keyboard;
 pub mod kit;
 pub mod layout;
 pub mod page;
@@ -33,7 +35,7 @@ use mship_core::api::{Op, ShowResult, StoreList, StoreStatus, Topic};
 use mship_core::status::RegionStatus;
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Rect, Vec2, vec2};
-use mship_liquid::scene::{Item, Material, Next, Scene};
+use mship_liquid::scene::{Item, Next, Scene};
 use mship_liquid::theme::Theme;
 use serde_json::Value;
 
@@ -42,18 +44,20 @@ use crate::input::{Input, Key};
 use crate::model::{Feed, Model, State, blocked, way_back};
 use crate::term;
 use home::Home;
+pub use keyboard::Kind;
+use keyboard::Keyboard;
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
 use page::{Full, Page};
 use place::Place;
-use sheet::{Origin, Sheet};
+use sheet::{Of, Sheet};
 use toast::Toast;
 
 /// What the UI wants from its surroundings; the backend does it, a test looks at it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wish {
-    /// show or hide the on-screen keyboard
-    Keyboard(bool),
+    /// the on-screen keyboard, for what is typed now, or none. It is drawn here: no backend hears of it
+    Keyboard(Option<Kind>),
     /// a page of the GTK shell, the fallback: nothing here asks for one now: its `--page` argument (`phone`, `store`, `store:<search>`, `vm:<id>`, `terminal`)
     Page(String),
 }
@@ -152,6 +156,7 @@ const SLOP: f32 = 9.0;
 /// a swipe to the right from here (dp from the left edge) goes back
 const EDGE: f32 = 20.0;
 const LONG_PRESS_S: f64 = 0.5;
+const FRAME_S: f64 = 1.0 / 60.0;
 /// how late a changed time may be noticed
 const CLOCK_S: f64 = 10.0;
 
@@ -193,15 +198,21 @@ pub struct App {
     serial: u64,
     /// what the open page subscribed to
     topics: Vec<Topic>,
-    /// the on-screen keyboard is wanted
-    keyboard: bool,
-    /// the last thing tapped, and when: a sheet grows out of it
-    tapped: (Rect, f64),
+    /// over pages and sheets
+    keyboard: Keyboard,
+    /// it was shown just now, and has not been told what stands before the caret
+    fresh: bool,
+    /// a password can be read on the screen
+    secret: bool,
+    /// what lies below a sheet: drawn once, at rest, when the sheet comes, and kept until it is gone
+    below: Option<Below>,
     toast: Option<Toast>,
     hits: Vec<Hit>,
     finger: Option<Finger>,
     presses: Vec<Press>,
     metrics: Metrics,
+    /// the screen without what the keyboard covers
+    low: Metrics,
     /// the last frame's time, and whether something moved in it
     last: f64,
     moving: bool,
@@ -212,6 +223,13 @@ pub struct App {
     owed: bool,
     /// it was said how to come back from a VM: once, at the first Show
     told: bool,
+}
+
+struct Below {
+    items: Vec<Item>,
+    hits: Vec<Hit>,
+    /// the screen, and the page it is; None: the home screen
+    of: (Screen, Option<usize>),
 }
 
 /// What the fingers and the keys are for: the sheet, else the last page, each with its number.
@@ -246,13 +264,16 @@ impl App {
             sheet: None,
             serial: 0,
             topics: vec![],
-            keyboard: false,
-            tapped: (Rect::default(), f64::NEG_INFINITY),
+            keyboard: Keyboard::new(),
+            fresh: false,
+            secret: false,
+            below: None,
             toast: None,
             hits: vec![],
             finger: None,
             presses: vec![],
             metrics,
+            low: metrics,
             last: 0.0,
             moving: false,
             minute: None,
@@ -263,6 +284,7 @@ impl App {
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
+        self.below = None;
         self.theme = theme;
     }
 
@@ -296,6 +318,20 @@ impl App {
         self.request(Op::StoreStatus, Ask::Store);
     }
 
+    /// Something lies over the home screen.
+    pub fn inside(&self) -> bool {
+        self.top().is_some() || self.sheet_open()
+    }
+
+    /// A password can be read on the screen now: no picture is taken of it.
+    pub fn secret(&self) -> bool {
+        self.secret
+    }
+
+    pub fn keyboard(&self) -> Option<Kind> {
+        self.keyboard.shown()
+    }
+
     /// What can be touched, as of the last frame (tests, recordings).
     pub fn hits(&self) -> &[Hit] {
         &self.hits
@@ -303,11 +339,23 @@ impl App {
 
     // ------------------------------------------------ input
     pub fn input(&mut self, i: Input, now: f64) {
+        let keys = match i {
+            Input::Down(p) if self.keyboard.covers(p) => self.keyboard.down(p, now),
+            Input::Move(p) if self.keyboard.holds() => self.keyboard.moved(p, now),
+            Input::Up(p) if self.keyboard.holds() => self.keyboard.up(p, now),
+            Input::Extra(id, touch, p) => self.keyboard.extra(id, touch, p, now),
+            i => return self.take(i, now),
+        };
+        keys.into_iter().for_each(|i| self.take(i, now));
+    }
+
+    fn take(&mut self, i: Input, now: f64) {
         match i {
             Input::Down(p) => self.down(p, now),
             Input::Move(p) => self.moved(p, now),
             Input::Up(p) => self.up(p, now),
             Input::Cancel => {
+                self.keyboard.cancel();
                 self.release(false);
                 if let Some(f) = self.finger.take() {
                     self.let_go(&f, Vec2::default(), now);
@@ -321,7 +369,7 @@ impl App {
                 let mut taken = false;
                 self.with_live(now, |p, cx, fx| taken = p.stroke(cx, &s, fx));
                 if let Some(i) = s.plain().filter(|_| !taken) {
-                    self.input(i, now);
+                    self.take(i, now);
                 }
             }
             Input::Key(Key::Back) => self.back(now),
@@ -386,6 +434,10 @@ impl App {
     }
 
     fn down(&mut self, p: Vec2, now: f64) {
+        if self.sheet.as_mut().is_some_and(|s| s.grab(p)) {
+            self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Pull, track: [(now, p)].into() });
+            return;
+        }
         let caught = self.scroll().hold();
         let hit = self.hits.iter().rev().find(|h| h.at(p)).cloned();
         // a question on a pill: a touch anywhere else takes it back
@@ -434,7 +486,7 @@ impl App {
                 Mode::Done
             } else {
                 match &self.sheet {
-                    Some(s) if !s.closing && s.scroll.pos <= 0.0 && way.y > 0.0 && !level => Mode::Pull,
+                    Some(s) if !s.closing && s.pulls(f.start) && way.y > 0.0 && !level => Mode::Pull,
                     _ => Mode::Scroll,
                 }
             };
@@ -450,8 +502,7 @@ impl App {
             Mode::Scroll => self.scroll().drag(d),
             Mode::Pull => {
                 if let Some(s) = &mut self.sheet {
-                    let v = (s.pull.value + d).max(0.0);
-                    s.pull = Spring { value: v, velocity: 0.0, target: v };
+                    s.pull(d);
                 }
             }
             Mode::Aside => {
@@ -480,7 +531,6 @@ impl App {
         if let (true, Some(h)) = (tap, &f.hit)
             && h.at(p)
         {
-            self.tapped = (h.rect, now);
             if h.slide.is_some() { self.slide(&f, p, true, now) } else { self.act(h.act.clone(), now) }
         }
     }
@@ -490,10 +540,9 @@ impl App {
         self.scroll().fling(if f.mode == Mode::Scroll { speed.y } else { 0.0 });
         match f.mode {
             Mode::Pull => {
-                let Some(s) = &mut self.sheet else { return };
-                (s.pull.target, s.pull.velocity) = (0.0, speed.y);
-                if s.pull.value > 110.0 || speed.y > 900.0 {
-                    self.close_sheet();
+                let t = &self.theme.motion;
+                if self.sheet.as_mut().is_some_and(|s| s.leave(speed.y, (t.sheet_up, t.sheet_down))) {
+                    self.hush();
                 }
             }
             Mode::Aside => {
@@ -531,16 +580,20 @@ impl App {
     }
 
     fn wish(&mut self, w: Wish) {
-        if let Wish::Keyboard(on) = w {
-            self.keyboard = on;
+        match w {
+            Wish::Keyboard(Some(kind)) => {
+                self.fresh |= self.keyboard.shown() != Some(kind);
+                self.keyboard.show(kind);
+            }
+            Wish::Keyboard(None) => self.keyboard.hide(),
+            w => self.wishes.push(w),
         }
-        self.wishes.push(w);
     }
 
     /// Something else comes over what was typed in.
     fn hush(&mut self) {
-        if self.keyboard {
-            self.wish(Wish::Keyboard(false));
+        if self.keyboard.shown().is_some() {
+            self.keyboard.hide();
         }
     }
 
@@ -550,20 +603,36 @@ impl App {
     }
 
     fn close_sheet(&mut self) {
-        let mut fx = Fx::default();
-        if let Some(s) = &mut self.sheet {
-            s.close(&mut fx);
+        if let Some(s) = self.sheet.as_mut().filter(|s| !s.closing) {
+            s.close(self.theme.motion.sheet_down);
+            self.hush();
         }
+    }
+
+    /// A sheet's page has ended; the keyboard is somebody else's by now.
+    fn bury(&mut self, mut fx: Fx) {
+        fx.wishes.retain(|w| !matches!(w, Wish::Keyboard(_)));
         self.last_wishes(fx);
     }
 
-    fn open(&mut self, page: Box<dyn Page>, origin: Origin) {
-        self.close_sheet();
+    /// In a sheet from below, or in the one that is there.
+    fn open(&mut self, page: Box<dyn Page>, of: Of) {
+        // tapped twice
+        if of != Of::Page && self.sheet.as_ref().is_some_and(|s| !s.closing && s.of == of) {
+            return;
+        }
         self.hush();
         self.home.unask();
-        self.serial += 1;
         self.scroll().fling(0.0);
-        self.sheet = Some(Sheet::new(page, origin, self.serial));
+        self.serial += 1;
+        let Some(s) = &mut self.sheet else {
+            self.sheet = Some(Sheet::new(page, of, self.serial));
+            return;
+        };
+        let mut old = s.turn(page, of, self.serial, &Cx { m: self.low, ..cx!(self, self.last, 0.0) });
+        let mut fx = Fx::default();
+        old.closed(&mut fx);
+        self.bury(fx);
     }
 
     /// A page over what is there. A VM's sheet waits below it; any other is done with.
@@ -575,12 +644,14 @@ impl App {
         }
         self.hush();
         self.home.unask();
-        let mut under = None;
-        if self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Pill(_))) {
-            under = self.sheet.take();
-            under.as_mut().into_iter().for_each(Sheet::fold);
+        // the page slides in over the sheet, whether that waits or goes
+        let mut under = self.sheet.take();
+        if let Some(s) = &mut under {
+            s.below = None;
+            if !matches!(s.of, Of::Vm(_)) {
+                s.close(self.theme.motion.sheet_down);
+            }
         }
-        self.close_sheet();
         self.serial += 1;
         self.scroll().fling(0.0);
         self.pages.push(Full::new(place.page(&self.term), place, self.serial, under));
@@ -594,11 +665,23 @@ impl App {
         let mut fx = Fx::default();
         (p.closing, p.open.target) = (true, 0.0);
         p.page.closed(&mut fx);
-        if let Some(mut s) = p.under.take() {
-            s.unfold();
-            self.sheet = Some(s);
-        }
+        let serial = p.serial;
+        let over = p.under.take().and_then(|mut s| {
+            s.below = Some(serial);
+            self.sheet.replace(s)
+        });
         self.last_wishes(fx);
+        if let Some(s) = over {
+            self.bury(s.closed());
+        }
+    }
+
+    /// Whatever lies over the home screen goes.
+    fn go_home(&mut self) {
+        (0..self.pages.len()).rev().for_each(|i| self.close_page(i));
+        // a page may have had a VM's sheet below it
+        self.close_sheet();
+        self.home.unask();
     }
 
     /// The sheet or the page with this number.
@@ -665,18 +748,17 @@ impl App {
             }
             Act::Edit(id) => {
                 if self.model.vm(&id).is_some() {
-                    self.open(Box::new(vmpage::VmPage::new(&id)), Origin::Pill(id));
+                    self.open(Box::new(vmpage::VmPage::new(&id)), Of::Vm(id));
                 }
             }
             Act::Settings => self.go(Place::Phone),
             Act::Go(p) => self.go(p),
             Act::Back => self.back(now),
-            Act::PowerMenu => self.open(Box::new(power::Power), Origin::Settings),
-            Act::Status => self.open(Box::new(power::Power), Origin::Status),
+            Act::PowerMenu | Act::Status => self.open(Box::new(power::Power), Of::Power),
             Act::Add => {
                 self.request(Op::StoreStatus, Ask::Store);
                 self.request(Op::StoreList, Ask::Shop);
-                self.open(Box::new(add::Add::default()), Origin::Add);
+                self.open(Box::new(add::Add::default()), Of::Add);
             }
             Act::Page(_) | Act::Of(..) => self.with_live(now, |p, cx, fx| p.act(cx, &a, fx)),
         }
@@ -717,9 +799,7 @@ impl App {
             self.close(serial);
         }
         if let Some(page) = fx.sheet {
-            let (r, at) = self.tapped;
-            let foot = Rect { x: self.metrics.size.x / 2.0 - 40.0, y: self.metrics.size.y, w: 80.0, h: 48.0 };
-            self.open(page, Origin::At(if now - at < 1.0 { r } else { foot }));
+            self.open(page, Of::Page);
         }
         for a in fx.acts {
             self.act(a, now);
@@ -773,13 +853,15 @@ impl App {
                 }
                 Incoming::Lost => self.feed.connected(false),
                 Incoming::Topic(t, v) => {
-                    let sheet = self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Settings | Origin::Status));
                     let menu = self.feed.topic(t, v);
                     if t == Topic::Vms {
                         self.feed.manifests(|vm| self.daemon.manifest(vm));
                     }
-                    if menu && !sheet {
+                    if menu {
                         self.act(Act::PowerMenu, now);
+                    }
+                    if self.feed.take_home() {
+                        self.go_home();
                     }
                 }
                 Incoming::Answer(t, r) => {
@@ -848,7 +930,8 @@ impl App {
             }
             Ask::Page(serial, name) => {
                 let mut fx = Fx::default();
-                let sheets = self.sheet.iter_mut().filter(|s| !s.closing);
+                // one that closes may still be caught
+                let sheets = self.sheet.iter_mut();
                 let mut all = vec![];
                 for p in self.pages.iter_mut().filter(|p| !p.closing) {
                     all.push((p.serial, &mut p.page));
@@ -887,8 +970,9 @@ impl App {
     // ------------------------------------------------ a frame
     /// Take what the daemon has, move everything on to `now` (seconds, only forward), and say what to draw.
     pub fn frame(&mut self, screen: Screen, now: f64, wall: Wall) -> Frame {
-        // a motion that begins now has not been going on since the last frame, which may be minutes ago
-        let dt = if self.moving { (now - self.last).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        // a motion that begins now has not been going on since the last frame, which may be minutes ago: it is one frame old,
+        // so that what a finger let go doesn't stop for a moment
+        let dt = (now - self.last).clamp(0.0, if self.moving { 1.0 } else { FRAME_S }) as f32;
         self.last = now;
         self.term.look_away();
         self.metrics = Metrics::new(screen, &self.theme);
@@ -901,6 +985,8 @@ impl App {
                 self.finger_to(Input::Cancel, now);
             }
             self.home.unask();
+            self.keyboard.cancel();
+            self.secret = false;
             self.moving = false;
             self.presses.clear();
             self.hits.clear();
@@ -913,6 +999,14 @@ impl App {
         self.ask_store(now, wall, &mut out);
         self.long_press(now, &mut out);
         self.tick(now, &mut out);
+        if !self.inside() {
+            self.hush();
+        }
+        let (keys, next) = self.keyboard.tick(now);
+        keys.into_iter().for_each(|i| self.take(i, now));
+        if let Some(t) = next {
+            out.due(Next::At(t));
+        }
         self.learn(now);
         self.subscribe();
         // a picture is being drawn elsewhere
@@ -930,39 +1024,77 @@ impl App {
         self.presses.retain(|p| p.s.target > 0.0 || p.s.value > 0.004);
 
         let cx = cx!(self, now, dt);
+        // the keyboard is on top of what it takes the room from
+        let mut keys = Out::default();
+        let foot = self.keyboard.draw(&cx, &mut keys);
+        let low = Cx { m: self.metrics.above(foot), ..cx };
+        // what isn't scrolled gets its room at once: a terminal would have another size in each frame
+        let fixed = Cx { m: self.metrics.above(self.keyboard.shown().map_or(0.0, |_| self.keyboard.height(&cx.m))), ..cx };
         self.home.sync(&cx);
+        self.low = low.m;
         // what a page covers isn't drawn; the home screen and the pages never have a finger for the one above them
         self.pages.iter_mut().for_each(|p| p.step(&cx, &mut out));
         let first = self.pages.iter().rposition(Full::covers);
         let top = self.pages.iter().rposition(|p| !p.closing);
-        let sheets = || self.pages.iter().filter_map(|p| p.under.as_ref()).chain(&self.sheet).filter(|s| !s.hidden());
-        if first.is_none() {
-            let lifted = sheets().find_map(|s| if let Origin::Pill(id) = &s.origin { Some((id.clone(), s.lift())) } else { None });
-            let still = sheets().any(Sheet::covers);
-            let aside = self.pages.first().map(|p| p.aside(&cx));
+        let n = self.pages.len();
+        // a sheet lies before the page it was opened from, else on top
+        let spot = self.sheet.as_ref().map(|s| s.below.and_then(|b| self.pages.iter().position(|p| p.serial == b)).unwrap_or(n));
+        let sheet_at = |pages: &[Full], i: usize| spot == Some(i) || pages.get(i).is_some_and(|p| p.under.is_some());
+        let aside = |pages: &[Full], i: usize| pages.get(i).filter(|_| !sheet_at(pages, i)).map(|p| p.aside(&cx));
+        let next = first.map_or(0, |f| f + 1);
+        if !sheet_at(&self.pages, next) {
+            self.below = None;
+        } else if self.below.as_ref().is_none_or(|b| b.of != (screen, first)) {
+            // a second later everything in it has come to rest
+            let still = Cx { dt: 1.0, presses: &[], ..cx };
+            let mut o = Out::default();
+            match first {
+                Some(f) => self.pages[f].draw(&still, &mut o),
+                None => self.home.draw(&still, &mut o),
+            }
+            self.below = Some(Below { items: o.items, hits: o.hits, of: (screen, first) });
+        }
+        if let Some(b) = &self.below {
+            out.items.extend(b.items.iter().cloned());
+            if top == first {
+                out.hits.extend(b.hits.iter().cloned());
+            }
+        } else if first.is_none() {
+            let aside = aside(&self.pages, 0);
             out.items.extend(aside.map(Item::Push));
-            self.home.draw(&cx, &mut out, lifted.as_ref().map(|(i, k)| (i.as_str(), *k)), still);
+            self.home.draw(&cx, &mut out);
             out.items.extend(aside.map(|_| Item::Pop));
             if top.is_some() {
                 out.hits.clear();
             }
         }
-        for i in first.unwrap_or(0)..self.pages.len() {
-            let aside = self.pages.get(i + 1).map(|p| p.aside(&cx));
+        for i in if self.below.is_some() { next } else { first.unwrap_or(0) }..n {
+            if first != Some(i) {
+                let hits = out.hits.len();
+                if let Some(s) = &mut self.pages[i].under {
+                    s.draw(&low, &mut out);
+                    out.hits.truncate(hits);
+                }
+                if let Some(s) = self.sheet.as_mut().filter(|_| spot == Some(i)) {
+                    s.draw(&low, &mut out);
+                }
+            }
+            let aside = aside(&self.pages, i + 1);
             let hits = out.hits.len();
             out.items.extend(aside.map(Item::Push));
-            self.pages[i].draw(&cx, &mut out);
+            let m = if self.pages[i].page.fixed() { &fixed } else { &low };
+            self.pages[i].draw(m, &mut out);
             out.items.extend(aside.map(|_| Item::Pop));
             if top != Some(i) {
                 out.hits.truncate(hits);
             }
         }
-        for s in self.pages.iter_mut().filter_map(|p| p.under.as_mut()).chain(&mut self.sheet).filter(|s| !s.hidden()) {
-            let (from, glass, pill) = origin(&self.home, &cx, &s.origin);
-            s.draw(&cx, &mut out, from, glass, pill);
+        if let Some(s) = self.sheet.as_mut().filter(|_| spot == Some(n)) {
+            s.draw(&low, &mut out);
         }
         self.home.status(&cx, &mut out, wall, self.sheet.as_ref().is_none_or(|s| s.closing));
-        self.sheet.take_if(|s| s.gone());
+        let unders = self.pages.iter_mut().map(|p| &mut p.under);
+        let gone: Vec<Sheet> = unders.chain([&mut self.sheet]).filter_map(|s| s.take_if(|s| s.gone())).collect();
         // one that closes below another that covers it is not seen on its way
         let covered = self.pages.iter().rposition(Full::covers).unwrap_or(0);
         let mut i = 0;
@@ -970,10 +1102,25 @@ impl App {
             i += 1;
             !(p.gone() || (p.closing && i <= covered))
         });
+        if let Some(before) = out.before.take().filter(|_| std::mem::take(&mut self.fresh)) {
+            // seen in the next frame
+            self.keyboard.context(&before);
+            out.due(Next::Now);
+        }
+        self.secret = out.secret;
+        out.items.append(&mut keys.items);
+        out.hits.append(&mut keys.hits);
+        keys.next.into_iter().for_each(|n| out.due(n));
         if let Some(t) = &mut self.toast {
-            t.draw(&cx, &mut out);
+            t.draw(&low, &mut out);
         }
         self.toast.take_if(|t| t.gone());
+
+        for s in gone {
+            self.bury(s.closed());
+            // what was below is itself again
+            out.due(Next::Now);
+        }
 
         let next = out.next.unwrap_or(Next::Idle);
         self.moving = next == Next::Now;
@@ -1014,7 +1161,7 @@ impl App {
         // their VM is gone (removed, here or elsewhere)
         if self.model.known {
             let gone = |id: &str| self.model.vm(id).is_none();
-            let pill = |s: &Sheet| matches!(&s.origin, Origin::Pill(id) if !s.closing && gone(id)).then_some(s.serial);
+            let pill = |s: &Sheet| matches!(&s.of, Of::Vm(id) if !s.closing && gone(id)).then_some(s.serial);
             let mut all: Vec<u64> = self.sheet.iter().filter_map(pill).collect();
             for p in self.pages.iter().filter(|p| !p.closing) {
                 all.extend(p.under.iter().filter_map(pill));
@@ -1037,22 +1184,5 @@ impl App {
             }
             self.apply(fx, serial, now);
         }
-    }
-}
-
-/// Where a sheet grows from, that thing's glass, and its parts if it is a pill.
-fn origin(home: &Home, cx: &Cx, o: &Origin) -> (Rect, Material, Option<layout::Pill>) {
-    let (m, t) = (&cx.m, cx.theme);
-    let l = layout::home(m, t, 0);
-    match o {
-        Origin::Pill(id) => {
-            let glass = home.pills.iter().find(|p| p.id == *id).map_or(t.glass.off, |p| p.material());
-            // a pill that is gone: the sheet sinks away
-            (home.place(cx, id).unwrap_or(l.empty.moved(vec2(0.0, m.size.y))), glass, home.parts(cx, id))
-        }
-        Origin::Status => (Rect { x: l.status.right() - 110.0, w: 110.0, ..l.status }, t.glass.button, None),
-        Origin::Settings => (l.settings, t.glass.button, None),
-        Origin::Add => (l.add, t.glass.button, None),
-        Origin::At(r) => (*r, t.glass.button, None),
     }
 }

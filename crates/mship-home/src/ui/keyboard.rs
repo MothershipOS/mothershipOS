@@ -10,6 +10,7 @@ use mship_liquid::scene::{Face, Ink, Material, Next};
 
 use self::layouts::{Cap, held, rows};
 use super::cards::card_glass;
+use super::glide::Glide;
 use super::kit::{CLEAR, Cx, Out, scaled};
 use super::layout::{Line, Metrics};
 use crate::input::{Input, Key, Mods, Stroke, Touch};
@@ -179,7 +180,9 @@ pub struct Keyboard {
     ended: bool,
     fingers: Vec<Finger>,
     /// 0 down below the screen .. 1 up
-    up: Spring,
+    up: Glide,
+    /// where it goes from the next frame on
+    rise: Option<bool>,
     /// keys a finger was on, on their way back
     pressed: Vec<(Place, Spring)>,
     /// of the last frame
@@ -203,7 +206,8 @@ impl Keyboard {
             mods: Default::default(),
             ended: false,
             fingers: vec![],
-            up: Spring::at(0.0),
+            up: Glide::at(0.0),
+            rise: None,
             pressed: vec![],
             m: None,
         }
@@ -219,12 +223,12 @@ impl Keyboard {
         }
         self.kind = Some(kind);
         self.drawn = kind;
-        self.up.target = 1.0;
+        self.rise = Some(true);
     }
 
     pub fn hide(&mut self) {
         self.kind = None;
-        self.up.target = 0.0;
+        self.rise = Some(false);
         self.let_go();
     }
 
@@ -587,7 +591,13 @@ impl Keyboard {
     pub fn draw(&mut self, cx: &Cx, out: &mut Out) -> f32 {
         self.m = Some(cx.m);
         let t = cx.theme;
-        let k = out.spring(cx, &mut self.up, t.motion.spring_time * 0.8, 0.85);
+        // the sheet's curve: they move as one
+        match self.rise.take() {
+            Some(true) if self.up.target() != 1.0 => self.up.go(1.0, t.motion.sheet_up),
+            Some(false) if self.up.target() != 0.0 => self.up.go(0.0, t.motion.sheet_down),
+            _ => {}
+        }
+        let k = self.up.step(cx, out);
         let press = t.motion.press_time;
         for (_, s) in &mut self.pressed {
             s.step(cx.dt, press, 1.0);

@@ -11,7 +11,7 @@ use mship_liquid::geom::{Color, Rect, rect, vec2};
 use mship_liquid::scene::{Face, Ink, Item, Picture};
 use serde_json::Value;
 
-use super::Wish;
+use super::{Kind, Wish};
 use super::field::Field;
 use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row, scaled};
 use super::layout::{self, Line};
@@ -189,7 +189,7 @@ impl VmPage {
     fn stop_editing(&mut self, fx: &mut Fx) {
         self.refused = None;
         if self.edit.take().is_some() {
-            fx.wish(Wish::Keyboard(false));
+            fx.wish(Wish::Keyboard(None));
         }
     }
 
@@ -244,9 +244,8 @@ impl VmPage {
         let h = tall.max(64.0);
         let top = at.y + (h - tall) / 2.0;
         let bright = if off && !editing { t.text.off } else { t.text.bright };
-        // named as on the pill: there is one name, and it travels
-        out.lines("name", &self.id, &moved_down(ls, top), cx.ink(bright));
-        out.lines("state", &self.id, &moved_down(state, top + tall_name + 6.0), soft(cx, state_color(v, cx)));
+        out.lines("vm-name", &self.id, &moved_down(ls, top), cx.ink(bright));
+        out.lines("vm-state", &self.id, &moved_down(state, top + tall_name + 6.0), soft(cx, state_color(v, cx)));
 
         let side = rect(at.right() - 44.0, at.y + h / 2.0 - 22.0, 44.0, 44.0);
         if !editing {
@@ -350,8 +349,10 @@ impl VmPage {
         let w = (at.w - 2.0 * gap) / 3.0;
         for (i, (word, value, want)) in tiles.into_iter().enumerate() {
             let r = rect(at.x + i as f32 * (w + gap), at.y, w, h);
-            let s = u.levels[i].get_or_insert(Spring::at(0.0));
             let want = want.clamp(0.0, 1.0);
+            // the first value is simply there: only what changes moves
+            let known = value != "–";
+            let s = if known { u.levels[i].get_or_insert(Spring::at(want)) } else { &mut Spring::at(0.0) };
             // not for a hair's width
             if (s.target - want).abs() > 0.01 {
                 s.target = want;
@@ -365,6 +366,7 @@ impl VmPage {
             let big = layout::height(&cx.m, Face::Bold, t.text.name_dot);
             centred(cx, out, &format!("tile/{who}"), word, rect(r.x, r.y + 10.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
             let top = (r.y + 10.0 + bar.y - big) / 2.0 + 6.0;
+            let who = if known { who } else { who + "/none" };
             centred(cx, out, &format!("tile-value/{who}"), &value, rect(r.x, top, r.w, 0.0), Face::Bold, t.text.name_dot, t.text.bright, 1);
         }
         h
@@ -524,10 +526,10 @@ impl Page for VmPage {
             Act::Page("name") => {
                 self.edit = Some(Field::new(self.name(v), NAME_MAX));
                 self.refused = None;
-                fx.wish(Wish::Keyboard(true));
+                fx.wish(Wish::Keyboard(Some(Kind::Text)));
             }
             // the keyboard was put away: back it comes
-            Act::Page("field") => fx.wish(Wish::Keyboard(true)),
+            Act::Page("field") => fx.wish(Wish::Keyboard(Some(Kind::Text))),
             Act::Page("cancel") => self.stop_editing(fx),
             Act::Page("save") => self.save(cx, fx),
             Act::Page("hardware") => fx.go(Place::VmHardware(self.id.clone())),
@@ -643,7 +645,7 @@ mod tests {
         for enter in [false, true] {
             let mut r = Run::vm("3", "sailfish");
             r.retype("Old phone");
-            assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
+            assert_eq!(r.app.keyboard(), Some(Kind::Text));
             if enter {
                 r.app.input(Input::Key(Key::Enter), r.now);
             } else {
@@ -652,7 +654,7 @@ mod tests {
             r.pass(0.02);
             assert!(r.says("Old phone"));
             r.pass(1.0);
-            assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+            assert_eq!(r.app.keyboard(), None);
             assert_eq!(r.name_of("sailfish"), "Old phone");
             assert!(!r.has(Act::Page("save")) && r.sent().contains(&Op::VmRename { vm: "sailfish".into(), name: "Old phone".into() }));
         }
@@ -663,13 +665,12 @@ mod tests {
         for back in [true, false] {
             let mut r = Run::vm("3", "sailfish");
             r.retype("Nope");
-            r.app.wishes();
             if back {
                 r.input(Input::Key(Key::Back));
             } else {
                 r.tap(Act::Page("cancel"));
             }
-            assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+            assert_eq!(r.app.keyboard(), None);
             assert!(r.app.sheet.as_ref().is_some_and(|s| !s.closing) && r.says("Sailfish OS") && !r.says("Nope"));
             assert_eq!(renames(&r), 0);
         }
@@ -713,9 +714,8 @@ mod tests {
     fn a_closed_sheet_takes_the_keyboard_along() {
         let mut r = Run::vm("3", "sailfish");
         r.tap(Act::Page("name"));
-        r.app.wishes();
         r.touch_at(vec2(200.0, 30.0));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+        assert_eq!(r.app.keyboard(), None);
     }
 
     #[test]

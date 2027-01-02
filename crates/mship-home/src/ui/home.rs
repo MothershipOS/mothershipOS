@@ -27,18 +27,18 @@ pub fn clock(w: Wall, h24: bool) -> String {
 fn summary(m: &Model) -> String {
     let n = m.vms.len();
     let asleep = m.vms.iter().filter(|v| v.state == State::Asleep).count();
-    let on = m.vms.iter().filter(|v| v.running).count() - asleep;
-    let mut s = match (n, on, asleep) {
+    let stopping = m.vms.iter().filter(|v| v.state == State::Stopping).count();
+    let on = m.vms.iter().filter(|v| v.running && !matches!(v.state, State::Asleep | State::Stopping)).count();
+    let all: Vec<_> = [(on, "running"), (asleep, "asleep"), (stopping, "stopping")].into_iter().filter(|(k, _)| *k > 0).collect();
+    let mut s = match (n, &all[..]) {
         _ if !m.connected => return "mothershipd isn't running".into(),
         _ if !m.known => return "one moment…".into(),
         (0, ..) => return "no VMs yet".into(),
-        (1, 1, _) => "1 VM, running".into(),
-        (1, _, 1) => "1 VM, asleep".into(),
-        (1, ..) => "1 VM, off".into(),
-        (_, 0, 0) => format!("{n} VMs, all off"),
-        (_, _, 0) => format!("{n} VMs, {on} running"),
-        (_, 0, _) => format!("{n} VMs, {asleep} asleep"),
-        _ => format!("{on} running, {asleep} asleep"),
+        (1, []) => "1 VM, off".into(),
+        (1, [(_, is), ..]) => format!("1 VM, {is}"),
+        (_, []) => format!("{n} VMs, all off"),
+        (_, [(k, is)]) => format!("{n} VMs, {k} {is}"),
+        (_, all) => all.iter().map(|(k, is)| format!("{k} {is}")).collect::<Vec<_>>().join(", "),
     };
     match m.updates {
         0 => {}
@@ -94,13 +94,7 @@ impl Home {
         Some(rect(l.margin, p.y.value - self.scroll.pos, cx.m.size.x - 2.0 * l.margin, l.pill_height))
     }
 
-    pub fn parts(&self, cx: &Cx, id: &str) -> Option<layout::Pill> {
-        let p = self.pills.iter().find(|p| p.id == id)?;
-        Some(p.parts(cx, cx.model.vm(id)?, self.place(cx, id)?))
-    }
-
-    /// `lifted`: the VM whose page grows out of its pill, and how far. `still`: a sheet hides it all.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, lifted: Option<(&str, f32)>, still: bool) {
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out) {
         let (t, m) = (cx.theme, &cx.m);
         let l = layout::home(m, t, cx.model.vms.len());
         self.scroll.step(cx.dt, t.motion.scroll_friction);
@@ -132,14 +126,13 @@ impl Home {
             let Some(v) = cx.model.vm(&p.id) else { continue };
             let y = out.spring(cx, &mut p.y, t.motion.spring_time, 1.0);
             let r = rect(t.layout.margin, y, m.size.x - 2.0 * t.layout.margin, t.layout.pill_height).moved(up);
-            let lift = lifted.filter(|(id, _)| *id == p.id).map_or(0.0, |(_, k)| k);
             if scrolls && !lower && r.bottom() + 12.0 > low - fade {
                 lower = true;
                 out.pop();
                 out.push(layer(-fade, low, fade));
             }
             let asked = self.asking.as_ref().filter(|(id, _)| *id == p.id).map(|a| a.1);
-            p.draw(cx, out, v, r, lift, still, asked);
+            p.draw(cx, out, v, r, asked);
         }
         if cx.model.vms.is_empty() && cx.model.connected && cx.model.known {
             let r = rect(l.empty.x, l.empty.y, l.empty.w, 84.0);

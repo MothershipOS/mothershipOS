@@ -153,10 +153,8 @@ impl Stage {
         self.scene = f.scene;
         for w in self.app.wishes() {
             match w {
-                Wish::Keyboard(show) => {
-                    self.keyboard = show;
-                    outside::keyboard(show);
-                }
+                // the UI draws its own
+                Wish::Keyboard(_) => {}
                 Wish::Page(p) => self.pages.open(&p),
             }
         }

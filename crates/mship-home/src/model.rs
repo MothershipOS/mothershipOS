@@ -141,6 +141,9 @@ pub struct Feed {
     clock12: bool,
     /// the power key's count; the first value is only where it stands
     menus: Option<u64>,
+    /// likewise the home key
+    homes: Option<u64>,
+    home: bool,
     /// why a VM didn't start, until it is started again
     failed: HashMap<String, String>,
     /// asked for a moment ago, until mothershipd says so itself: a pill answers the finger at once
@@ -167,6 +170,11 @@ fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
 }
 
 impl Feed {
+    /// The home key was held since the last call.
+    pub fn take_home(&mut self) -> bool {
+        std::mem::take(&mut self.home)
+    }
+
     /// True: the power key was held.
     pub fn topic(&mut self, t: Topic, v: Value) -> bool {
         match t {
@@ -180,6 +188,9 @@ impl Feed {
                 }
             }
             Topic::Keys => {
+                if let Some(n) = v["home"].as_u64() {
+                    self.home |= self.homes.replace(n).is_some_and(|l| n > l);
+                }
                 let Some(n) = v["power_menu"].as_u64() else { return false };
                 return self.menus.replace(n).is_some_and(|l| n > l);
             }

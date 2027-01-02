@@ -9,7 +9,7 @@ use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Rect, rect, vec2};
 use mship_liquid::scene::{Face, Item, Picture};
 
-use super::Wish;
+use super::{Kind, Wish};
 use super::field::Field;
 use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row};
 use super::layout::Line;
@@ -35,7 +35,7 @@ impl Default for Add {
 impl Add {
     fn unfocus(&mut self, fx: &mut Fx) {
         if std::mem::take(&mut self.focused) {
-            fx.wish(Wish::Keyboard(false));
+            fx.wish(Wish::Keyboard(None));
         }
     }
 
@@ -187,7 +187,7 @@ impl Page for Add {
             }
             Act::Page("field") => {
                 self.focused = true;
-                fx.wish(Wish::Keyboard(true));
+                fx.wish(Wish::Keyboard(Some(Kind::Text)));
             }
             Act::Page("search") => self.store(fx),
             Act::Page("store") => {
@@ -237,10 +237,10 @@ mod tests {
     fn a_search_opens_the_store_with_the_words() {
         let mut r = open();
         r.tap(Act::Page("field"));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
+        assert_eq!(r.app.keyboard(), Some(Kind::Text));
         r.input(Input::Text("deb".into()));
         r.input(Input::Key(Key::Enter));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+        assert_eq!(r.app.keyboard(), None);
         r.pass(1.5);
         assert!(r.app.sheet.is_none() && r.place() == Some(Place::StoreSearch("deb".into())));
     }
@@ -259,14 +259,12 @@ mod tests {
     fn back_leaves_the_field_first_and_a_closing_sheet_takes_the_keyboard() {
         let mut r = open();
         r.tap(Act::Page("field"));
-        r.app.wishes();
         r.input(Input::Key(Key::Back));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+        assert_eq!(r.app.keyboard(), None);
         assert!(r.app.sheet.as_ref().is_some_and(|s| !s.closing));
         r.tap(Act::Page("field"));
-        r.app.wishes();
         r.touch_at(vec2(200.0, 40.0));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
+        assert_eq!(r.app.keyboard(), None);
     }
 
     #[test]

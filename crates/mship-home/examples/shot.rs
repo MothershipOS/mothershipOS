@@ -147,6 +147,23 @@ fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "start" => ("3", vec![(0.6, Do::Tap(Act::Start("sailfish".into())))], 7.0),
         "page" => ("3", vec![(0.5, Do::Tap(Act::Edit("ubuntu".into()))), (2.2, Do::Key(Key::Back))], 3.5),
         // a question taken back, one that is answered
+        "sheet" => (
+            "3",
+            vec![
+                (0.3, Do::Tap(Act::Edit("pixelos".into()))),
+                // a slow finger by its handle: a little, then far
+                (1.3, Do::Swipe(vec2(196.0, 330.0), vec2(0.0, 90.0), 0.5)),
+                (2.4, Do::Swipe(vec2(196.0, 330.0), vec2(0.0, 300.0), 0.7)),
+                // two quick taps
+                (3.8, Do::Tap(Act::Add)),
+                (3.9, Do::Tap(Act::Add)),
+                (5.0, Do::Tap(Act::Page("field"))),
+                (6.2, Do::Key(Key::Back)),
+                (7.0, Do::Key(Key::Back)),
+                (7.1, Do::Tap(Act::Edit("ubuntu".into()))),
+            ],
+            8.2,
+        ),
         "stop" => ("3", [vec![(0.4, Do::Tap(Act::AskStop("ubuntu".into())))], stop("pixelos", 1.6)].into_iter().flatten().collect(), 7.5),
         "pages" => (
             "3",
@@ -303,7 +320,7 @@ fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, now: &mut f64) 
 }
 
 fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
-    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start stop page pages"))?;
+    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start stop sheet page pages"))?;
     let mut n = 0;
     let mut pipe = std::io::stdout().lock();
     if a.out != "-" {

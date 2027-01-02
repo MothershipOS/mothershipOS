@@ -10,7 +10,10 @@ use super::Screen;
 /// The screen in dp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
+    /// what is seen: it ends where the keyboard begins
     pub size: Vec2,
+    /// the whole height
+    pub full: f32,
     /// hidden at the top
     pub inset: f32,
     /// device pixels per dp
@@ -20,7 +23,13 @@ pub struct Metrics {
 impl Metrics {
     pub fn new(s: Screen, t: &Theme) -> Metrics {
         let scale = (s.px.0.max(1) as f32 / t.layout.width_dp.max(1.0)).max(0.1);
-        Metrics { size: vec2(s.px.0 as f32 / scale, s.px.1 as f32 / scale), inset: s.top_inset_px as f32 / scale, scale }
+        let size = vec2(s.px.0 as f32 / scale, s.px.1 as f32 / scale);
+        Metrics { size, full: size.y, inset: s.top_inset_px as f32 / scale, scale }
+    }
+
+    /// With a keyboard of this height over its lower end.
+    pub fn above(&self, foot: f32) -> Metrics {
+        Metrics { size: vec2(self.size.x, (self.full - foot).max(0.0)), ..*self }
     }
 }
 
@@ -136,7 +145,7 @@ pub struct Pill {
 }
 
 /// between the middles of the edit and the stop drop: their targets just apart
-const APART: f32 = 50.0;
+const APART: f32 = 54.0;
 const ASK: Vec2 = vec2(112.0, 44.0);
 
 /// `split`: 1: stop hangs below edit, 0: they are one drop. `mark`: room for a small symbol before the state. `out`: 1: the launch drop hangs on it, 0: it is one with the body.
@@ -209,11 +218,11 @@ pub fn page(m: &Metrics, t: &Theme, title: &str, action: bool, fade: f32) -> Pag
     Page { back, action: rect(m.size.x - l.margin + 2.0 - BAR, back.y, BAR, BAR), title, top, content: top + fade }
 }
 
-/// A sheet of this content height, standing on the screen's lower edge.
+/// A sheet of this height on the lower edge of what is seen, as wide as the screen.
 pub fn sheet(m: &Metrics, content: f32) -> Rect {
     let top = m.inset + 44.0;
-    let h = content.min(m.size.y - top - 8.0).max(80.0);
-    rect(8.0, m.size.y - 8.0 - h, m.size.x - 16.0, h)
+    let h = content.min(m.size.y - top).max(80.0);
+    rect(0.0, m.size.y - h, m.size.x, h)
 }
 
 #[cfg(test)]

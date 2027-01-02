@@ -219,10 +219,6 @@ impl Pill {
         self.from.mix(self.look, smooth(self.t))
     }
 
-    pub fn material(&self) -> Material {
-        self.now().glass
-    }
-
     /// Towards what the VM is now.
     pub fn update(&mut self, v: &Vm, t: &Theme, now: f64) {
         let look = Look::of(v, t);
@@ -274,11 +270,6 @@ impl Pill {
         Some(Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
     }
 
-    /// The liquid as it stood.
-    fn rest(&self, cx: &Cx, color: Color) -> Option<Fill> {
-        (color.a >= 0.004).then(|| Fill { level: self.level, color, phase: self.phase, wave: cx.theme.motion.wave_height })
-    }
-
     /// Where its parts are.
     pub fn parts(&self, cx: &Cx, v: &Vm, r: Rect) -> layout::Pill {
         let mark = if moon(v) { MOON } else { 0.0 };
@@ -286,17 +277,15 @@ impl Pill {
         layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), (smooth(self.drop.value / 0.35), self.split.value))
     }
 
-    /// `lift`: how much of it is gone because its page grows out of it. `still`: nobody sees its liquid move. `asked`: it asks
-    /// "Stop?", since when.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, lift: f32, still: bool, asked: Option<f64>) {
+    /// `asked`: it asks "Stop?", since when.
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, asked: Option<f64>) {
         let t = cx.theme;
         if self.t < 1.0 {
             self.t = (self.t + cx.dt / t.motion.state_time.max(0.01)).min(1.0);
             out.due(Next::Now);
         }
         let hidden = r.bottom() < -20.0 || r.y > cx.m.size.y + 20.0;
-        if (flows(&self.state) || self.drains) && !hidden && !still {
+        if (flows(&self.state) || self.drains) && !hidden {
             out.due(Next::At(cx.now + WAVES_S));
         }
         let k = self.now();
@@ -309,7 +298,7 @@ impl Pill {
             return;
         }
         let color = self.colour(t, k.fill);
-        let fill = if still { self.rest(cx, color) } else { self.liquid(cx, color) };
+        let fill = self.liquid(cx, color);
 
         let open = Act::Edit(v.id.clone());
         let mut p = self.parts(cx, v, r);
@@ -318,7 +307,7 @@ impl Pill {
         let over = p.name.last().map_or(0.0, |l| l.rect().bottom() - p.ask.y).max(0.0) * seen_ask;
         p.name.iter_mut().for_each(|l| l.pos.y -= over);
         let size = cx.give(&open) * mix(0.85, 1.0, there);
-        let alpha = (there * (1.0 - lift)).clamp(0.0, 1.0);
+        let alpha = there.clamp(0.0, 1.0);
         let moved = size != 1.0 || alpha != 1.0;
         if moved {
             // a layer grows around the screen's middle: put the pill's middle back
@@ -363,26 +352,22 @@ impl Pill {
         let pressed = cx.press(&asks).or(cx.press(&stop));
         let plain = k.drop.alpha(0.6);
         let red = plain.mix(t.text.error.alpha(0.30), split).mix(t.glass.danger.tint.alpha(1.3), seen_ask);
-        let low = scaled(mix_rect(scaled(p.stop, 0.9), p.ask, ask), 1.0 - 0.06 * pressed.map_or(0.0, |p| p.1));
+        let low = scaled(mix_rect(p.stop, p.ask, ask), 1.0 - 0.06 * pressed.map_or(0.0, |p| p.1));
         out.items.push(Item::Glass(Glass {
-            shapes: vec![shape(scaled(p.edit, 0.9), p.edit.w * 0.45, plain), shape(low, low.h / 2.0, red)],
+            shapes: vec![shape(p.edit, p.edit.w / 2.0, plain), shape(low, low.h / 2.0, red)],
             melt: 9.0,
             material: Material { glow: raised.glow.alpha(0.0), ..raised },
             press: pressed,
             fill: None,
         }));
 
-        // its page has them while it is open
-        let here = lift == 0.0;
-        if let Some(image) = v.image.as_ref().filter(|_| here) {
+        if let Some(image) = &v.image {
             out.items.push(Item::Picture(Picture { image: image.clone(), rect: p.icon, opacity: k.icon_opacity, saturation: k.icon_saturation, tint: None }));
         }
         let ink = |color: Color| Ink { color, glow: k.glow, wet: k.wet };
-        if here {
-            out.lines("name", &v.id, &p.name, ink(k.name));
-            if seen_ask < 0.98 {
-                out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state.alpha(1.0 - seen_ask)) });
-            }
+        out.lines("name", &v.id, &p.name, ink(k.name));
+        if seen_ask < 0.98 {
+            out.lines("state", &v.id, &p.state, Ink { glow: k.glow * 0.5, ..ink(k.state.alpha(1.0 - seen_ask)) });
         }
 
         let s = smooth(self.t);
@@ -414,26 +399,24 @@ impl Pill {
             out.pop();
         }
 
-        if lift < 0.5 {
-            // while it asks, a touch beside the question only takes it back
-            out.hit(r, false, if asked.is_some() { Act::Nothing } else { open.clone() });
-            out.hit(p.edit_touch, true, open);
-            match asked {
-                _ if !stops(v) => {}
-                None => out.hit(p.stop_touch, true, asks),
-                Some(since) => {
-                    let sure = cx.now >= since + SURE_S;
-                    if !sure {
-                        out.due(Next::At(since + SURE_S));
-                    }
-                    let c = p.ask.center();
-                    let h = p.ask.h.max(t.layout.touch_min);
-                    out.hit(Rect { y: c.y - h / 2.0, h, ..p.ask }, false, if sure { stop } else { asks });
+        // while it asks, a touch beside the question only takes it back
+        out.hit(r, false, if asked.is_some() { Act::Nothing } else { open.clone() });
+        out.hit(p.edit_touch, true, open);
+        match asked {
+            _ if !stops(v) => {}
+            None => out.hit(p.stop_touch, true, asks),
+            Some(since) => {
+                let sure = cx.now >= since + SURE_S;
+                if !sure {
+                    out.due(Next::At(since + SURE_S));
                 }
+                let c = p.ask.center();
+                let h = p.ask.h.max(t.layout.touch_min);
+                out.hit(Rect { y: c.y - h / 2.0, h, ..p.ask }, false, if sure { stop } else { asks });
             }
-            if let Some(a) = act {
-                out.hit(p.launch, true, a);
-            }
+        }
+        if let Some(a) = act {
+            out.hit(p.launch, true, a);
         }
     }
 }

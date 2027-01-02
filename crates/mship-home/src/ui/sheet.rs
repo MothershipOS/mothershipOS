@@ -1,193 +1,235 @@
-//! A sheet of glass over the blurred home screen: it grows out of what opened it, holds a page, scrolls it, and goes back.
+//! The bottom sheet, one for everything: it slides up from below the screen as one piece, holds a page and scrolls it,
+//! hangs on the finger, and slides down again. What lies below it is a picture meanwhile (see `App::frame`).
 
-use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
-use mship_liquid::scene::{self, Item, Layer, Material, Next, Text};
+use mship_liquid::scene::{Item, Layer, Next};
 
-use super::kit::{Act, CLEAR, Cx, Fx, Out, mix, mix_rect, smooth};
+use super::glide::Glide;
+use super::kit::{Act, CLEAR, Cx, Fx, Out};
 use super::layout;
 use super::page::{Aim, Page};
 use super::scroll::Scroll;
 
-pub enum Origin {
-    /// a VM's pill
-    Pill(String),
-    Settings,
-    Status,
+/// What it is for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Of {
+    /// this VM's page
+    Vm(String),
+    Power,
     Add,
-    /// what was touched on a page
-    At(Rect),
+    /// a question or a form of a page
+    Page,
 }
 
 pub struct Sheet {
     pub page: Box<dyn Page>,
-    pub origin: Origin,
+    pub of: Of,
     /// which sheet an answer is for
     pub serial: u64,
-    /// 0: still what it grew out of, 1: open
-    pub open: Spring,
-    /// pulled down by the finger (dp)
-    pub pull: Spring,
+    /// 0: up, 1: below the screen. None: not drawn yet
+    down: Option<Glide>,
     pub scroll: Scroll,
-    height: Option<Spring>,
+    /// the page's height
+    height: Option<Glide>,
     pub closing: bool,
-    /// a full page lies over it: back in its pill until that one goes
-    pub folded: bool,
+    /// a finger has it, and moved it
+    held: bool,
+    moved: bool,
+    /// the page before this one: its picture from the sheet's corner on, and how long it has been fading
+    old: Option<(Vec<Item>, f32)>,
+    /// the full page it was opened from and lies under, while that one leaves
+    pub below: Option<u64>,
     pub aim: Aim,
+    /// where it was drawn
+    pub at: Rect,
 }
 
 /// above the content, for the handle; below it
 const HEAD: f32 = 24.0;
-const TAIL: f32 = 20.0;
-const SIDE: f32 = 18.0;
+const TAIL: f32 = 28.0;
+const SIDE: f32 = 26.0;
+/// so much from its upper edge pulls it, whatever is scrolled
+const GRIP: f32 = 64.0;
+/// dp/s: a flick
+const FLICK: f32 = 600.0;
+/// one page to the next
+const FADE_S: f32 = 0.12;
 
 impl Sheet {
-    pub fn new(page: Box<dyn Page>, origin: Origin, serial: u64) -> Sheet {
-        let open = Spring { value: 0.0, velocity: 0.0, target: 1.0 };
-        Sheet { page, origin, serial, open, pull: Spring::at(0.0), scroll: Scroll::default(), height: None, closing: false, folded: false, aim: Aim::default() }
-    }
-
-    pub fn close(&mut self, fx: &mut Fx) {
-        if !self.closing {
-            (self.closing, self.open.target) = (true, 0.0);
-            self.page.closed(fx);
+    pub fn new(page: Box<dyn Page>, of: Of, serial: u64) -> Sheet {
+        Sheet {
+            page,
+            of,
+            serial,
+            down: None,
+            scroll: Scroll::default(),
+            height: None,
+            closing: false,
+            held: false,
+            moved: false,
+            old: None,
+            below: None,
+            aim: Aim::default(),
+            at: Rect::default(),
         }
     }
 
-    pub fn fold(&mut self) {
-        (self.folded, self.open.target) = (true, 0.0);
+    /// Another page in it: the same sheet stays. The page that was there comes back, for its end.
+    pub fn turn(&mut self, page: Box<dyn Page>, of: Of, serial: u64, cx: &Cx) -> Box<dyn Page> {
+        let mut o = Out::default();
+        self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut o, rect(SIDE, HEAD - self.scroll.pos, wide(cx), 0.0));
+        for i in &mut o.items {
+            // the next page may have a line of the same name: it must not flow out of this one
+            if let Item::Text(t) = i {
+                t.id ^= 0x5ee7_0ff5_5ee7_0ff5;
+            }
+        }
+        self.old = self.height.is_some().then_some((o.items, 0.0));
+        (self.of, self.serial, self.scroll, self.aim, self.below) = (of, serial, Scroll::default(), Aim::default(), None);
+        if std::mem::take(&mut self.closing)
+            && let Some(d) = &mut self.down
+        {
+            d.go(0.0, cx.theme.motion.sheet_up);
+        }
+        std::mem::replace(&mut self.page, page)
     }
 
-    pub fn unfold(&mut self) {
-        (self.folded, self.open.target) = (false, 1.0);
+    /// Its page is told when the sheet is gone: until then it can be caught.
+    pub fn close(&mut self, time: f32) {
+        if !self.closing {
+            self.closing = true;
+            self.down.get_or_insert(Glide::at(1.0)).go(1.0, time);
+        }
     }
 
-    fn leaves(&self) -> bool {
-        self.closing || self.folded
+    /// The page's end.
+    pub fn closed(mut self) -> Fx {
+        let mut fx = Fx::default();
+        self.page.closed(&mut fx);
+        fx
     }
 
-    /// Nothing of it is seen.
-    pub fn hidden(&self) -> bool {
-        self.leaves() && self.open.value < 0.01
-    }
-
+    /// Nothing of it is seen any more.
     pub fn gone(&self) -> bool {
-        self.closing && self.hidden()
+        self.closing && !self.held && self.down.is_none_or(|d| d.resting())
     }
 
-    /// It is all there: what is below it is blurred, and may rest.
-    pub fn covers(&self) -> bool {
-        !self.leaves() && self.open.resting()
+    pub fn up(&self) -> bool {
+        !self.closing && !self.held && self.down.is_some_and(|d| d.resting())
     }
 
-    /// How much of its pill is taken by the sheet.
-    pub fn lift(&self) -> f32 {
-        smooth(self.open.value * 20.0)
+    // ------------------------------------------------ the finger
+    /// Caught while it moves.
+    pub fn grab(&mut self, p: Vec2) -> bool {
+        let moves = self.down.is_some_and(|d| !d.resting()) && self.at.contains(p);
+        if moves {
+            self.hold();
+            self.moved = false;
+        }
+        moves
     }
 
-    /// `from`: where it grows from, and that thing's glass; `pill`: its parts, if it is one: what the page shows too travels.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, from: Rect, glass: Material, pill: Option<layout::Pill>) {
-        let t = cx.theme;
-        let (quick, damping) = if self.leaves() { (0.8, 1.0) } else { (1.0, t.motion.spring_damping) };
-        let k = out.spring(cx, &mut self.open, t.motion.spring_time * quick, damping);
-        let pull = out.spring(cx, &mut self.pull, 0.35, 1.0);
+    fn hold(&mut self) {
+        self.held = true;
+        self.down = self.down.map(|d| Glide::at(d.value));
+    }
+
+    /// Whether a finger that came down at `p` and moves down has the sheet, and not what is in it.
+    pub fn pulls(&self, p: Vec2) -> bool {
+        self.scroll.pos <= 0.0 || (self.at.contains(p) && p.y < self.at.y + GRIP)
+    }
+
+    /// It follows the finger, never higher than it stands.
+    pub fn pull(&mut self, by: f32) {
+        self.hold();
+        self.moved |= by != 0.0;
+        if let Some(d) = &mut self.down {
+            *d = Glide::at((d.value + by / self.at.h.max(1.0)).clamp(0.0, 1.0));
+        }
+    }
+
+    /// The finger leaves it with this speed (dp/s). True: it goes.
+    pub fn leave(&mut self, speed: f32, (up, down): (f32, f32)) -> bool {
+        self.held = false;
+        let Some(d) = &mut self.down else { return self.closing };
+        // only caught, not moved: on its way again
+        let goes = if self.moved { speed > FLICK || (d.value > 1.0 / 3.0 && speed > -FLICK) } else { self.closing };
+        let (to, time) = if goes { (1.0, down) } else { (0.0, up) };
+        if self.moved { d.toss(to, time, speed / self.at.h.max(1.0)) } else { d.go(to, time) }
+        (self.closing, self.moved) = (goes, false);
+        goes
+    }
+
+    // ------------------------------------------------ the picture
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out) {
+        let (t, m) = (cx.theme, &cx.m);
         self.scroll.step(cx.dt, t.motion.scroll_friction);
         if self.scroll.moving() {
             out.due(Next::Now);
         }
-
-        let wide = cx.m.size.x - 16.0 - 2.0 * SIDE;
+        let wide = wide(cx);
         let height = self.height.get_or_insert_with(|| {
             // drawn once for nobody, to know how high it is
-            let still = Cx { dt: 0.0, ..*cx };
-            Spring::at(self.page.draw(&still, &mut Out::default(), rect(8.0 + SIDE, 0.0, wide, 0.0)))
+            Glide::at(self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut Out::default(), rect(SIDE, 0.0, wide, 0.0)))
         });
-        let tall = out.spring(cx, height, t.motion.spring_time, 1.0);
-        let full = layout::sheet(&cx.m, tall + HEAD + TAIL);
-        self.scroll.max = (height.target + HEAD + TAIL - full.h).max(0.0);
+        let tall = height.step(cx, out);
+        let full = layout::sheet(m, tall + HEAD + TAIL);
+        let end = height.target() + HEAD + TAIL;
+        self.scroll.max = (end - layout::sheet(m, end).h).max(0.0);
 
-        let seen = k.clamp(0.0, 1.0);
-        let r = mix_rect(from, full, k).moved(vec2(0.0, pull));
-        out.items.push(Item::Backdrop { blur: seen, dim: Color::hex(0x010302ff).alpha(0.5 * seen * (1.0 - pull / (2.0 * full.h)).clamp(0.3, 1.0)) });
-        if !self.leaves() {
-            out.hit(rect(0.0, 0.0, cx.m.size.x, cx.m.size.y), false, Act::Outside);
-            out.hit(r, false, Act::Nothing);
+        let down = self.down.get_or_insert_with(|| {
+            let mut d = Glide::at(1.0);
+            d.go(0.0, t.motion.sheet_up);
+            d
+        });
+        let down = down.step(cx, out);
+        let r = full.moved(vec2(0.0, full.h * down));
+        self.at = r;
+        let seen = 1.0 - down;
+        out.items.push(Item::Backdrop { blur: seen, dim: Color::hex(0x010302ff).alpha(0.5 * seen) });
+        let up = self.up();
+        if !self.closing {
+            // not before it is up: the second tap of two meant what was there at the first
+            out.hit(rect(0.0, 0.0, m.size.x, m.full), false, if up { Act::Outside } else { Act::Nothing });
         }
-        let radius = mix(from.h / 2.0, t.layout.sheet_radius, seen).min(r.h / 2.0);
-        out.glass(r, radius, CLEAR, glass.mix(t.glass.sheet, smooth(seen * 2.0)), None);
+        out.hit(r, false, Act::Nothing);
+        // its lower corners are never seen
+        let radius = t.layout.sheet_radius;
+        out.glass(Rect { h: r.h + 2.0 * radius, ..r }, radius, CLEAR, t.glass.sheet, None);
 
-        let show = smooth((seen - 0.3) / 0.7);
-        if k > 0.0 {
-            out.push(Layer { clip: Some(Rect { y: r.y + 2.0, h: (r.h - 4.0).max(0.0), ..r }), feather: 20.0, opacity: show, ..Layer::default() });
-            let at = rect(r.x + (r.w - wide) / 2.0, r.y + HEAD - self.scroll.pos, wide, 0.0);
-            let (hits, items) = (out.hits.len(), out.items.len());
-            let h = self.page.draw(cx, out, at);
-            if self.open.resting() {
-                self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
-            }
-            out.focus = None;
-            if self.leaves() {
-                out.hits.truncate(hits);
-            }
-            let travels = match (&self.origin, pill) {
-                (Origin::Pill(id), Some(p)) if k != 1.0 => {
-                    // `at` moves with the sheet: from where it will be, they are as far on their way as the glass
-                    let rest = vec2(full.x + (full.w - wide) / 2.0 - at.x, full.y + pull - r.y);
-                    travel(&mut out.items, items, id, &p, k, rest, self.leaves())
-                }
-                _ => vec![],
-            };
+        let k = self.old.as_ref().map_or(1.0, |(_, s)| (s / FADE_S).min(1.0));
+        let layer = |opacity: f32| Layer { clip: Some(Rect { y: r.y + 2.0, h: (r.h - 2.0).max(0.0), ..r }), feather: 20.0, opacity, ..Layer::default() };
+        if let Some((items, s)) = &mut self.old {
+            out.push(layer(1.0 - k));
+            out.push(Layer { offset: vec2(r.x, r.y), ..Layer::default() });
+            out.items.extend(items.iter().cloned());
             out.pop();
-            out.items.extend(travels);
-            if let Some(s) = &mut self.height
-                && s.target != h
-            {
-                s.target = h;
-                out.due(Next::Now);
-            }
-            out.solid(rect(r.center().x - 18.0, r.y + 9.0, 36.0, 4.0), 2.0, t.text.dim.alpha(0.7 * show));
+            out.pop();
+            *s += cx.dt;
+            out.due(Next::Now);
         }
+        self.old.take_if(|(_, s)| *s > FADE_S);
+        out.push(layer(k));
+        let hits = out.hits.len();
+        let h = self.page.draw(cx, out, rect(r.x + SIDE, r.y + HEAD - self.scroll.pos, wide, 0.0));
+        if up {
+            self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
+        } else {
+            out.hits.truncate(hits);
+        }
+        out.focus = None;
+        out.pop();
+        if let Some(s) = &mut self.height
+            && (s.target() - h).abs() > 0.01
+        {
+            s.go(h, t.motion.sheet_up);
+            out.due(Next::Now);
+        }
+        out.solid(rect(r.center().x - 18.0, r.y + 9.0, 36.0, 4.0), 2.0, t.text.dim.alpha(0.7));
     }
 }
 
-/// Take the VM's icon, name and state out of the page's items (from `start` on), and put them where they are on their way.
-/// `rest`: how far the page is from its place. `back`: the lines break as on the pill, from the start of the way.
-fn travel(items: &mut Vec<Item>, start: usize, id: &str, pill: &layout::Pill, k: f32, rest: Vec2, back: bool) -> Vec<Item> {
-    let texts = [("name", &pill.name), ("state", &pill.state)];
-    let lines: Vec<_> = texts.iter().flat_map(|(role, ls)| ls.iter().enumerate().map(move |(i, l)| (scene::id(&[role, &format!("{id}/{i}")]), l))).collect();
-    let top = pill.name.first().map_or(Vec2::default(), |l| l.pos);
-    let (mut icon, mut head) = (false, None);
-    let mut out = vec![];
-    let page = items.split_off(start);
-    for mut i in page {
-        let goes = match &mut i {
-            Item::Picture(p) if p.tint.is_none() && !icon => {
-                icon = true;
-                p.rect = mix_rect(pill.icon, p.rect.moved(rest), k);
-                true
-            }
-            Item::Text(t) => match lines.iter().find(|(id, _)| *id == t.id) {
-                Some((_, l)) => {
-                    let end = t.pos + rest;
-                    head.get_or_insert((end, t.clone()));
-                    t.pos = l.pos + (end - l.pos) * k;
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        };
-        if goes { out.push(i) } else { items.push(i) }
-    }
-    let Some((end, first)) = head.filter(|_| back && pill.name.len() > 1) else { return out };
-    // a name of more lines than on the page: its lines and the state keep the pill's distances, soon after they left
-    let apart = smooth((1.0 - k) * 4.0);
-    for (id, l) in &lines {
-        let pos = l.pos + (end - top) * k;
-        match out.iter_mut().find_map(|i| if let Item::Text(t) = i && t.id == *id { Some(t) } else { None }) {
-            Some(t) => (t.pos, t.text, t.dot) = (t.pos + (pos - t.pos) * apart, l.text.clone(), l.dot),
-            None => out.push(Item::Text(Text { id: *id, text: l.text.clone(), pos, dot: l.dot, ..first.clone() })),
-        }
-    }
-    out
+/// The page's width in it.
+fn wide(cx: &Cx) -> f32 {
+    cx.m.size.x - 2.0 * SIDE
 }

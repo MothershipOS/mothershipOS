@@ -88,7 +88,9 @@ mod tests {
             r.pass(1.0);
             r.tap(Act::Go(place.clone()));
             r.pass(1.0);
-            assert!(r.place() == Some(place) && r.app.sheet.is_none() && r.app.wishes().is_empty());
+            assert!(r.place() == Some(place) && r.app.sheet.is_none());
+            // no page of the GTK shell
+            assert!(r.app.wishes().is_empty());
         }
     }
 

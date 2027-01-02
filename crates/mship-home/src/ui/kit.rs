@@ -108,6 +108,10 @@ pub struct Out {
     clips: Vec<Option<Rect>>,
     /// where something is typed: it is scrolled into sight
     pub focus: Option<Rect>,
+    /// what stands before the caret there, for the keyboard's capital; not of a password
+    pub before: Option<String>,
+    /// a password can be read
+    pub secret: bool,
     pub next: Option<Next>,
 }
 

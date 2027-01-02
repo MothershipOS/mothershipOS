@@ -152,13 +152,13 @@ impl Full {
         let (t, m) = (cx.theme, &cx.m);
         let k = self.k();
         self.scroll.step(cx.dt, t.motion.scroll_friction);
-        let all = rect(0.0, 0.0, m.size.x, m.size.y);
+        let all = rect(0.0, 0.0, m.size.x, m.full);
         // also in the first frame of its way back
         let moves = !self.covers();
         if moves {
             out.solid(all, 0.0, Color::hex(0x010302ff).alpha(0.45 * k));
             // glass takes the colour of the glass below its middle: this one's is far above the screen, for it covers many
-            let slab = rect((1.0 - k) * m.size.x, -3.0 * m.size.y, 2.0 * m.size.x, 4.2 * m.size.y);
+            let slab = rect((1.0 - k) * m.size.x, -3.0 * m.full, 2.0 * m.size.x, 4.2 * m.full);
             out.glass(slab, 0.0, CLEAR, clear(t.glass.sheet).mix(t.glass.sheet, smooth((1.0 - k) * 2.5)), None);
             out.push(Layer { offset: vec2((1.0 - k) * m.size.x, 0.0), ..Layer::default() });
         }

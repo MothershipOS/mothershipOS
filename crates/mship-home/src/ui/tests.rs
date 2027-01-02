@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::kit::{Act, Cx, Fx, Hit, Out};
 use super::page::{Full, Page};
 use super::place::Place;
-use super::{App, Frame, Screen, Wall, Wish};
+use super::{App, Frame, Kind, Screen, Wall, Wish};
 use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::input::{Input, Key};
 use crate::sim::{Script, Sim};
@@ -41,6 +41,9 @@ impl Daemon for Spy {
     }
     fn seen(&mut self, seen: bool) {
         self.0.seen(seen)
+    }
+    fn manifest(&self, vm: &str) -> Value {
+        self.0.manifest(vm)
     }
     fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
         self.0.sample(want)
@@ -296,7 +299,7 @@ fn a_page_opens_from_the_pill_and_closes_by_back_a_pull_or_beside_it() {
     for way in 0..3 {
         r.tap(Act::Edit("pixelos".into()));
         r.pass(1.0);
-        assert!(r.app.sheet.as_ref().is_some_and(|s| !s.closing && s.open.value == 1.0));
+        assert!(r.app.sheet.as_ref().is_some_and(|s| !s.closing && s.up()));
         match way {
             0 => r.app.input(Input::Key(Key::Back), r.now),
             1 => {
@@ -445,6 +448,292 @@ fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
     r.app.asks.clear();
     r.app.page_closed();
     assert!(r.app.asks.values().any(|a| matches!(a, super::Ask::Region)));
+}
+
+// ------------------------------------------------ the sheet
+
+/// Without the sheet's own items: what lies below it, and what is in it from its upper edge on.
+fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>, f32) {
+    let all = r.frame().scene.unwrap().items;
+    let i = all.iter().rposition(|i| matches!(i, Item::Backdrop { .. })).expect("a sheet");
+    let y = r.app.sheet.as_ref().unwrap().at.y;
+    let mut own = all[i + 1..].to_vec();
+    // the clock and the battery are above it
+    let end = own.iter().rposition(|i| matches!(i, Item::Solid(s) if s.rect.w == 36.0 && s.rect.h == 4.0)).unwrap();
+    own.truncate(end + 1);
+    for i in &mut own {
+        match i {
+            Item::Text(t) => t.pos.y -= y,
+            Item::Picture(p) => p.rect.y -= y,
+            Item::Solid(s) => s.rect.y -= y,
+            Item::Glass(g) => g.shapes.iter_mut().for_each(|s| s.rect.y -= y),
+            Item::Push(l) => l.clip.iter_mut().for_each(|c| c.y -= y),
+            _ => {}
+        }
+    }
+    (all[..i].to_vec(), own, y)
+}
+
+fn close_to(a: &[Item], b: &[Item]) -> bool {
+    let places = |v: &[Item]| -> Vec<(u8, f32, f32, f32, f32)> {
+        let of = |n: u8, r: Rect| (n, r.x, r.y, r.w, r.h);
+        v.iter()
+            .map(|i| match i {
+                Item::Text(t) => (1, t.pos.x, t.pos.y, t.dot, t.ink.color.a),
+                Item::Picture(p) => of(2, p.rect),
+                Item::Solid(s) => of(3, s.rect),
+                Item::Glass(g) => of(4, g.shapes[0].rect),
+                Item::Push(l) => (5, l.opacity, l.clip.map_or(0.0, |c| c.y), l.offset.x, l.offset.y),
+                _ => (6, 0.0, 0.0, 0.0, 0.0),
+            })
+            .collect()
+    };
+    let (a, b) = (places(a), places(b));
+    let near = |x: f32, y: f32| (x - y).abs() < 0.01;
+    a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| a.0 == b.0 && near(a.1, b.1) && near(a.2, b.2) && near(a.3, b.3) && near(a.4, b.4))
+}
+
+/// One frame after the other (60 a second) while it moves: the sheet's upper edge in each.
+fn edges(r: &mut Run, s: f64) -> Vec<f32> {
+    (0..(s * 60.0) as usize)
+        .map_while(|_| {
+            r.now += 1.0 / 60.0;
+            r.frame();
+            r.app.sheet.as_ref().map(|s| s.at.y)
+        })
+        .collect()
+}
+
+#[test]
+fn a_sheet_comes_up_as_one_piece_over_a_still_picture() {
+    for a in [Act::Edit("pixelos".into()), Act::Status, Act::Add] {
+        let mut r = Run::new("3");
+        r.tap(Act::Start("sailfish".into()));
+        r.pass(0.5);
+        r.act(a.clone());
+        let (below, mut own, mut y) = parts(&mut r);
+        let h = r.app.sheet.as_ref().unwrap().at.h;
+        assert!(y > r.app.metrics.size.y - 0.3 * h, "it begins below the screen: {y}");
+        for i in 1..=21 {
+            r.now += 1.0 / 60.0;
+            let (b, o, now) = parts(&mut r);
+            if i == 1 {
+                // what it asked for when it opened is here
+                own = o.clone();
+            }
+            assert!(b == below, "{a:?}: what lies below it moved in frame {i}");
+            assert!(close_to(&o, &own), "{a:?}: its content moved in itself in frame {i}: {:?}", o.iter().zip(&own).find(|(a, b)| !close_to(&[(*a).clone()], &[(*b).clone()])));
+            assert!(now <= y, "{a:?}: {now} after {y}");
+            y = now;
+        }
+        assert!(r.app.sheet.as_ref().unwrap().up(), "{a:?}: there in 0.35 s");
+        let f = r.pass(0.1);
+        assert!(!matches!(f.next, Next::Now), "{a:?}: it rests, and so does the liquid below it");
+        // down again: the same picture until the last frame
+        r.input(Input::Key(Key::Back));
+        for _ in 0..30 {
+            r.now += 1.0 / 60.0;
+            let all = r.frame().scene.unwrap().items;
+            let Some(i) = all.iter().rposition(|i| matches!(i, Item::Backdrop { .. })) else { break };
+            assert!(all[..i] == below[..]);
+        }
+        assert!(r.app.sheet.is_none() && r.says("PixelOS"));
+    }
+}
+
+#[test]
+fn a_sheet_goes_down_in_its_time() {
+    let mut r = Run::vm("3", "pixelos");
+    r.input(Input::Key(Key::Back));
+    let y = edges(&mut r, 0.5);
+    assert!(y.len() <= 14 && y.windows(2).all(|w| w[1] >= w[0]), "{y:?}");
+}
+
+/// A finger on the sheet: down, then moves by `d` a frame for `n` frames.
+fn drag(r: &mut Run, from: Vec2, d: f32, n: usize) -> Vec2 {
+    let mut p = from;
+    r.app.input(Input::Down(p), r.now);
+    for _ in 0..n {
+        r.now += 1.0 / 60.0;
+        p.y += d;
+        r.app.input(Input::Move(p), r.now);
+        r.frame();
+    }
+    p
+}
+
+#[test]
+fn a_sheet_hangs_on_the_finger_and_a_third_of_it_or_a_flick_closes_it() {
+    let open = || Run::vm("3", "pixelos");
+    let top = open().app.sheet.as_ref().unwrap().at;
+    for from in [vec2(196.0, top.y + 10.0), vec2(196.0, top.y + top.h * 0.5)] {
+        let mut r = open();
+        let p = drag(&mut r, from, 4.0, 5);
+        let was = r.app.sheet.as_ref().unwrap().at.y;
+        r.app.input(Input::Move(p + vec2(0.0, 57.0)), r.now);
+        r.frame();
+        assert!((r.app.sheet.as_ref().unwrap().at.y - was - 57.0).abs() < 0.1, "one to one");
+        // never higher than it stands
+        r.app.input(Input::Move(p - vec2(0.0, 300.0)), r.now);
+        r.frame();
+        assert!((r.app.sheet.as_ref().unwrap().at.y - top.y).abs() < 0.01);
+        r.app.input(Input::Up(p), r.now);
+    }
+    let from = vec2(196.0, top.y + 10.0);
+    for (part, rests, goes) in [(0.25, true, false), (0.45, true, true), (0.12, false, true)] {
+        let mut r = open();
+        let n = if rests { 30 } else { 5 };
+        let p = drag(&mut r, from, top.h * part / n as f32, n);
+        if rests {
+            r.pass(0.1);
+        }
+        r.app.input(Input::Up(p), r.now);
+        let y = edges(&mut r, 0.5);
+        assert_eq!(r.app.sheet.is_none(), goes, "{part}");
+        let on = |w: &[f32]| if goes { w[1] >= w[0] - 0.01 } else { w[1] <= w[0] + 0.01 };
+        assert!(y.windows(2).all(on), "{part}: {y:?}");
+    }
+}
+
+#[test]
+fn a_flick_hands_its_speed_to_the_sheet() {
+    let mut r = Run::vm("3", "pixelos");
+    let top = r.app.sheet.as_ref().unwrap().at;
+    let p = drag(&mut r, vec2(196.0, top.y + 10.0), 25.0, 5);
+    let was = r.app.sheet.as_ref().unwrap().at.y;
+    r.app.input(Input::Up(p), r.now);
+    let y = edges(&mut r, 0.05);
+    assert!((y[0] - was - 25.0).abs() < 9.0, "{was} {y:?}");
+}
+
+#[test]
+fn a_sheet_is_caught_on_its_way_and_goes_on_from_there() {
+    for closes in [false, true] {
+        let mut r = Run::new("3");
+        if closes {
+            r.edit("pixelos");
+            r.pass(1.0);
+            r.app.input(Input::Key(Key::Back), r.now);
+        } else {
+            r.act(Act::Edit("pixelos".into()));
+            r.frame();
+        }
+        edges(&mut r, 0.09);
+        let at = r.app.sheet.as_ref().unwrap().at;
+        let p = vec2(200.0, at.y + 30.0);
+        r.app.input(Input::Down(p), r.now);
+        let still = edges(&mut r, 0.2);
+        assert!(still.iter().all(|y| *y == at.y), "the finger has it");
+        // upwards: it comes, also one that was on its way out
+        r.app.input(Input::Move(p - vec2(0.0, 30.0)), r.now);
+        r.frame();
+        assert!((r.app.sheet.as_ref().unwrap().at.y - (at.y - 30.0).max(r.app.metrics.size.y - at.h)).abs() < 0.1);
+        edges(&mut r, 0.2);
+        r.app.input(Input::Up(p - vec2(0.0, 30.0)), r.now);
+        r.pass(0.5);
+        let up = r.app.sheet.as_ref().is_some_and(|s| s.up());
+        assert!(up || at.y + at.h / 3.0 > 0.0 && r.app.sheet.is_none());
+        // only touched: where it was going
+        let mut r = Run::vm("3", "pixelos");
+        r.app.input(Input::Key(Key::Back), r.now);
+        edges(&mut r, 0.05);
+        r.touch_at(vec2(200.0, 780.0));
+        r.pass(0.5);
+        assert!(r.app.sheet.is_none());
+    }
+}
+
+#[test]
+fn two_taps_open_one_sheet_and_touch_nothing_in_it() {
+    for a in [Act::Edit("pixelos".into()), Act::Add, Act::Status] {
+        let mut r = Run::new("3");
+        let p = r.at(&a).center();
+        for gap in [0.02, 0.09] {
+            r.app.input(Input::Down(p), r.now);
+            r.pass(0.03);
+            r.app.input(Input::Up(p), r.now);
+            r.pass(gap);
+        }
+        r.pass(1.0);
+        let s = r.app.sheet.as_ref().unwrap();
+        assert!(s.up() && s.serial == 1 && r.sent().iter().all(|o| !matches!(o, Op::VmStop { .. } | Op::VmSleep { .. })), "{a:?}");
+    }
+}
+
+#[test]
+fn from_sheet_to_sheet_the_sheet_stays() {
+    let mut r = Run::new("3");
+    r.tap(Act::Add);
+    r.pass(1.0);
+    let (was, h) = (r.app.sheet.as_ref().unwrap().at.y, r.app.sheet.as_ref().unwrap().at.h);
+    r.act(Act::Status);
+    let y = edges(&mut r, 0.4);
+    let end = r.app.sheet.as_ref().unwrap().at;
+    assert!((end.h - h).abs() > 20.0 && end.bottom() == r.app.metrics.size.y && r.says("Power off"));
+    assert!(y.windows(2).all(|w| (w[1] - w[0]) * (end.y - was) >= 0.0) && (y[0] - was).abs() < (end.y - was).abs() * 0.4, "{was} {y:?}");
+    let scene = r.frame().scene.unwrap();
+    assert_eq!(scene.items.iter().filter(|i| matches!(i, Item::Backdrop { .. })).count(), 1);
+}
+
+#[test]
+fn the_keyboard_lifts_the_sheet_on_its_own_curve() {
+    let mut r = Run::vm("3", "sailfish");
+    let low = r.app.sheet.as_ref().unwrap().at.bottom();
+    r.act(Act::Page("name"));
+    let mut last = low;
+    for _ in 0..25 {
+        r.now += 1.0 / 60.0;
+        r.frame();
+        let b = r.app.sheet.as_ref().unwrap().at.bottom();
+        assert!(b <= last + 0.01 && last - b < 90.0, "{last} {b}");
+        last = b;
+    }
+    assert_eq!(r.app.keyboard(), Some(Kind::Text));
+    let free = r.app.metrics.size.y - r.app.keyboard.height(&r.app.metrics);
+    assert!((last - free).abs() < 0.1, "it stands on the keyboard: {last} {free}");
+    // both go together
+    r.touch_at(vec2(200.0, 20.0));
+    r.pass(0.5);
+    assert!(r.app.sheet.is_none() && r.app.keyboard().is_none());
+    assert!(!matches!(r.pass(0.5).next, Next::Now));
+}
+
+#[test]
+fn keys_of_our_own_keyboard_write_into_the_field_and_touch_nothing_below() {
+    let mut r = Run::vm("3", "sailfish");
+    r.retype("");
+    r.pass(1.0);
+    let b = r.app.metrics.size.y;
+    // somewhere among the letters
+    for x in [60.0, 200.0, 330.0] {
+        r.touch_at(vec2(x, b - 150.0));
+    }
+    r.tap(Act::Page("save"));
+    r.pass(1.0);
+    let name = r.name_of("sailfish");
+    assert!(name.chars().count() == 3 && name.chars().all(char::is_alphabetic), "{name:?}");
+}
+
+#[test]
+fn the_home_key_held_closes_everything_and_what_is_open_is_told() {
+    let keys = |n: u64| serde_json::json!({"power_menu": 0, "home": n});
+    let mut r = Run::new("3");
+    assert!(!r.app.inside());
+    r.app.feed.topic(Topic::Keys, keys(4));
+    assert!(!r.app.feed.take_home(), "the first value is only remembered");
+    r.edit("pixelos");
+    r.pass(1.0);
+    assert!(r.app.inside());
+    r.go(Place::VmHardware("pixelos".into()));
+    r.act(Act::Status);
+    r.pass(1.0);
+    assert!(r.app.inside());
+    r.app.feed.topic(Topic::Keys, keys(5));
+    assert!(r.app.feed.take_home());
+    r.app.go_home();
+    assert!(!r.app.inside());
+    r.pass(1.0);
+    assert!(r.app.sheet.is_none() && r.app.pages.is_empty() && r.has(Act::Settings));
 }
 
 // ------------------------------------------------ stopping from a pill
@@ -622,7 +911,7 @@ impl Page for Demo {
             Act::Page("ask") => fx.sheet(Ask),
             Act::Page("field") => {
                 self.typing = true;
-                fx.wish(Wish::Keyboard(true));
+                fx.wish(Wish::Keyboard(Some(Kind::Text)));
             }
             _ => {}
         }

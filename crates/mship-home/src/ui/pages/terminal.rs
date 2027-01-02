@@ -10,7 +10,7 @@ use mship_liquid::scene::{Face, Grid, Item, Layer, Next};
 
 use crate::input::{Input, Key, Stroke, Typed};
 use crate::term::{Handle, pty::Size};
-use crate::ui::Wish;
+use crate::ui::{Kind, Wish};
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button, mix, round_button};
 use crate::ui::layout::lines;
 use crate::ui::page::Page;
@@ -267,7 +267,7 @@ impl Page for Terminal {
 
     fn tick(&mut self, _cx: &Cx, fx: &mut Fx) -> Option<f64> {
         if !std::mem::replace(&mut self.greeted, true) {
-            fx.wish(Wish::Keyboard(true));
+            fx.wish(Wish::Keyboard(Some(Kind::Terminal)));
         }
         // "exit"
         fx.close |= self.term.ended() == Some(None);
@@ -301,7 +301,7 @@ impl Page for Terminal {
                 Touch::Down(_) => {
                     if !self.unselect() {
                         self.term.click(self.place(p));
-                        fx.wish(Wish::Keyboard(true));
+                        fx.wish(Wish::Keyboard(Some(Kind::Terminal)));
                     }
                 }
                 Touch::Scroll => {
@@ -371,7 +371,7 @@ impl Page for Terminal {
 
     fn closed(&mut self, fx: &mut Fx) {
         self.unselect();
-        fx.wish(Wish::Keyboard(false));
+        fx.wish(Wish::Keyboard(None));
     }
 }
 
@@ -381,7 +381,7 @@ pub fn shots() -> Vec<Shot> {
     let hold = |at| Do::Swipe(at, vec2(1.0, 0.0), 0.8);
     vec![
         new("page-terminal"),
-        new("page-terminal-select").then(1.8, hold(vec2(290.0, 512.0))),
+        new("page-terminal-select").then(1.8, hold(vec2(290.0, 204.0))),
         new("page-terminal-back").then(1.8, Do::Swipe(vec2(150.0, 300.0), vec2(0.0, 130.0), 0.8)),
     ]
 }
@@ -469,19 +469,18 @@ mod tests {
     #[test]
     fn the_keyboard_comes_with_it_and_goes_with_it() {
         let mut r = open();
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
+        assert_eq!(r.app.keyboard(), Some(Kind::Terminal));
         // put away by hand: a tap brings it back
         let p = find(&mut r, "~");
         r.touch_at(p);
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
+        assert_eq!(r.app.keyboard(), Some(Kind::Terminal));
         r.key(Key::Back);
-        assert_eq!((r.app.wishes(), r.place()), (vec![Wish::Keyboard(false)], None));
+        assert_eq!((r.app.keyboard(), r.place()), (None, None));
     }
 
     #[test]
     fn a_long_press_selects_a_word_and_copy_and_paste_come_as_drops() {
         let mut r = open();
-        r.app.wishes();
         let p = find(&mut r, "notes.txt");
         hold(&mut r, p, vec2(0.5, 0.0));
         targets(&r, "drops");
