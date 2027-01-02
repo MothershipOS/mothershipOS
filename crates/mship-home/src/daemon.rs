@@ -35,4 +35,10 @@ pub trait Daemon {
     /// Nobody sees the screen (a VM has it, or it is off), or somebody does again: the topics mothershipd has to read
     /// again and again for us are only subscribed while someone looks.
     fn seen(&mut self, seen: bool);
+
+    /// A VM's vm.json, for what it has a place for (Null: none, or broken).
+    fn manifest(&self, vm: &str) -> Value {
+        let text = std::fs::read_to_string(std::path::Path::new(crate::model::VMS).join(vm).join("vm.json"));
+        text.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
 }

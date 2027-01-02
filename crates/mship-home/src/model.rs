@@ -1,9 +1,9 @@
 //! What the UI knows, from mothershipd's topics ([`Feed`] puts it together).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
+use mship_core::api::{HandleList, HandoverState, PowerState, StoreList, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
 use mship_core::status::{CpuStatus, HostStatus, WifiStatus};
 use mship_liquid::scene::Image;
 use serde::de::DeserializeOwned;
@@ -27,6 +27,10 @@ pub struct Model {
     pub offers: Vec<Offer>,
     /// how many VMs have an update
     pub updates: usize,
+    /// mothershipd's last answer about the store, whoever asked; None: not yet
+    pub store: Option<StoreStatus>,
+    /// ... and what the store has. With an error: why it couldn't be read, and the VMs as they were before
+    pub shop: Option<StoreList>,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
 
@@ -66,6 +70,8 @@ pub struct Vm {
     pub intact: bool,
     /// the most RAM it gets, None: shares all there is
     pub memory_mb: Option<u64>,
+    /// its vm.json: what it has a place for. Null: unknown
+    pub conf: Arc<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,9 +135,9 @@ pub struct Feed {
     handles: Option<HandleList>,
     host: Option<HostStatus>,
     cpu: Option<CpuStatus>,
-    store: StoreStatus,
-    /// the store's list, as it was last read
-    shop: Vec<StoreVm>,
+    store: Option<StoreStatus>,
+    shop: Option<StoreList>,
+    confs: HashMap<String, Arc<Value>>,
     clock12: bool,
     /// the power key's count; the first value is only where it stands
     menus: Option<u64>,
@@ -207,13 +213,21 @@ impl Feed {
     }
 
     pub fn store(&mut self, s: StoreStatus) {
-        self.store = s;
-        let jobs = &self.store.jobs;
-        self.failed.retain(|id, why| !blocked(why) || jobs.get(id).is_some_and(|j| j.phase != "failed"));
+        self.failed.retain(|id, why| !blocked(why) || s.jobs.get(id).is_some_and(|j| j.phase != "failed"));
+        self.store = Some(s);
     }
 
-    pub fn shop(&mut self, l: mship_core::api::StoreList) {
-        self.shop = l.vms;
+    /// One that couldn't be read leaves the VMs as they were, if it is still the same store.
+    pub fn shop(&mut self, mut l: StoreList) {
+        if let Some(old) = self.shop.take().filter(|o| l.error.is_some() && o.url == l.url) {
+            l.vms = old.vms;
+        }
+        self.shop = Some(l);
+    }
+
+    /// Read the VMs' vm.json again: one may have been updated.
+    pub fn manifests(&mut self, read: impl Fn(&str) -> Value) {
+        self.confs = self.vms.iter().map(|v| (v.vm.clone(), Arc::new(read(&v.vm)))).collect();
     }
 
     pub fn clock24(&mut self, on: bool) {
@@ -257,7 +271,9 @@ impl Feed {
     pub fn model(&self) -> Model {
         let has = |h: &str, id: &str| self.handover.as_ref().and_then(|o| o.holders.get(h)).is_some_and(|o| o.rsplit('/').next() == Some(id));
         let label = |g: &str| self.handles.as_ref().and_then(|l| l.groups.iter().find(|i| i.name == g)).map_or(g, |i| i.label.as_str()).to_string();
-        let shop = |id: &str| self.shop.iter().find(|s| s.id == id);
+        let offered = || self.shop.iter().flat_map(|l| &l.vms);
+        let shop = |id: &str| offered().find(|s| s.id == id);
+        let store = self.store.clone().unwrap_or_default();
         let vms = self.vms.iter().map(|v| {
             let id = v.vm.as_str();
             let icon = shop(id).and_then(|s| s.icon.as_deref()).map(std::path::Path::new);
@@ -270,16 +286,17 @@ impl Feed {
                 shown: v.running && (has("display", id) || has("display-ext", id)),
                 image: Some(crate::icons::vm(id, None, icon, Some(&std::path::Path::new(VMS).join(id)))),
                 troubles: if v.running { self.handover.iter().flat_map(|o| o.troubles(id)).map(|(g, why)| (label(g), why.to_string())).collect() } else { vec![] },
-                update: self.store.updates.iter().any(|u| u == id).then(|| self.store.available.get(id).cloned().unwrap_or_default()),
+                update: store.updates.iter().any(|u| u == id).then(|| store.available.get(id).cloned().unwrap_or_default()),
                 intact: v.manifest,
                 memory_mb: v.memory_mb,
+                conf: self.confs.get(id).cloned().unwrap_or_default(),
             }
         });
         let name = |id: &str| {
             let own = self.vms.iter().find(|v| v.vm == id).map(|v| v.name.clone());
             own.or_else(|| shop(id).map(|s| s.name.clone())).filter(|n| !n.is_empty()).unwrap_or_else(|| id.into())
         };
-        let installs = self.store.jobs.iter().map(|(id, j)| Install {
+        let installs = store.jobs.iter().map(|(id, j)| Install {
             id: id.clone(),
             name: name(id),
             progress: (j.phase == "downloading" && j.total > 0).then(|| (j.done as f32 / j.total as f32).clamp(0.0, 1.0)),
@@ -302,8 +319,10 @@ impl Feed {
                 clock24: !self.clock12,
             },
             installs: installs.collect(),
-            offers: self.shop.iter().filter(|s| self.known && !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
-            updates: self.store.updates.len(),
+            offers: offered().filter(|s| self.known && !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
+            updates: store.updates.len(),
+            store: self.store.clone(),
+            shop: self.shop.clone(),
             seen: !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
             host: self.host.clone(),
             power: self.power.clone(),

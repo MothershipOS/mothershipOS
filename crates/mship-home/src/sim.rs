@@ -606,6 +606,10 @@ impl Daemon for Sim {
         [planned, battery, self.cpu_due()].into_iter().flatten().reduce(f64::min)
     }
 
+    fn manifest(&self, vm: &str) -> Value {
+        hardware::vm_json(vm)
+    }
+
     fn seen(&mut self, seen: bool) {
         if seen && !self.seen {
             self.sent.remove(&Topic::Host);

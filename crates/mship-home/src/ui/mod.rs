@@ -98,6 +98,23 @@ enum Ask {
     Region,
     Topics,
     Page(u64, &'static str),
+    /// ... and everybody wants to know
+    News(News, u64, &'static str),
+}
+
+enum News {
+    Store,
+    Shop,
+}
+
+impl News {
+    fn of(op: &Op) -> Option<News> {
+        match op {
+            Op::StoreStatus | Op::StoreInstall { .. } | Op::StoreSet { .. } => Some(News::Store),
+            Op::StoreList => Some(News::Shop),
+            _ => None,
+        }
+    }
 }
 
 /// What the home screen itself needs: always subscribed.
@@ -672,7 +689,7 @@ impl App {
                 Op::StoreStatus if name.is_empty() => Ask::Store,
                 Op::StoreInstall { .. } if name.is_empty() => Ask::Install,
                 _ if name.is_empty() => Ask::Quiet,
-                _ => Ask::Page(serial, name),
+                _ => News::of(&op).map_or(Ask::Page(serial, name), |n| Ask::News(n, serial, name)),
             };
             self.request(op, who);
         }
@@ -753,7 +770,11 @@ impl App {
                 Incoming::Lost => self.feed.connected(false),
                 Incoming::Topic(t, v) => {
                     let sheet = self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Settings | Origin::Status));
-                    if self.feed.topic(t, v) && !sheet {
+                    let menu = self.feed.topic(t, v);
+                    if t == Topic::Vms {
+                        self.feed.manifests(|vm| self.daemon.manifest(vm));
+                    }
+                    if menu && !sheet {
                         self.act(Act::PowerMenu, now);
                     }
                 }
@@ -802,7 +823,7 @@ impl App {
                 Err(e) => log::info!("store: {e}"),
             },
             Ask::Shop => {
-                if let Some(l) = of::<StoreList>(r).filter(|l| l.error.is_none()) {
+                if let Some(l) = of::<StoreList>(r) {
                     self.feed.shop(l);
                 }
             }
@@ -810,6 +831,16 @@ impl App {
                 if let Some(r) = of::<RegionStatus>(r) {
                     self.feed.clock24(r.conf.clock24);
                 }
+            }
+            Ask::News(news, serial, name) => {
+                match news {
+                    News::Store => of(r.clone()).into_iter().for_each(|s| self.feed.store(s)),
+                    News::Shop => of(r.clone()).into_iter().for_each(|l| self.feed.shop(l)),
+                }
+                // the page reads it in the model
+                self.dirty = true;
+                self.learn(now);
+                self.answer(Ask::Page(serial, name), r, now);
             }
             Ask::Page(serial, name) => {
                 let mut fx = Fx::default();
