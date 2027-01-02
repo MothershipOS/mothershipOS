@@ -17,6 +17,7 @@ mod handover;
 mod homekey;
 mod hub;
 mod keys;
+mod meter;
 mod pool;
 mod power;
 mod powerkey;
@@ -224,6 +225,9 @@ impl Daemon {
         powerkey::start(self.handover.clone(), self.hub.clone());
         let me = self.clone();
         std::thread::Builder::new().name("host-status".into()).spawn(move || me.host_loop()).unwrap();
+        let hub = self.hub.clone();
+        let counters = move || meter::serve(&hub, "/".as_ref(), mship_core::meter::COUNTERS.as_ref(), Some(session::user().1));
+        std::thread::Builder::new().name("meter".into()).spawn(counters).unwrap();
         println!("mothershipd {} running", mship_core::RELEASE);
         let me = self.clone();
         events::start(move || me.kick_host(true));

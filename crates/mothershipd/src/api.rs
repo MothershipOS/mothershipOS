@@ -67,18 +67,17 @@ impl Daemon {
                 if topics.contains(&api::Topic::Host) && !self.hub.wanted(api::Topic::Host) {
                     self.read_host(); // not kept current while nobody looks
                 }
-                c.topics.lock().unwrap().extend(topics.iter().copied());
+                let now = self.hub.topics(c, |t| t.extend(topics.iter().copied()));
                 for t in &topics {
                     // the current state right away
                     let _ = c.send(&api::Event { event: *t, data: self.hub.get(*t) });
                 }
                 self.kick_host(false);
-                ok(c.topics.lock().unwrap().clone())
+                ok(now)
             }
             Op::Unsubscribe { topics } => {
                 let c = c.unwrap();
-                c.topics.lock().unwrap().retain(|t| !topics.contains(t));
-                ok(c.topics.lock().unwrap().clone())
+                ok(self.hub.topics(c, |t| t.retain(|t| !topics.contains(t))))
             }
 
             Op::PowerGet => ok(mship_core::api::PowerState { guard: guard.clone(), ..self.power.state() }),

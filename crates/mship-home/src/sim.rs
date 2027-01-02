@@ -518,6 +518,7 @@ impl Sim {
                 json!(PowerState { participants, ..Default::default() })
             }
             Topic::Cpu => json!(self.cpu()),
+            Topic::Meter => Value::Null,
         }
     }
 

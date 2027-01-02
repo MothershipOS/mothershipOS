@@ -30,6 +30,11 @@ pub fn parse_fdinfo(text: &str) -> Option<(String, u64)> {
     Some((cid.to_string(), ns))
 }
 
+/// The video core's clock (Hz); 0: it rests, or there is none.
+pub fn video_clock() -> u64 {
+    VENUS_CLOCKS.iter().map(|c| rd_u64(format!("/sys/kernel/debug/clk/{c}/clk_rate"))).find(|hz| *hz != 0).unwrap_or(0)
+}
+
 fn monotonic() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
@@ -105,7 +110,7 @@ pub fn collect() -> Resources {
     Resources {
         t: monotonic(),
         gpu_ns: gpu.values().sum(),
-        venus_hz: VENUS_CLOCKS.iter().map(|c| rd_u64(format!("/sys/kernel/debug/clk/{c}/clk_rate"))).find(|hz| *hz != 0).unwrap_or(0),
+        venus_hz: video_clock(),
         vms,
     }
 }

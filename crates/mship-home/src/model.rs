@@ -199,6 +199,8 @@ impl Feed {
                 return self.menus.replace(n).is_some_and(|l| n > l);
             }
             Topic::Cpu => self.cpu = parse(v).or(self.cpu.take()),
+            // where it is counted: who reads it knows
+            Topic::Meter => {}
         }
         false
     }

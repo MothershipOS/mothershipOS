@@ -10,6 +10,7 @@
 //! - [`api`]: the mothershipd API (requests, replies, events, topics), [`client`]: a client for it
 //! - [`check`]: the self check's result, [`programs`]: the external programs and their packages
 //! - [`sway`]: sway's IPC
+//! - [`meter`]: measuring many times a second, and the counters mothershipd hands on for it
 //! - [`ctl`]: the device services' control sockets, [`crosvm`]: a running crosvm's
 //! - [`protection`]: what protects each speaker in the phone, and whether it does now
 //! - [`hold`]: the home keys, held; [`fdstore`]: descriptors that outlive a service
@@ -27,6 +28,7 @@ pub mod hold;
 pub mod handle;
 pub mod installed;
 pub mod manifest;
+pub mod meter;
 pub mod package;
 pub mod pool;
 pub mod programs;

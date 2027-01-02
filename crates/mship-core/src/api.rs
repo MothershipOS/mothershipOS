@@ -6,7 +6,8 @@
 //!   subscribe
 //!
 //! Topics: `power` ([`PowerState`]), `vms` ([`VmList`]), `handover` ([`HandoverState`]), `host`
-//! ([`crate::status::HostStatus`]), `cpu` ([`crate::status::CpuStatus`]: only read while someone subscribes).
+//! ([`crate::status::HostStatus`]), `cpu` ([`crate::status::CpuStatus`]: only read while someone subscribes), `meter` (`{"file": ...}`:
+//! where [`crate::meter::Counters`] are written, up to 30 times a second while someone subscribes).
 
 use std::collections::BTreeMap;
 
@@ -28,9 +29,10 @@ pub enum Topic {
     Cpu,
     Handles,
     Keys,
+    Meter,
 }
 
-pub const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Cpu, Topic::Handles, Topic::Keys];
+pub const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Cpu, Topic::Handles, Topic::Keys, Topic::Meter];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op")]

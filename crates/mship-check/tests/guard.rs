@@ -527,6 +527,7 @@ const NOT_A_VMS: &[(&str, &str)] = &[
     ("/run/mothership/firmware", "the phone's own signed programs, for the kernel"),
     ("/run/mothership/camera", "links per VM folder: the service removes them with the folder"),
     ("/run/mothership/camera-nodes.json", "the video nodes there are: the service drops a VM's with its folder"),
+    ("/run/mothership/meter", "how long the GPU worked, each VM's by a number: only while a curve of it is looked at"),
     ("/run/mothership/vmnet", "a VM's network cards: mothershipd takes them down once it has stopped"),
     ("/run/mothership/changing", "the locks of installs and removals: gone with them"),
     ("/run/mothership/handles", "a file per service"),
