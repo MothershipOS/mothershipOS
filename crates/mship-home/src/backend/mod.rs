@@ -74,7 +74,7 @@ struct Stage {
     renderer: Option<Renderer>,
     pace: Pace,
     start: Instant,
-    /// a test's own time
+    /// a test's own time (the time of day stands still then)
     #[cfg(test)]
     clock: Option<f64>,
     /// the time the UI knows: only forward
@@ -152,6 +152,15 @@ impl Stage {
         self.renderer = None;
     }
 
+    fn wall(&self) -> Wall {
+        #[cfg(test)]
+        if self.clock.is_some() {
+            // never a new minute: its text would be asked for and drawn
+            return Wall { hour: 9, minute: 41, day: Default::default(), left_s: 30.0 };
+        }
+        wall()
+    }
+
     fn resize(&mut self, px: (u32, u32)) {
         if self.screen.px != px {
             self.screen.px = px;
@@ -183,7 +192,7 @@ impl Stage {
         }
         self.count.asked += 1;
         let before = cpu_us();
-        let f = self.app.frame(self.screen, self.told, wall());
+        let f = self.app.frame(self.screen, self.told, self.wall());
         self.asked_us = cpu_us() - before;
         self.count.ask_us += self.asked_us;
         let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
