@@ -36,6 +36,11 @@ impl Moves {
         out.spring(cx, s, cx.theme.motion.spring_time * 0.8, 0.9)
     }
 
+    /// There at once: a finger holds it.
+    pub fn set(&mut self, name: &str, value: f32) {
+        self.0.insert(name.into(), Spring::at(value));
+    }
+
     pub fn flag(&mut self, cx: &Cx, out: &mut Out, name: &str, on: bool) -> f32 {
         self.to(cx, out, name, if on { 1.0 } else { 0.0 })
     }
