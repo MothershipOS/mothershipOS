@@ -3,10 +3,12 @@
 //! mship-home runs as the session's user, who can't write where mothershipd keeps its settings, so the file lies in that user's
 //! home, which an image update leaves alone. Where it lies is given from outside: a simulation and the tests keep nothing.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::ui::keyboard::Lang;
 
@@ -63,14 +65,26 @@ fn lang(c: &str) -> Option<Lang> {
 }
 
 /// What is in the file. What it doesn't say is as built in.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 struct Choices {
     size: Size,
     /// the keyboard's language in use
     keyboard: Option<String>,
     /// those its globe key goes through; empty: as built in
     keyboards: Vec<String>,
+}
+
+impl Choices {
+    /// Each value by itself: one that isn't known here (another version's) is as built in, and the others stay.
+    fn read(text: &str) -> serde_json::Result<Choices> {
+        let v: BTreeMap<String, Value> = serde_json::from_str(text)?;
+        let word = |v: &Value| v.as_str().map(String::from);
+        Ok(Choices {
+            size: v.get("size").and_then(|s| Size::deserialize(s).ok()).unwrap_or_default(),
+            keyboard: v.get("keyboard").and_then(word),
+            keyboards: v.get("keyboards").and_then(Value::as_array).into_iter().flatten().filter_map(word).collect(),
+        })
+    }
 }
 
 /// The choices, and the file they are kept in. The default keeps nothing.
@@ -84,7 +98,7 @@ impl Keep {
     /// Without a file, or with one that can't be read, everything is as built in.
     pub fn open(path: Option<PathBuf>) -> Keep {
         let choices = path.as_ref().and_then(|p| match std::fs::read_to_string(p) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| log::warn!("{}: {e}: as built in", p.display())).ok(),
+            Ok(text) => Choices::read(&text).map_err(|e| log::warn!("{}: {e}: as built in", p.display())).ok(),
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     log::warn!("{}: {e}: as built in", p.display());
@@ -181,6 +195,24 @@ mod tests {
         std::fs::write(&file, "{").unwrap();
         k.set_size(Size::Large);
         assert_eq!(Keep::open(Some(file)).size(), Size::Large);
+        std::fs::remove_dir_all(f).unwrap();
+    }
+
+    #[test]
+    fn a_value_it_doesnt_know_leaves_the_others() {
+        let f = folder("unknown");
+        std::fs::create_dir_all(&f).unwrap();
+        let file = f.join("ui.json");
+        std::fs::write(&file, r#"{"size":"huge","keyboard":"de","keyboards":["de",7,"en"]}"#).unwrap();
+        let mut k = Keep::open(Some(file.clone()));
+        assert_eq!((k.size(), k.lang(), k.langs()), (Size::Normal, Some(Lang::German), vec![Lang::German, Lang::English]));
+        // and the next choice doesn't lose them
+        k.set_size(Size::Large);
+        let k = Keep::open(Some(file.clone()));
+        assert_eq!((k.size(), k.lang(), k.langs()), (Size::Large, Some(Lang::German), vec![Lang::German, Lang::English]));
+        std::fs::write(&file, r#"{"size":"large","keyboard":5,"keyboards":"de"}"#).unwrap();
+        let k = Keep::open(Some(file));
+        assert_eq!((k.size(), k.lang(), k.langs()), (Size::Large, None, vec![]));
         std::fs::remove_dir_all(f).unwrap();
     }
 
