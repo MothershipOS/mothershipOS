@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::daemon::Daemon;
 use crate::sim::Sim;
+use super::wifi::sentence;
 use crate::ui::cards::{GAP, Moves, Question, Row, Tail, busy, calm, card, hair, heading, para, row};
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button};
 use crate::ui::layout::{Line, lines};
@@ -396,17 +397,19 @@ fn symbol(icon: Option<&str>) -> &'static str {
     }
 }
 
-/// BlueZ's error names said in words; anything else is a sentence already.
-fn words(e: &str) -> String {
+/// BlueZ's error names said in words; anything else is mothershipd's own.
+fn words(e: &str, device: bool) -> String {
     let code = e.strip_prefix("org.bluez.Error.");
     match code.unwrap_or(e) {
         c if c.starts_with("Authentication") => "It refused, or wants a code, which this phone can't type.",
-        "ConnectionAttemptFailed" | "Failed" | "connect failed" => "No answer. Is it switched on and near?",
+        "ConnectionAttemptFailed" | "connect failed" => "No answer. Is it switched on and near?",
+        // of the radio's own switches it says nothing about another device
+        "Failed" if device => "No answer. Is it switched on and near?",
         "pairing failed" => "Pairing didn't work. Is it still in pairing mode?",
         "NotReady" => "Bluetooth isn't ready. Try again in a moment.",
         "InProgress" => "It is busy with another try. Wait a moment.",
         _ if code.is_some() => "It didn't work. Try again.",
-        _ => e,
+        _ => return sentence(e),
     }
     .to_string()
 }
@@ -496,7 +499,7 @@ impl Page for Bluetooth {
                 // one that ended after Bluetooth went off says nothing
                 Ok(found) if self.on() => (self.fresh, self.searched) = (Some(found), true),
                 Ok(_) => {}
-                Err(e) => self.unsearched = Some(format!("Couldn't search: {}", words(&e))),
+                Err(e) => self.unsearched = Some(format!("Couldn't search. {}", words(&e, false))),
             }
             return;
         }
@@ -520,7 +523,7 @@ impl Page for Bluetooth {
                         self.search |= want;
                         self.take(st, fx);
                     }
-                    Err(e) => self.refused = Some(format!("Couldn't turn it {way}: {}", words(&e))),
+                    Err(e) => self.refused = Some(format!("Couldn't turn it {way}. {}", words(&e, false))),
                 }
             }
             "visible" => {
@@ -532,7 +535,7 @@ impl Page for Bluetooth {
                         }
                         self.take(st, fx);
                     }
-                    Err(e) => self.refused = Some(format!("Couldn't change who sees it: {}", words(&e))),
+                    Err(e) => self.refused = Some(format!("Couldn't change who sees it. {}", words(&e, false))),
                 }
             }
             "pair" => {
@@ -553,8 +556,8 @@ impl Page for Bluetooth {
                         self.pair = None;
                     }
                     Err(e) => {
-                        pair.borrow_mut().phase = Phase::Failed(words(&e));
-                        self.failed.insert(mac, words(&e));
+                        pair.borrow_mut().phase = Phase::Failed(words(&e, true));
+                        self.failed.insert(mac, words(&e, true));
                     }
                 }
             }
@@ -576,7 +579,7 @@ impl Page for Bluetooth {
                         self.take(st, fx);
                     }
                     Err(e) => {
-                        self.failed.insert(mac, words(&e));
+                        self.failed.insert(mac, words(&e, true));
                     }
                 }
             }

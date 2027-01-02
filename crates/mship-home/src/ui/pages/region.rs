@@ -7,6 +7,7 @@ use mship_liquid::scene::{Face, Glass, Item, Layer, Shape};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::wifi::sentence;
 use crate::input::{Input, Key};
 use crate::sim::Sim;
 use crate::ui::{Kind, Wish};
@@ -221,7 +222,7 @@ impl Page for Region {
                         self.refused = Some((What::Country, "The country didn't change.".into()));
                         self.st = Some(st);
                     }
-                    Err(e) => self.refused = Some((What::Country, format!("Couldn't change the country: {e}"))),
+                    Err(e) => self.refused = Some((What::Country, format!("Couldn't change the country. {}", sentence(&e)))),
                 }
             }
             "zone" => {
@@ -233,7 +234,7 @@ impl Page for Region {
                         }
                         self.st = Some(st);
                     }
-                    Err(e) => self.refused = Some((What::Zone, format!("Couldn't change the time zone: {e}"))),
+                    Err(e) => self.refused = Some((What::Zone, format!("Couldn't change the time zone. {}", sentence(&e)))),
                 }
             }
             "clock24" => {
@@ -247,7 +248,7 @@ impl Page for Region {
                         fx.clock = true;
                         self.st = Some(st);
                     }
-                    Err(e) => self.refused = Some((What::Clock, format!("Couldn't change the clock: {e}"))),
+                    Err(e) => self.refused = Some((What::Clock, format!("Couldn't change the clock. {}", sentence(&e)))),
                 }
             }
             _ => {}
@@ -597,7 +598,8 @@ pub fn shots() -> Vec<Shot> {
     let open = |name| Shot::new(name, Place::Region);
     let picker = |name, place: Place| open(name).then(1.5, Do::Act(Act::Go(place)));
     let search = |name, place, text| picker(name, place).then(3.0, Do::Tap(Act::Page("search"))).then(3.5, Do::Type(text)).end(6.0);
-    let austria = |name| picker(name, Place::Countries).then(3.5, Do::Tap(Act::Of("pick", "AT".into()))).end(7.0);
+    // far down the list: chosen without a finger
+    let austria = |name| picker(name, Place::Countries).then(3.5, Do::Act(Act::Of("pick", "AT".into()))).end(7.0);
     vec![
         open("page-region"),
         Shot::new("page-countries", Place::Countries),
@@ -713,15 +715,15 @@ mod tests {
         let mut r = Run::open(Place::Region);
         r.act(Act::Of("country", "XX".into()));
         r.pass(1.0);
-        assert!(r.says("unknown country XX") && r.says("World"));
+        assert!(r.says("Unknown country XX") && r.says("World"));
         r.act(Act::Of("zone", "Mars/Olympus".into()));
         r.pass(1.0);
-        assert!(r.says("unknown time") && r.says("Etc/UTC") && r.app.toast.is_none());
+        assert!(r.says("Unknown time") && r.says("Etc/UTC") && r.app.toast.is_none());
         let mut r = Run::new("errors");
         r.go(Place::Region);
         r.tap(Act::Page("clock24"));
         r.pass(1.0);
-        assert!(r.says("Couldn't change the clock") && r.says("12:00") && !r.says("12:00 pm"), "{:?}", r.texts());
+        assert!(r.says("Couldn't change the clock. Read-only file system.") && !r.says("os error") && r.says("12:00") && !r.says("12:00 pm"), "{:?}", r.texts());
     }
 
     #[test]
