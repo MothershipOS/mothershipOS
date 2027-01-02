@@ -8,8 +8,9 @@ use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Material, Next, Shape};
 
 use super::field::Field;
-use super::kit::{Act, CLEAR, Cx, Out, Tone, button, mix, round_button, scaled};
+use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, mix, round_button, scaled};
 use super::layout::{Line, height, lines};
+use super::page::Page;
 
 /// between cards
 pub const GAP: f32 = 14.0;
@@ -367,4 +368,45 @@ pub fn entry(cx: &Cx, out: &mut Out, at: Rect, symbol: &str, f: &Field, name: &s
     }
     f.draw(cx, out, rect(r.x + left, r.y, r.w - left - 18.0, r.h), name, hint, focused, act);
     r.h
+}
+
+/// A question over a page: what it is about, what happens, and a button that says it ("Forget", never "OK"). Agreed to, the
+/// page below gets `act` as if it were touched there. `fx.sheet(Question { .. })`.
+pub struct Question {
+    pub symbol: &'static str,
+    pub title: String,
+    pub text: String,
+    pub verb: &'static str,
+    /// Danger: it takes something away for good
+    pub tone: Tone,
+    pub act: Act,
+}
+
+impl Page for Question {
+    fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        let t = cx.theme;
+        let mid = |ls: Vec<Line>| ls.into_iter().map(|l| Line { pos: vec2(at.center().x - l.size.x / 2.0, l.pos.y), ..l }).collect::<Vec<_>>();
+        let color = if self.tone == Tone::Danger { t.text.error } else { t.text.bright };
+        let mut y = at.y + 4.0;
+        out.solid(rect(at.center().x - 32.0, y, 64.0, 64.0), 20.0, color.alpha(0.12));
+        out.symbol(self.symbol, rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), color, 1.0);
+        y += 64.0 + 16.0;
+        let title = mid(lines(&cx.m, &self.title, vec2(0.0, y), Face::Bold, t.text.name_dot, at.w - 16.0, 4));
+        y += title.iter().map(|l| l.size.y).sum::<f32>() + 12.0;
+        out.lines("question", "title", &title, cx.ink(t.text.bright));
+        let text = mid(lines(&cx.m, &self.text, vec2(0.0, y), Face::Regular, t.text.body_dot, at.w - 16.0, 8));
+        y += text.iter().map(|l| l.size.y).sum::<f32>() + if text.is_empty() { 12.0 } else { 24.0 };
+        out.lines("question", "text", &text, calm(t.text.dim));
+        let w = (at.w - 12.0) / 2.0;
+        button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("no"));
+        button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), "", self.verb, self.tone, Act::Page("yes"));
+        y + 56.0 + 4.0 - at.y
+    }
+
+    fn act(&mut self, _cx: &Cx, a: &Act, fx: &mut Fx) {
+        if *a == Act::Page("yes") {
+            fx.down(self.act.clone());
+        }
+        fx.close |= matches!(a, Act::Page(_));
+    }
 }
