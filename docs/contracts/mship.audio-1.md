@@ -52,7 +52,7 @@ Four handles, each exclusive (one VM holds it at a time) and lent separately:
   `Voice Playback Volume` (0 to 100). They say how the user wants a phone call and change nothing in the guest's own streams.
   A third one, `Playback Kinds` (bits: 1 media, 2 notification, 4 alarm, 8 ringtone), says what plays in the guest now, for the [tones](#tones-in-a-call).
   A guest without it has no tones for its alarms and notifications.
-- **Android's call volume** has 11 steps. They reach the control as 1, 10, 20, ... 100: a phone with 11 levels has one level for each.
+- **Android's call volume** has 11 steps (its slider has 15 positions, as many as for Bluetooth; some share a step). They reach the control as 1, 10, 20, ... 100: a phone with 11 levels has one level for each.
 - **No negotiation message:** the device only; the manifest slot pins the version.
 
 - **State** (`state <vm> <handle>`, read every 3 s): `lent` until the VM's node of the device is linked to the phone's (or
