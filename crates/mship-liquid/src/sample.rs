@@ -215,6 +215,25 @@ pub fn graphs(theme: &Theme, px: (u32, u32), all: &[Arc<Series>], now: f64) -> S
     Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items }
 }
 
+/// A page of cards full of short numbers: with another `step` most of them are others, at once.
+pub fn numbers(theme: &Theme, px: (u32, u32), step: usize) -> Scene {
+    let (l, t) = (&theme.layout, &theme.text);
+    let size = vec2(l.width_dp, l.width_dp * px.1 as f32 / px.0.max(1) as f32);
+    let mut items = vec![];
+    for card in 0..5 {
+        let r = rect(l.margin, 70.0 + card as f32 * 136.0, size.x - 2.0 * l.margin, 124.0);
+        items.push(Item::Glass(Glass { shapes: vec![Shape { rect: r, radius: 26.0, tint: Color::hex(0) }], melt: 0.0, material: theme.glass.asleep, press: None, fill: None }));
+        for row in 0..4 {
+            let y = r.y + 12.0 + row as f32 * 26.0;
+            let name = [card.to_string(), row.to_string()];
+            items.push(text(&["label", &name[0], &name[1]], LOOKS[row % LOOKS.len()].0, vec2(r.x + 20.0, y), Face::Regular, t.state_dot, t.dim, theme));
+            let value = (step * 7919 + card * 31 + row * 7) % 1000;
+            items.push(text(&["value", &name[0], &name[1]], &format!("{}.{} %", value / 10, value % 10), vec2(r.right() - 90.0, y), Face::Regular, t.state_dot, t.bright, theme));
+        }
+    }
+    Scene { size, parallax: 0.0, tilt: vec2(0.0, 0.0), items }
+}
+
 /// One of each thing the renderer can draw.
 pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     let mut s = home(theme, px, 5, 10.0, "12:34");

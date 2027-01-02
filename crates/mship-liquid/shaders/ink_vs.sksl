@@ -1,0 +1,10 @@
+// Lines of liquid text, as many as share a picture: one rectangle each, all that is a line's own is in its corners.
+Varyings main(const Attributes a) {
+    Varyings v;
+    v.position = a.at.xy;
+    v.uv = a.at.zw;
+    v.color = a.color;
+    v.look = a.look;
+    v.fade = float4(a.fade, a.at.y);
+    return v;
+}

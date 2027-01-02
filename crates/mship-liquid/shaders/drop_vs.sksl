@@ -1,9 +1,11 @@
 // A drop on its way from one font pixel to another. Nothing but `time` changes while it flows.
-uniform float4 place;   // the line's origin (px), a font pixel (px), a drop's reach (font pixels)
-uniform float4 flow;    // time 0 .. 1, how far apart they leave, bounce, swell
+// a.line: where its line begins (px), a font pixel (px), when the line began to flow
+uniform float4 place;   // the target's part of the resolution, a drop's reach (font pixels), now, one over how long it flows
+uniform float4 flow;    // -, how far apart they leave, bounce, swell
 
 Varyings main(const Attributes a) {
-    float t = saturate((flow.x - a.size.z * flow.y) / (1.0 - flow.y));
+    float time = saturate((place.z - a.line.w) * place.w);
+    float t = saturate((time - a.size.z * flow.y) / (1.0 - flow.y));
     float s = t * t * (3.0 - 2.0 * t);
     // there early, then it settles; exactly there at the end
     float way = 1.0 - (1.0 - s) * exp(-3.5 * t) * cos(t * 9.0 * flow.z);
@@ -16,8 +18,8 @@ Varyings main(const Attributes a) {
     float size = 1.0 + flow.w * mid * far;
 
     Varyings v;
-    v.q = a.corner.xy * size * place.w;
+    v.q = a.corner.xy * size * place.y;
     v.much = float2(size, mix(a.corner.z, a.corner.w, s) * there);
-    v.position = place.xy + (at + v.q) * place.z;
+    v.position = (a.line.xy + (at + v.q) * a.line.z) * place.x;
     return v;
 }

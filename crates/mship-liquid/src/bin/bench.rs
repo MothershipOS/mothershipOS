@@ -70,6 +70,8 @@ fn films() -> Vec<(&'static str, Film)> {
                 s
             }),
         ),
+        // 20 of them, others as soon as the last ones have arrived
+        ("numbers", Box::new(|t, px, i, _, _| sample::numbers(t, px, i / 50))),
         (
             "live graphs",
             Box::new(move |t, px, _, _, now| {
@@ -108,6 +110,40 @@ struct Sum {
     px: u64,
 }
 
+/// What is made when a sheet comes for the first time: each picture of it, the slowest three printed.
+fn first_opening(theme: &Theme) -> Result<(), String> {
+    let px = SCREENS[0];
+    let mut o = Offscreen::new(px)?;
+    o.renderer.warm_up(theme, px)?;
+    let home = sample::home(theme, px, 5, 0.0, "21:07");
+    for i in 0..30 {
+        o.draw(&home, theme, i as f64 / 60.0)?;
+    }
+    finish();
+    let mut all = vec![];
+    for i in 1..=20 {
+        let x = i as f32 / 20.0;
+        let scene = sample::sheet(theme, home.clone(), x * x * (3.0 - 2.0 * x));
+        let t = Instant::now();
+        o.draw(&scene, theme, 1.0 + i as f64 / 60.0)?;
+        let cpu = ms(t.elapsed());
+        finish();
+        all.push((cpu, ms(t.elapsed()), i, o.renderer.stats().passes.iter().map(|p| p.name).collect::<Vec<_>>()));
+    }
+    let median = spread(all.iter().map(|a| a.0).collect())[0];
+    all.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let worst: Vec<String> = all.iter().take(3).map(|(cpu, whole, i, passes)| format!("no. {i}: {cpu:.1}/{whole:.1} ms ({} passes)", passes.len())).collect();
+    println!("  {}; CPU median {median:.2} ms", worst.join(", "));
+    Ok(())
+}
+
+/// What this thread has computed so far, ms: what else runs on the machine counts less than in the time that passed.
+fn computed() -> f32 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    (t.tv_sec as f64 * 1e3 + t.tv_nsec as f64 / 1e6) as f32
+}
+
 fn main() -> Result<(), String> {
     let n: usize = std::env::args().nth(1).map_or(Ok(180), |s| s.parse().map_err(|_| "how many frames?"))?;
     if n == 0 {
@@ -138,9 +174,9 @@ fn main() -> Result<(), String> {
         finish();
         let (first, late) = (ms(t.elapsed()), o.renderer.stats().programs);
         println!("\n{} x {}: context {made:.0} ms, warm-up with all shaders {warm:.0} ms, first frame {first:.1} ms, {late} shaders made in it", px.0, px.1);
-        println!("{:<15}|{:^26}|{:^26}|{:>7}{:>7}{:>9}{:>7}{:>7}", "", "GPU ms", "CPU ms", "", "", "shaders", "fits", "fits");
+        println!("{:<15}|{:^26}|{:^26}|{:>9}{:>7}{:>7}{:>9}{:>7}{:>7}", "", "GPU ms", "CPU ms", "computed", "", "", "shaders", "fits", "fits");
         let head = ["median", "95 %", "worst"].map(|h| format!("{h:>8}")).concat();
-        println!("{:<15}|{head}  |{head}  |{:>7}{:>7}{:>9}{:>7}{:>7}", "scene", "passes", "draws", "made", "60 Hz", "90 Hz");
+        println!("{:<15}|{head}  |{head}  |{:>9}{:>7}{:>7}{:>9}{:>7}{:>7}", "scene", "ms", "passes", "draws", "made", "60 Hz", "90 Hz");
         let mut clock = 10.0;
         let mut parts = vec![];
         for (name, film) in films() {
@@ -150,6 +186,7 @@ fn main() -> Result<(), String> {
                 o.draw(&film(&theme, px, 0, n, now), &theme, now)?;
             }
             clock += 3.0;
+            let mut own = vec![];
             let (mut cpu, mut gpu, mut whole, mut passes, mut draws, mut late) = (vec![], vec![], vec![], 0, 0, 0);
             let mut sums: Vec<Sum> = vec![];
             // first as in real use, for the CPU's part; then with each pass timed by the GPU
@@ -158,14 +195,15 @@ fn main() -> Result<(), String> {
                 for i in 0..n {
                     clock += 1.0 / HZ;
                     let scene = film(&theme, px, i, n, clock);
-                    let t = Instant::now();
+                    let (t, c) = (Instant::now(), computed());
                     o.draw(&scene, &theme, clock)?;
                     let s = o.renderer.stats();
                     if !timed {
                         cpu.push(ms(t.elapsed()));
+                        own.push(computed() - c);
                         finish();
                         whole.push(ms(t.elapsed()));
-                        (draws, late) = (draws.max(s.draws), late + s.programs);
+                        (draws, late) = (draws + s.draws, late + s.programs);
                         continue;
                     }
                     passes = passes.max(s.passes.len());
@@ -187,7 +225,7 @@ fn main() -> Result<(), String> {
             let (g, c) = (spread(if gpu.is_empty() { whole } else { gpu }), spread(cpu));
             let row = |v: [f32; 3]| v.map(|v| format!("{v:>8.2}")).concat();
             let fits = |hz: f32| if g[1] + c[1] < 1000.0 / hz * 0.85 { "yes" } else { "NO" };
-            println!("{name:<15}|{}  |{}  |{passes:>7}{draws:>7}{late:>9}{:>7}{:>7}", row(g), row(c), fits(60.0), fits(90.0));
+            println!("{name:<15}|{}  |{}  |{:>9.3}{passes:>7}{:>7}{late:>9}{:>7}{:>7}", row(g), row(c), spread(own)[0], draws / n as u64, fits(60.0), fits(90.0));
             parts.push((name, sums));
         }
         println!("\nmean GPU ms of each pass a frame (million pixels of its target)");
@@ -195,6 +233,10 @@ fn main() -> Result<(), String> {
             let p: Vec<String> = sums.iter().map(|s| format!("{} {:.2} ({:.2})", s.name, s.ms / n as f32, s.px as f32 / n as f32 / 1e6)).collect();
             println!("{name:<15}{}", p.join(", "));
         }
+    }
+    println!("\na sheet's first opening after the start, 1080 x 2160: the slowest pictures, CPU and GPU until done");
+    for _ in 0..3 {
+        first_opening(&theme)?;
     }
     println!("\nfits: 95 % of the frames need less than 85 % of a refresh, GPU and CPU one after the other");
     Ok(())

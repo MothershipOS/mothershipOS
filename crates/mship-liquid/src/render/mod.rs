@@ -11,19 +11,22 @@ mod grid;
 mod picture;
 mod steps;
 mod text;
+mod top;
 
 use std::ffi::c_void;
+use std::time::Instant;
 
 use skia_safe::gpu::gl::{FramebufferInfo, Interface};
 use skia_safe::gpu::{self, Budgeted, DirectContext, SurfaceOrigin};
+use skia_safe::mesh::Mode;
 use skia_safe::runtime_effect::ChildPtr;
-use skia_safe::{AlphaType, BlendMode, Canvas, Color4f, ColorType, Image, ImageInfo, Paint, Surface, TileMode};
+use skia_safe::{AlphaType, BlendMode, Canvas, Color4f, ColorType, FilterMode, Image, ImageInfo, Mesh, MipmapMode, Paint, SamplingOptions, Surface, TileMode};
 
 use crate::font;
 use crate::geom::{Color, Rect, Vec2, rect, vec2};
-use crate::scene::{Glass, Grid, Item, MAX_SHAPES, Material, Scene};
+use crate::scene::{Glass, Grid, Item, MAX_SHAPES, Material, Scene, Text};
 use crate::theme::Theme;
-use fx::{SHAPES, Shaders, Uniforms};
+use fx::{INK_STRIDE, SHAPES, Shaders, Uniforms};
 use gl::Gl;
 use steps::{Steps, copy, linear};
 
@@ -48,6 +51,8 @@ pub enum Again {
     Glides,
     /// This picture is drawn from another size: the next frame has it in its own.
     Scaled(String),
+    /// A page under a sheet that has only begun to come: the next frame has it blurred.
+    Blurs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +62,50 @@ pub struct Pass {
     pub px: u64,
     /// its time on the GPU, when timing is on ([`Renderer::time_passes`])
     pub gpu_ms: Option<f32>,
+}
+
+/// So little of a page's blur can't be told from none.
+const FAINT: f32 = 0.05;
+
+/// What the pictures of about a second cost, for the log (`MSHIP_LOG=debug`). The GPU's part only with `MSHIP_GPU_TIME=1`.
+#[derive(Default)]
+struct Cost {
+    /// of the first picture since the last line
+    since: Option<Instant>,
+    cpu: Vec<f32>,
+    gpu: Vec<f32>,
+    /// what the slowest one did
+    worst: (f32, String),
+}
+
+impl Cost {
+    fn add(&mut self, begun: Instant, gl: &mut Gl, did: impl Fn() -> String) {
+        if let Some(since) = self.since.filter(|s| (begun - *s).as_secs_f32() >= 1.0) {
+            let say = |v: &mut Vec<f32>| {
+                v.sort_by(f32::total_cmp);
+                if v.is_empty() { "-".into() } else { format!("{:.1} ms, worst {:.1}", v[v.len() / 2], v[v.len() - 1]) }
+            };
+            // the GPU's times come a few pictures later
+            log::debug!("{} pictures in {:.1} s: CPU {}; GPU {}; slowest: {}", self.cpu.len(), (begun - since).as_secs_f32(), say(&mut self.cpu), say(&mut self.gpu), self.worst.1);
+            *self = Cost::default();
+        }
+        self.since.get_or_insert(begun);
+        let took = begun.elapsed().as_secs_f32() * 1e3;
+        if took > self.worst.0 {
+            self.worst = (took, did());
+        }
+        self.cpu.push(took);
+        gl.frames(&mut self.gpu);
+    }
+}
+
+/// Lines of text that are drawn together.
+#[derive(Default)]
+struct Inks {
+    /// each picture with the corners of its lines, as ink_vs.sksl has them
+    of: Vec<(Image, Vec<[f32; INK_STRIDE / 4]>)>,
+    /// where they are
+    boxes: Vec<Rect>,
 }
 
 /// The GPU as all parts of the renderer use it.
@@ -178,6 +227,10 @@ struct Page {
     steps: Steps,
     /// the others are blurred
     soft: bool,
+    /// they will be, in the next frame
+    later: bool,
+    /// the keys of its texts
+    texts: Vec<u64>,
     /// no text on it was on its way, and no picture drawn from another size
     finished: bool,
 }
@@ -191,9 +244,11 @@ pub struct Renderer {
     pictures: picture::Pictures,
     back: Option<(Theme, (u32, u32), Steps)>,
     pages: Vec<Page>,
+    top: top::Top,
     screen: Option<(u32, (u32, u32), Surface)>,
     frame: u64,
     stats: Stats,
+    cost: Cost,
     gpu: Gpu,
 }
 
@@ -238,9 +293,11 @@ impl Renderer {
             pictures: Default::default(),
             back: None,
             pages: vec![],
+            top: Default::default(),
             screen: None,
             frame: 0,
             stats: Stats::default(),
+            cost: Cost::default(),
             gpu,
         })
     }
@@ -275,6 +332,7 @@ impl Renderer {
         self.screen = None;
         self.back = None;
         self.pages.clear();
+        self.top = Default::default();
         self.lines = Default::default();
         self.grids = Default::default();
         self.graphs = Default::default();
@@ -290,12 +348,16 @@ impl Renderer {
             return Ok(false);
         }
         self.frame += 1;
+        let begun = Instant::now();
+        self.gpu.gl.begin_frame(self.gpu.timing);
         let (programs, draws) = (gl::PROGRAMS.get(), gl::DRAWS.get());
         self.gpu.passes.clear();
+        self.pictures.made_now = (0, 0.0);
         // the backend, or the last reader of pixels, may have used the same context
         self.gpu.skia.reset(None);
         let again = self.frame(scene, theme, fbo, px, now);
         let sent = self.gpu.skia.flush_and_submit().map(|_| ()).map_err(|e| format!("Skia: {e:?}"));
+        self.gpu.gl.end_frame();
         self.lines.forget_shared();
         let again = again?;
         sent?;
@@ -305,6 +367,20 @@ impl Renderer {
         }
         if again != self.stats.again {
             log::debug!("frame {}: another one is due for {again:?}", self.frame);
+        }
+        if log::log_enabled!(log::Level::Debug) {
+            self.cost.add(begun, &mut self.gpu.gl, || {
+                let mut v: Vec<(&str, usize)> = vec![];
+                for p in &passes {
+                    match v.last_mut().filter(|l| l.0 == p.name) {
+                        Some(l) => l.1 += 1,
+                        None => v.push((p.name, 1)),
+                    }
+                }
+                let passes: Vec<_> = v.iter().map(|(name, n)| if *n > 1 { format!("{n} x {name}") } else { name.to_string() }).collect();
+                let (n, took) = self.pictures.made_now;
+                format!("{}; {n} pictures made in {took:.1} ms", passes.join(", "))
+            });
         }
         let more = !again.is_empty();
         self.stats = Stats { passes, draws: gl::DRAWS.get() - draws, programs: gl::PROGRAMS.get() - programs, again };
@@ -339,7 +415,16 @@ impl Renderer {
             }
         }
         let kept = splits.iter().enumerate().take_while(|(d, s)| self.keeps(scene, theme, *d, s, px)).count();
+        let had = self.pages.len();
         self.pages.truncate(kept);
+        // drawn in the last frame: one after the other, so that none takes long
+        let mut blurs = false;
+        for p in self.pages.iter_mut().filter(|p| p.later) {
+            p.steps = Steps::blurred(&mut self.gpu, &self.shaders, p.steps.images[0].clone(), px, TileMode::Clamp)?;
+            (p.later, blurs) = (false, true);
+        }
+        // what isn't looked at is still there, and seen again when the sheet goes
+        self.pages.iter().for_each(|p| self.lines.keep(&p.texts, now, self.frame));
         let mut placed = self.collect(scene, px, scale, kept);
 
         // text and pictures first: pages below a sheet show them too
@@ -367,7 +452,9 @@ impl Renderer {
         }
 
         for d in kept..splits.len() {
-            self.page(scene, theme, &placed, &splits, d, px, &mut again)?;
+            // nobody sees yet whether it is blurred. Only once: a page that changes in each frame would never be
+            let later = d >= had && d + 1 == splits.len() && matches!(scene.items[splits[d].at], Item::Backdrop { .. }) && splits[d].blur < FAINT;
+            self.page(scene, theme, &placed, &splits, (d, later), px, &mut again)?;
         }
 
         // the screen
@@ -383,15 +470,36 @@ impl Renderer {
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         // pictures are uploaded before the pass begins
         let top = splits.len();
-        let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == top { picture(p, pictures, &mut self.gpu, frame, &mut again) } else { None }).collect();
-        let parallax = scene.parallax * scale;
+        let seen: Vec<&Placed> = placed.iter().filter(|p| p.depth == top).collect();
+        let last = splits.last().copied().unwrap_or(Split { at: 0, blur: 0.0, dim: Color::hex(0), soft: false });
+        let around = top::Around { theme: theme.clone(), px, size: scene.size, parallax: scene.parallax, tilt: scene.tilt, below: top, blur: last.blur, dim: last.dim };
+        let plan = self.top.plan(around, kept == top && !blurs, &seen, |p| lines.flows(p.text) || p.graph.as_ref().is_some_and(|g| g.glides));
+        let mut images: Vec<Option<Image>> = Vec::with_capacity(seen.len());
+        for (i, p) in seen.iter().enumerate() {
+            let n = again.len();
+            images.push(picture(p, pictures, &mut self.gpu, frame, &mut again));
+            self.top.unsettled(i, again.len() > n);
+        }
+        let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, splits: &splits };
+        let draw = |c: &Canvas, which: &dyn Fn(usize) -> bool| -> Result<(), String> {
+            look.items(c, seen.iter().zip(&images).enumerate().filter(|(i, _)| which(*i)).map(|(_, (p, image))| (*p, image.as_ref())), lines)
+        };
+        let live = &self.top.live;
+        if plan == top::Plan::Make {
+            self.top.picture = Some(self.gpu.pass("rest", (px.0 as i32, px.1 as i32), self.gpu.plain, |c| {
+                look.behind(c, top, px)?;
+                draw(c, &|i| !live[i])
+            })?);
+        }
+        let rests = self.top.picture.as_ref().filter(|_| plan != top::Plan::All);
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
-            let look = Look { sh, theme, grids, scale, steps: &steps, parallax, tilt: scene.tilt, splits: &splits };
-            look.behind(c, top, px)?;
-            for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == top) {
-                look.item(c, p, image.as_ref(), lines)?;
-            }
-            Ok(())
+            let Some(rests) = rests else {
+                look.behind(c, top, px)?;
+                return draw(c, &|_| true);
+            };
+            let shader = rests.to_shader(None, SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None).ok_or("no picture of what rests")?;
+            c.draw_rect(skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32), &copy(shader));
+            draw(c, &|i| live[i])
         });
         self.screen = Some((fbo, px, surface));
         done?;
@@ -408,7 +516,7 @@ impl Renderer {
 
     /// Make the page before the split `d`.
     #[allow(clippy::too_many_arguments)]
-    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], splits: &[Split], d: usize, px: (u32, u32), again: &mut Vec<Again>) -> Result<(), String> {
+    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], splits: &[Split], (d, blurs): (usize, bool), px: (u32, u32), again: &mut Vec<Again>) -> Result<(), String> {
         let flows = placed.iter().any(|p| p.depth == d && self.lines.flows(p.text));
         let mut later = vec![];
         let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
@@ -418,13 +526,10 @@ impl Renderer {
         let sharp = self.gpu.pass("page", (px.0 as i32, px.1 as i32), self.gpu.plain, |c| {
             let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, splits };
             look.behind(c, d, px)?;
-            for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == d) {
-                look.item(c, p, image.as_ref(), lines)?;
-            }
-            Ok(())
+            look.items(c, placed.iter().zip(&images).filter(|(p, _)| p.depth == d).map(|(p, image)| (p, image.as_ref())), lines)
         })?;
         let soft = splits[d].soft;
-        let steps = if soft { Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)? } else { Steps::sharp(sharp, px) };
+        let steps = if soft && !blurs { Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)? } else { Steps::sharp(sharp, px) };
         self.pages.push(Page {
             items: scene.items[..splits[d].at].to_vec(),
             parallax: scene.parallax,
@@ -434,9 +539,12 @@ impl Renderer {
             theme: theme.clone(),
             steps,
             soft,
+            later: soft && blurs,
+            texts: placed.iter().filter(|p| p.depth == d && matches!(p.item, Item::Text(_))).map(|p| p.text).collect(),
             finished: !flows && later.is_empty(),
         });
         again.append(&mut later);
+        again.extend((soft && blurs).then_some(Again::Blurs));
         Ok(())
     }
 
@@ -603,7 +711,67 @@ impl Look<'_> {
         Ok(())
     }
 
-    fn item(&self, c: &Canvas, p: &Placed, image: Option<&Image>, lines: &text::Lines) -> Result<(), String> {
+    /// All of `items`, one over the other. Lines of text wait for each other as long as nothing comes over them: one draw for many.
+    fn items<'a>(&self, c: &Canvas, items: impl Iterator<Item = (&'a Placed<'a>, Option<&'a Image>)>, lines: &text::Lines) -> Result<(), String> {
+        let mut inks = Inks::default();
+        for (p, image) in items {
+            if let Item::Text(t) = p.item {
+                self.text(p, t, lines, &mut inks);
+            } else {
+                if bounds(p).is_some_and(|b| inks.boxes.iter().any(|i| i.overlaps(b))) {
+                    self.write(c, std::mem::take(&mut inks))?;
+                }
+                self.item(c, p, image)?;
+            }
+        }
+        self.write(c, inks)
+    }
+
+    fn text(&self, p: &Placed, t: &Text, lines: &text::Lines, inks: &mut Inks) {
+        let Some(d) = lines.get(p.text) else { return };
+        // px of its texture to px here: 1 unless a layer scales it
+        let k = p.scale / self.scale;
+        let at = p.point(t.pos);
+        let at = if (k - 1.0).abs() < 1e-3 { vec2(at.x.round(), at.y.round()) } else { at };
+        let m = d.margin as f32 * k;
+        let r = rect(at.x - m, at.y - m, d.size.0 as f32 * k + 2.0 * m, d.size.1 as f32 * k + 2.0 * m);
+        let Some(on) = pixels(r, p.clip) else { return };
+        let (liquid, ink) = (&self.theme.liquid, &t.ink);
+        // in small letters highlights are specks that make them hard to read
+        let large = ((font::dot_px(t.dot, self.scale) - 2.0) / 5.0).clamp(0.0, 1.0);
+        let (c, l, f) = (ink.color, [ink.glow, ink.wet, liquid.highlight * (0.2 + 0.8 * large), liquid.depth * (0.3 + 0.7 * large)], p.fade);
+        let corner = |x: f32, y: f32| {
+            let (u, v) = ((x - r.x) / k + d.at.0 as f32, (y - r.y) / k + d.at.1 as f32);
+            [x, y, u, v, c.r, c.g, c.b, c.a * p.opacity, l[0], l[1], l[2], l[3], f[0], f[1], f[2]]
+        };
+        let (a, b, e, g) = (corner(on.x, on.y), corner(on.right(), on.y), corner(on.x, on.bottom()), corner(on.right(), on.bottom()));
+        let i = inks.of.iter().position(|(i, _)| i.unique_id() == d.image.unique_id()).unwrap_or(inks.of.len());
+        if i == inks.of.len() {
+            inks.of.push((d.image, vec![]));
+        }
+        inks.of[i].1.extend([a, b, e, e, b, g]);
+        inks.boxes.push(on);
+    }
+
+    fn write(&self, c: &Canvas, inks: Inks) -> Result<(), String> {
+        let Some(all) = inks.boxes.into_iter().reduce(union) else { return Ok(()) };
+        let mut u = Uniforms::default();
+        u.put(&self.light()).rgb(self.light_color());
+        for (image, v) in inks.of {
+            let tex = image.to_shader(None, linear(), None).ok_or("text: no shader")?;
+            // floats as bytes. Skia puts them into a buffer it has for what changes in each frame
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v.as_slice())) };
+            let buffer = skia_safe::meshes::make_vertex_buffer(bytes).ok_or("text: no vertices")?;
+            let around = skia_safe::Rect::new(all.x, all.y, all.right(), all.bottom());
+            let mesh = Mesh::make(&self.sh.ink, Mode::Triangles, buffer, v.len(), 0, u.data(), &[tex.into()], around).map_err(|e| format!("text: {e}"))?;
+            let mut p = Paint::default();
+            p.set_blend_mode(BlendMode::SrcOver).set_anti_alias(false);
+            text::draw(c, &mesh, &p);
+        }
+        Ok(())
+    }
+
+    fn item(&self, c: &Canvas, p: &Placed, image: Option<&Image>) -> Result<(), String> {
         let Some(all) = bounds(p) else { return Ok(()) };
         match p.item {
             Item::Glass(g) => {
@@ -646,26 +814,6 @@ impl Look<'_> {
                 if let Some(d) = &p.graph {
                     fill(c, all, p.clip, graph::shader(&self.sh.graph, g, d, r, p.scale, p.opacity, &p.fade)?);
                 }
-                Ok(())
-            }
-            Item::Text(t) => {
-                let Some(d) = lines.get(p.text) else { return Ok(()) };
-                // px of its texture to px here: 1 unless a layer scales it
-                let k = p.scale / self.scale;
-                let plain = (k - 1.0).abs() < 1e-3;
-                let at = p.point(t.pos);
-                let at = if plain { vec2(at.x.round(), at.y.round()) } else { at };
-                let m = d.margin as f32 * k;
-                let r = rect(at.x - m, at.y - m, d.size.0 as f32 * k + 2.0 * m, d.size.1 as f32 * k + 2.0 * m);
-                let l = self.light();
-                let (liquid, ink) = (&self.theme.liquid, &t.ink);
-                let mut u = Uniforms::default();
-                u.put(&[r.x - d.at.0 as f32 * k, r.y - d.at.1 as f32 * k, 1.0 / k]).rgb(ink.color);
-                // in small letters highlights are specks that make them hard to read
-                let large = ((font::dot_px(t.dot, self.scale) - 2.0) / 5.0).clamp(0.0, 1.0);
-                u.put(&[p.opacity * ink.color.a, ink.glow, ink.wet, liquid.highlight * (0.2 + 0.8 * large), liquid.depth * (0.3 + 0.7 * large)]).put(&l).rgb(self.light_color()).put(&p.fade);
-                let tex = d.image.to_shader(None, linear(), None).ok_or("text: no shader")?;
-                fill(c, r, p.clip, self.sh.ink.shader(&u, &[tex.into()])?);
                 Ok(())
             }
             _ => Ok(()),
@@ -733,13 +881,15 @@ impl Look<'_> {
 }
 
 /// `r`, as far as the clip lets it, on whole pixels: shaders do the edges.
-fn fill(c: &Canvas, r: Rect, clip: Rect, shader: skia_safe::Shader) {
+fn pixels(r: Rect, clip: Rect) -> Option<Rect> {
     let (x, y) = (r.x.max(clip.x).floor(), r.y.max(clip.y).floor());
     let (right, bottom) = (r.right().min(clip.right()).ceil(), r.bottom().min(clip.bottom()).ceil());
-    if right <= x || bottom <= y {
-        return;
-    }
+    (right > x && bottom > y).then(|| rect(x, y, right - x, bottom - y))
+}
+
+fn fill(c: &Canvas, r: Rect, clip: Rect, shader: skia_safe::Shader) {
+    let Some(r) = pixels(r, clip) else { return };
     let mut p = Paint::default();
     p.set_shader(shader).set_blend_mode(BlendMode::SrcOver).set_anti_alias(false);
-    c.draw_rect(skia_safe::Rect::new(x, y, right, bottom), &p);
+    c.draw_rect(skia_safe::Rect::new(r.x, r.y, r.right(), r.bottom()), &p);
 }

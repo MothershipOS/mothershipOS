@@ -64,14 +64,16 @@ pub struct Shaders {
     pub picture: Fx,
     pub solid: Fx,
     pub surface: Fx,
-    pub ink: Fx,
     pub grid: Fx,
     pub graph: Fx,
     pub drops: MeshSpecification,
+    pub ink: MeshSpecification,
 }
 
-/// bytes of one vertex of `drops`: way, size, corner and how much of a drop it is at both ends
-pub const DROP_STRIDE: usize = 48;
+/// bytes of one vertex of `drops`: way, size, corner and how much of a drop it is at both ends, its line's place, scale and start
+pub const DROP_STRIDE: usize = 64;
+/// ... of `ink`: where on the screen and in the picture (texels), colour and opacity, look, the clip's soft edge
+pub const INK_STRIDE: usize = 60;
 
 impl Shaders {
     pub fn new() -> Result<Shaders, String> {
@@ -83,6 +85,7 @@ impl Shaders {
                 Attribute::new(attribute::Type::Float4, 0, "way"),
                 Attribute::new(attribute::Type::Float4, 16, "size"),
                 Attribute::new(attribute::Type::Float4, 32, "corner"),
+                Attribute::new(attribute::Type::Float4, 48, "line"),
             ],
             DROP_STRIDE,
             &[Varying::new(varying::Type::Float2, "q"), Varying::new(varying::Type::Float2, "much")],
@@ -90,6 +93,24 @@ impl Shaders {
             include_str!("../../shaders/drop_fs.sksl"),
         )
         .map_err(|e| format!("shader drops: {e}"))?;
+        let ink = MeshSpecification::make(
+            &[
+                Attribute::new(attribute::Type::Float4, 0, "at"),
+                Attribute::new(attribute::Type::Float4, 16, "color"),
+                Attribute::new(attribute::Type::Float4, 32, "look"),
+                Attribute::new(attribute::Type::Float3, 48, "fade"),
+            ],
+            INK_STRIDE,
+            &[
+                Varying::new(varying::Type::Float2, "uv"),
+                Varying::new(varying::Type::Float4, "color"),
+                Varying::new(varying::Type::Float4, "look"),
+                Varying::new(varying::Type::Float4, "fade"),
+            ],
+            include_str!("../../shaders/ink_vs.sksl"),
+            format!("{fade}{}", include_str!("../../shaders/ink.sksl")),
+        )
+        .map_err(|e| format!("shader ink: {e}"))?;
         Ok(Shaders {
             back: Fx::new("back", include_str!("../../shaders/back.sksl"))?,
             down: Fx::new("down", include_str!("../../shaders/down.sksl"))?,
@@ -98,10 +119,10 @@ impl Shaders {
             picture: Fx::new("picture", &format!("{fade}{}", include_str!("../../shaders/picture.sksl")))?,
             solid: Fx::new("solid", &format!("{fade}{}", include_str!("../../shaders/solid.sksl")))?,
             surface: Fx::new("surface", include_str!("../../shaders/surface.sksl"))?,
-            ink: Fx::new("ink", &format!("{fade}{}", include_str!("../../shaders/ink.sksl")))?,
             graph: Fx::new("graph", &format!("{fade}{}", include_str!("../../shaders/graph.sksl")))?,
             grid: Fx::new("grid", &format!("{fade}{}", include_str!("../../shaders/grid.sksl")))?,
             drops,
+            ink,
         })
     }
 }

@@ -31,7 +31,8 @@ pub enum Item {
     Pop,
     /// everything before this is the backdrop of what comes after it, blurred and darkened (a sheet over a page). `blur`: how
     /// much of the blurred picture lies over the sharp one, 0..1. The page below is drawn once and kept until an item on it
-    /// changes: it costs next to nothing as long as it rests. Outside of layers
+    /// changes: it costs next to nothing as long as it rests. It is blurred from the second frame on when `blur` begins near 0.
+    /// Outside of layers
     Backdrop { blur: f32, dim: Color },
     /// everything before this rests, what comes after it moves: as [`Item::Backdrop`], but seen as it is. For a small thing that
     /// moves all the time on a full screen. Outside of layers

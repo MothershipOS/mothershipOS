@@ -1,6 +1,7 @@
 //! What Skia doesn't tell: the GL's name, how many programs it links and how much it draws, and times on the GPU.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -47,12 +48,15 @@ pub use counted::count;
 
 const TIME_ELAPSED: u32 = 0x88BF;
 const RESULT: u32 = 0x8866;
+const RESULT_AVAILABLE: u32 = 0x8867;
 const GPU_DISJOINT: u32 = 0x8FBB;
 
 pub struct Gl {
     pub renderer: String,
     pub version: String,
     timer: Option<Timer>,
+    /// whole frames are timed too, without waiting for them (`MSHIP_GPU_TIME=1`)
+    frames: bool,
 }
 
 struct Timer {
@@ -63,6 +67,9 @@ struct Timer {
     get: extern "C" fn(u32, *mut i32),
     free: Vec<u32>,
     running: Vec<(&'static str, u32)>,
+    there: extern "C" fn(u32, u32, *mut u32),
+    open: Option<u32>,
+    frames: VecDeque<u32>,
 }
 
 impl Gl {
@@ -81,7 +88,8 @@ impl Gl {
             return Err("no GL context is current".into());
         }
         let timer = extensions.contains("GL_EXT_disjoint_timer_query").then(|| Timer::new(load)).flatten();
-        Ok(Gl { renderer, version, timer })
+        let frames = timer.is_some() && std::env::var_os("MSHIP_GPU_TIME").is_some_and(|v| v == "1");
+        Ok(Gl { renderer, version, timer, frames })
     }
 
     /// A GL that draws with the CPU.
@@ -97,11 +105,7 @@ impl Gl {
     /// What is drawn from here to [`Gl::end`] is timed. Skia has to be flushed before both.
     pub fn begin(&mut self, name: &'static str) {
         let Some(t) = &mut self.timer else { return };
-        let q = t.free.pop().unwrap_or_else(|| {
-            let mut q = 0;
-            (t.gen_queries)(1, &mut q);
-            q
-        });
+        let q = t.query();
         (t.begin)(TIME_ELAPSED, q);
         t.running.push((name, q));
     }
@@ -109,6 +113,39 @@ impl Gl {
     pub fn end(&mut self) {
         if let Some(t) = &self.timer {
             (t.end)(TIME_ELAPSED);
+        }
+    }
+
+    /// Time all until [`Gl::end_frame`]. `passes`: they are timed themselves, and two at once don't go.
+    pub fn begin_frame(&mut self, passes: bool) {
+        let Some(t) = self.timer.as_mut().filter(|t| self.frames && !passes && t.frames.len() < 8) else { return };
+        let q = t.query();
+        (t.begin)(TIME_ELAPSED, q);
+        t.open = Some(q);
+    }
+
+    pub fn end_frame(&mut self) {
+        if let Some(t) = &mut self.timer
+            && let Some(q) = t.open.take()
+        {
+            (t.end)(TIME_ELAPSED);
+            t.frames.push_back(q);
+        }
+    }
+
+    /// The frames whose times have come (ms).
+    pub fn frames(&mut self, to: &mut Vec<f32>) {
+        let Some(t) = &mut self.timer else { return };
+        while let Some(&q) = t.frames.front() {
+            let (mut there, mut ns) = (0, 0u64);
+            (t.there)(q, RESULT_AVAILABLE, &mut there);
+            if there == 0 {
+                return;
+            }
+            (t.result)(q, RESULT, &mut ns);
+            to.push(ns as f32 / 1e6);
+            t.frames.pop_front();
+            t.free.push(q);
         }
     }
 
@@ -129,6 +166,14 @@ impl Gl {
 }
 
 impl Timer {
+    fn query(&mut self) -> u32 {
+        self.free.pop().unwrap_or_else(|| {
+            let mut q = 0;
+            (self.gen_queries)(1, &mut q);
+            q
+        })
+    }
+
     fn new(load: &mut impl FnMut(&str) -> *const c_void) -> Option<Timer> {
         let mut f = |n: &str| Some(load(n)).filter(|p| !p.is_null());
         // the types are the extension's
@@ -141,6 +186,9 @@ impl Timer {
                 get: std::mem::transmute::<*const c_void, extern "C" fn(u32, *mut i32)>(f("glGetIntegerv")?),
                 free: vec![],
                 running: vec![],
+                there: std::mem::transmute::<*const c_void, extern "C" fn(u32, u32, *mut u32)>(f("glGetQueryObjectuivEXT")?),
+                open: None,
+                frames: VecDeque::new(),
             })
         }
     }

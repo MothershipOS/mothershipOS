@@ -1,18 +1,13 @@
 // A line of liquid text in its colour, lit.
+// v.color: its colour, its opacity; v.look: glow, wet, highlight, depth; v.fade: the clip's, and y
 uniform shader line;     // from surface.sksl
-uniform float3 place;    // its top left, texels per pixel
-uniform half3 color;
-uniform half opacity;
-uniform half glow;
-uniform half wet;
-uniform half highlight;
-uniform half depth;
 uniform float3 light;
 uniform half3 light_color;
-uniform float3 fade;
 
-half4 main(float2 p) {
-    half4 m = line.eval((p - place.xy) * place.z);
+float2 main(const Varyings v, out half4 to) {
+    half3 color = half3(v.color.rgb);
+    half glow = half(v.look.x), wet = half(v.look.y), highlight = half(v.look.z), depth = half(v.look.w);
+    half4 m = line.eval(v.uv);
     half2 lean = m.ba * 2.0 - 1.0;
     half3 n = half3(lean, sqrt(max(1.0 - dot(lean, lean), 0.0)));
     half3 h = half3(normalize(light + float3(0.0, 0.0, 1.0)));
@@ -28,5 +23,6 @@ half4 main(float2 p) {
     half g = m.g * glow;
     half a = m.r;
     half4 around = half4(color * g, g * 0.5);
-    return (half4(saturate(c) * a, a) + around * (1.0 - a)) * opacity * edge(p.y, fade);
+    to = (half4(saturate(c) * a, a) + around * (1.0 - a)) * half(v.color.a) * edge(v.fade.w, v.fade.xyz);
+    return v.position;
 }

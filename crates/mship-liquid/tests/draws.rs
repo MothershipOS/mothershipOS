@@ -226,10 +226,11 @@ fn a_page_below_a_sheet_is_drawn_once() {
     o.draw(&home(), &t, 0.0).unwrap();
     let without = o.renderer.stats().draws;
     for i in 1..30 {
-        assert!(!o.draw(&sample::sheet(&t, home(), i as f32 / 30.0), &t, i as f64).unwrap(), "the sheet isn't finished in frame {i}");
+        // its blur comes in the second frame
+        assert_eq!(o.draw(&sample::sheet(&t, home(), i as f32 / 30.0), &t, i as f64).unwrap(), i == 1, "is the sheet finished in frame {i}?");
         let s = o.renderer.stats();
         assert_eq!(s.passes.iter().filter(|p| p.name == "page").count(), (i == 1) as usize, "{i}");
-        assert!(i == 1 || s.draws < without, "{i}: {} draws, {without} without a sheet", s.draws);
+        assert!(i <= 2 || s.draws < without, "{i}: {} draws, {without} without a sheet", s.draws);
     }
 }
 
@@ -338,6 +339,29 @@ fn a_graph_below_a_sheet_stands_still() {
 }
 
 #[test]
+fn a_graph_glides_on_a_sheet_that_rests_over_a_page() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let v = series(&[0.5; 11]);
+    let below = Item::Solid(Solid { rect: rect(30.0, 200.0, 300.0, 100.0), radius: 9.0, color: Color::hex(0x40a0ffff) });
+    let all = |still: bool| {
+        let mut items = vec![below.clone(), Item::Backdrop { blur: 0.8, dim: Color::hex(0x00000060) }, Item::Glass(glass(&t, rect(20.0, 20.0, 350.0, 250.0)))];
+        items.extend(still.then_some(Item::Still));
+        items.push(Item::Graph(curve(&v)));
+        scene(items)
+    };
+    for i in 0..5 {
+        assert!(o.draw(&all(true), &t, 10.0 + i as f64 * 0.1).unwrap());
+        let passes: Vec<_> = o.renderer.stats().passes.iter().map(|p| p.name).filter(|n| *n != "background").collect();
+        assert!(i == 0 && passes.iter().filter(|n| **n == "page").count() == 2 || passes == ["screen"], "{i}: {passes:?}");
+    }
+    // the same picture as without: whoever adds it when the sheet has arrived changes nothing
+    let with = o.pixels();
+    o.draw(&all(false), &t, 10.4).unwrap();
+    assert_eq!(differ(&with, &o.pixels(), rect(0.0, 0.0, 393.0, 400.0), 2), 0);
+}
+
+#[test]
 fn a_graph_takes_what_its_layer_does() {
     let Some(mut o) = gpu(PX) else { return };
     let t = Theme::default();
@@ -391,6 +415,70 @@ fn what_rests_below_graphs_is_drawn_once() {
         assert_eq!((n("page"), n("blur"), s.programs), if i == 0 { (1, 4, 0) } else { (0, 0, 0) }, "{i}");
         assert!(s.again == [Again::Glides], "{i}: {:?}", s.again);
     }
+}
+
+#[test]
+fn numbers_that_change_over_a_picture_of_the_rest_look_as_if_all_was_drawn() {
+    let (Some(mut a), Some(mut b)) = (gpu(PX), gpu(PX)) else { return };
+    let t = Theme::default();
+    let (mut made, mut used) = (0, 0);
+    for i in 0..90 {
+        let now = 5.0 + i as f64 / 30.0;
+        let s = sample::numbers(&t, PX, i / 30);
+        a.draw(&s, &t, now).unwrap();
+        made += a.renderer.stats().passes.iter().filter(|p| p.name == "rest").count();
+        let draws = a.renderer.stats().draws;
+        // nobody sees this, but all of it is drawn
+        b.draw(&Scene { parallax: if i % 2 == 0 { 1e-6 } else { 0.0 }, ..s }, &t, now).unwrap();
+        assert!(b.renderer.stats().passes.iter().all(|p| p.name != "rest"));
+        used += (draws < b.renderer.stats().draws) as usize;
+        if i % 7 == 0 || i == 89 {
+            let n = differ(&a.pixels(), &b.pixels(), rect(0.0, 0.0, 393.0, 400.0), 2);
+            assert_eq!(n, 0, "picture {i}");
+        }
+    }
+    assert_eq!(made, 1, "what rests is drawn once, not with each change");
+    assert!(used > 50, "{used}");
+}
+
+#[test]
+fn a_sheet_that_begins_to_come_has_its_blur_a_frame_later() {
+    let (Some(mut a), Some(mut b)) = (gpu(PX), gpu(PX)) else { return };
+    let t = Theme::default();
+    let home = sample::home(&t, PX, 3, 0.0, "21:07");
+    let blurs = |o: &Offscreen| o.renderer.stats().passes.iter().filter(|p| p.name == "blur").count();
+    a.draw(&home, &t, 1.0).unwrap();
+    assert!(a.draw(&sample::sheet(&t, home.clone(), 0.0), &t, 1.1).unwrap());
+    assert_eq!((blurs(&a), a.renderer.stats().again.as_slice()), (0, [Again::Blurs].as_slice()));
+    // and then it is as if it had been there from the start
+    assert!(!a.draw(&sample::sheet(&t, home.clone(), 0.6), &t, 1.2).unwrap());
+    assert!(blurs(&a) > 0 && a.renderer.stats().passes.iter().all(|p| p.name != "page"));
+    b.draw(&sample::sheet(&t, home.clone(), 0.6), &t, 1.2).unwrap();
+    let (p, q) = (a.pixels(), b.pixels());
+    let far: Vec<_> = (0..6).map(|by| differ(&p, &q, rect(0.0, 0.0, 393.0, 400.0), by)).collect();
+    assert_eq!(far[1], 0, "pixels that differ by more than 0, 1, 2 ..: {far:?}");
+    // one that stays there gets it too
+    b.draw(&home, &t, 1.3).unwrap();
+    assert!(b.draw(&sample::sheet(&t, home.clone(), 0.01), &t, 1.4).unwrap());
+    assert!(!b.draw(&sample::sheet(&t, home, 0.01), &t, 1.5).unwrap() && blurs(&b) > 0);
+}
+
+#[test]
+fn a_page_has_its_text_when_the_sheet_goes() {
+    let Some(mut o) = gpu(PX) else { return };
+    let t = Theme::default();
+    let mut now = 0.0;
+    let home = sample::home(&t, PX, 3, 0.0, "21:07");
+    let before = rest(&mut o, &home, &t, &mut now);
+    for _ in 0..40 {
+        // longer than a line is remembered that nobody needs
+        now += 0.5;
+        o.draw(&sample::sheet(&t, home.clone(), 1.0), &t, now).unwrap();
+    }
+    o.draw(&home, &t, now + 0.1).unwrap();
+    let passes: Vec<_> = o.renderer.stats().passes.iter().map(|p| p.name).collect();
+    assert_eq!(passes, ["screen"], "text is made again");
+    assert_eq!(differ(&before, &o.pixels(), rect(0.0, 0.0, 393.0, 400.0), 1), 0);
 }
 
 #[test]

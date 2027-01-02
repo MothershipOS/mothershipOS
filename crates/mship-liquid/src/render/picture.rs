@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Instant;
 
 use resvg::{tiny_skia, usvg};
 use skia_safe::{AlphaType, ColorType, Data, Image, ImageInfo};
@@ -19,6 +20,8 @@ pub struct Pictures {
     asked: HashMap<Id, u64>,
     /// photos that are being made smaller beside the drawing: that takes longer than a frame
     made: HashMap<Id, Receiver<Result<Vec<u8>, String>>>,
+    /// how many were made since somebody set it to nothing, and the time that took (ms)
+    pub made_now: (usize, f32),
 }
 
 /// key and size (px)
@@ -43,6 +46,7 @@ impl Pictures {
                 self.asked.insert(id, frame);
                 return Some(image);
             }
+            let begun = Instant::now();
             // pixels take long to decode, and there is another size to show until then; a drawing is quick
             let pixels = if p.data.starts_with(PNG) && self.kept.keys().any(|k| k.0 == p.key) {
                 let made = self.made.entry(id.clone()).or_insert_with(|| {
@@ -69,6 +73,7 @@ impl Pictures {
                     .ok_or_else(|| "no texture".into())
             });
             let image = image.map_err(|e| log::warn!("picture {}: {e}", p.key)).ok();
+            self.made_now = (self.made_now.0 + 1, self.made_now.1 + begun.elapsed().as_secs_f32() * 1e3);
             self.make_room((w * h * 4) as usize, frame);
             self.kept.insert(id.clone(), Kept { image, used: frame });
         }

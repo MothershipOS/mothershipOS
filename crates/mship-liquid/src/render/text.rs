@@ -27,6 +27,8 @@ const LIGHT_DIV: i32 = 4;
 const MOST_DROPS: usize = 16000;
 /// lines remembered, so that one that comes back doesn't appear anew
 const MOST_LINES: usize = 1024;
+/// a line that wasn't seen for so long is forgotten (s): what a password field showed doesn't stay
+const FORGET: f64 = 5.0;
 /// bytes of lines' textures kept
 const MOST_BYTES: usize = 64 << 20;
 const MOST_HIGH: i32 = 4096;
@@ -59,11 +61,11 @@ struct Line {
     /// Some while it flows: since when, for how long
     flow: Option<(f64, f32)>,
     drops: Vec<Drop>,
-    mesh: Option<(VertexBuffer, usize)>,
     made: Option<Made>,
     /// what is made stays; else it is gone after the frame
     own: bool,
     used: u64,
+    seen: f64,
 }
 
 #[derive(Clone)]
@@ -90,7 +92,19 @@ pub struct Lines {
     /// when the surfaces above were last needed
     idle_since: u64,
     liquid: Option<Liquid>,
+    /// the drops of the lines that flow: the same in each frame until another line begins or arrives
+    flowing: Vec<Batch>,
 }
+
+struct Batch {
+    /// the lines: key, since when, place, scale
+    of: Vec<(u64, u64, (i32, i32), i32)>,
+    drops: Drops,
+    used: u64,
+}
+
+/// Vertices on the GPU: each buffer with its number of drops.
+type Drops = Vec<(VertexBuffer, usize)>;
 
 fn margin(dot: i32) -> i32 {
     // whole pixels of the light's texture, or it would be shifted against the letters
@@ -227,7 +241,7 @@ impl Lines {
         }
         // in nearly every frame nothing is new
         if let Some(line) = self.lines.get_mut(&key).filter(|l| l.whole == t.text && l.face == t.face && l.dot == dot) {
-            line.used = frame;
+            (line.used, line.seen) = (frame, now);
             return key;
         }
         let l = &theme.liquid;
@@ -243,10 +257,10 @@ impl Lines {
             cells: cells(&text, t.face),
             flow,
             drops,
-            mesh: None,
             made: None,
             own: false,
             used: frame,
+            seen: now,
         };
         match self.lines.get_mut(&key) {
             // what is new is simply there: a page comes as a whole. Only what changes flows
@@ -267,7 +281,7 @@ impl Lines {
                 *line = fresh(drops, Some((now, l.flow_time.max(0.01))));
                 line.cells.0 = wide;
             }
-            Some(line) => (line.whole, line.used) = (t.text.clone(), frame),
+            Some(line) => (line.whole, line.used, line.seen) = (t.text.clone(), frame, now),
         }
         key
     }
@@ -288,7 +302,6 @@ impl Lines {
                     continue;
                 }
                 line.flow = None;
-                line.mesh = None;
                 line.made = None;
                 line.drops.clear();
                 line.cells = cells(&line.text, line.face);
@@ -302,15 +315,20 @@ impl Lines {
         } else if frame > self.idle_since + 120 {
             (self.field, self.light, self.shared) = (None, None, None);
         }
-        for (keys, keep) in [(&still, true), (&flowing, false)] {
-            self.make(gpu, sh, theme, keys, keep, now)?;
+        // one draw for each size of them
+        for keys in [&mut still, &mut flowing] {
+            keys.sort_by_key(|k| self.lines[k].dot);
         }
-        self.tidy(frame);
+        for (keys, keep) in [(&still, true), (&flowing, false)] {
+            self.make(gpu, sh, theme, keys, keep, (now, frame))?;
+        }
+        self.flowing.retain(|b| b.used == frame);
+        self.tidy(now, frame);
         Ok(flowing.into_iter().map(Again::Flows).collect())
     }
 
     /// Give each line a place, in rows, in as many pictures as it takes.
-    fn make(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, keys: &[u64], keep: bool, now: f64) -> Result<(), String> {
+    fn make(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, keys: &[u64], keep: bool, when: (f64, u64)) -> Result<(), String> {
         let size = |l: &Line| {
             let m = 2 * margin(l.dot);
             ((l.cells.0 * l.dot + m + 3) / 4 * 4, (l.cells.1 * l.dot + m + 3) / 4 * 4)
@@ -320,9 +338,11 @@ impl Lines {
         while !todo.is_empty() {
             let (mut x, mut y, mut row, mut wide) = (0, 0, 0, 0);
             let mut places = vec![];
+            let mut dot = 0;
             for &k in todo {
                 let size = size(&self.lines[&k]);
-                if x + size.0 > most {
+                let other = std::mem::replace(&mut dot, self.lines[&k].dot) != dot;
+                if x + size.0 > most || other && x > 0 {
                     (x, y, row) = (0, y + row, 0);
                 }
                 if y + size.1 > MOST_HIGH && !places.is_empty() {
@@ -335,14 +355,14 @@ impl Lines {
             // the next round would paint over the shared one
             let fresh = keep || places.len() < keys.len();
             todo = &todo[places.len()..];
-            self.round(gpu, sh, theme, &places, (wide.min(most), y + row), (keep, fresh), now)?;
+            self.round(gpu, sh, theme, &places, (wide.min(most), y + row), (keep, fresh), when)?;
         }
         Ok(())
     }
 
     /// One picture of several lines. `keep`: they stay; `fresh`: in a picture of its own, not in the one that is used each time.
     #[allow(clippy::too_many_arguments)]
-    fn round(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, places: &[(u64, (i32, i32), (i32, i32))], size: (i32, i32), (keep, fresh): (bool, bool), now: f64) -> Result<(), String> {
+    fn round(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, places: &[(u64, (i32, i32), (i32, i32))], size: (i32, i32), (keep, fresh): (bool, bool), (now, frame): (f64, u64)) -> Result<(), String> {
         let l = &theme.liquid;
         let level = level(l);
         let light_size = (size.0 / LIGHT_DIV, size.1 / LIGHT_DIV);
@@ -351,27 +371,45 @@ impl Lines {
         let glow = 1.0 / (std::f32::consts::PI * LIGHT * LIGHT);
         let glow = [0.9 * 3.0 * glow, 0.9 * 10.0 * glow];
         let quads = self.quads(gpu)?;
-        let mut meshes = vec![];
-        for &(k, at, _) in places {
-            let line = self.lines.get_mut(&k).ok_or("text: line lost")?;
-            if line.mesh.is_none() {
-                if line.drops.is_empty() {
-                    line.drops = dots(&line.text, line.face).into_iter().map(still).collect();
+        let of: Vec<_> = places.iter().map(|&(k, at, _)| (k, self.lines[&k].flow.map_or(0, |f| f.0.to_bits()), at, self.lines[&k].dot)).collect();
+        // f32 is exact enough for seconds since the first one began, not for a clock
+        let since = |k: &u64| self.lines[k].flow.map(|f| f.0);
+        let base = places.iter().filter_map(|p| since(&p.0)).fold(f64::MAX, f64::min);
+        let had = if keep { None } else { self.flowing.iter().position(|b| b.of == of) };
+        let drops = match had {
+            Some(i) => self.flowing.swap_remove(i).drops,
+            None => {
+                let mut v = vec![];
+                for &(k, at, _) in places {
+                    let line = &self.lines[&k];
+                    let m = margin(line.dot) as f32;
+                    // what rests began long ago
+                    let begun = line.flow.map_or(-1e6, |f| (f.0 - base) as f32);
+                    let here = [at.0 as f32 + m, at.1 as f32 + m, line.dot as f32, begun];
+                    if line.flow.is_none() {
+                        dots(&line.text, line.face).into_iter().for_each(|d| vertices(&mut v, &still(d), here));
+                    } else {
+                        line.drops.iter().for_each(|d| vertices(&mut v, d, here));
+                    }
                 }
-                line.mesh = Some(vertices(gpu, &line.drops)?);
+                upload(gpu, &v)?
             }
-            let Some((buffer, n)) = line.mesh.clone().filter(|m| m.1 > 0) else { continue };
-            let time = line.flow.map_or(1.0, |(since, time)| ((now - since) as f32 / time).clamp(0.0, 1.0));
-            let m = margin(line.dot);
-            let mesh = |div: f32, reach_: f32, light: f32, amount: [f32; 2]| {
-                let mut u = Uniforms::default();
-                u.put(&[(at.0 + m) as f32 / div, (at.1 + m) as f32 / div, line.dot as f32 / div, reach_]);
-                u.put(&[time, l.flow_spread.clamp(0.0, 0.9), l.flow_bounce, l.flow_swell]);
-                u.put(&[l.melt.clamp(0.0, 1.5), light, LIGHT]).put(&amount);
-                let bounds = Rect::from_wh(size.0 as f32 / div, size.1 as f32 / div);
-                Mesh::make_indexed(&sh.drops, Mode::Triangles, &buffer, n * 4, 0, &quads, n * 6, 0, u.data(), &[], bounds).map_err(|e| format!("text: {e}"))
-            };
-            meshes.push((mesh(1.0, REACH, 0.0, amount)?, mesh(LIGHT_DIV as f32, LIGHT, 1.0, glow)?));
+        };
+        let now = if base == f64::MAX { 0.0 } else { (now - base) as f32 };
+        let bounds = |div: f32| Rect::from_wh(size.0 as f32 / div, size.1 as f32 / div);
+        let mesh = |(buffer, n): &(VertexBuffer, usize), div: f32, reach: f32, light: f32, amount: [f32; 2]| {
+            let mut u = Uniforms::default();
+            u.put(&[1.0 / div, reach, now, 1.0 / l.flow_time.max(0.01)]);
+            u.put(&[0.0, l.flow_spread.clamp(0.0, 0.9), l.flow_bounce, l.flow_swell]);
+            u.put(&[l.melt.clamp(0.0, 1.5), light, LIGHT]).put(&amount);
+            Mesh::make_indexed(&sh.drops, Mode::Triangles, buffer, n * 4, 0, &quads, n * 6, 0, u.data(), &[], bounds(div)).map_err(|e| format!("text: {e}"))
+        };
+        let mut meshes = vec![];
+        for d in &drops {
+            meshes.push((mesh(d, 1.0, REACH, 0.0, amount)?, mesh(d, LIGHT_DIV as f32, LIGHT, 1.0, glow)?));
+        }
+        if !keep {
+            self.flowing.push(Batch { of, drops, used: frame });
         }
         let mut add = Paint::default();
         // a colour over what is there with an alpha of 0 is a sum. Skia's own `Plus` reads the target in the shader when that
@@ -387,9 +425,18 @@ impl Lines {
             let [Some(a), Some(b)] = kids else { return Err("text: no shader".to_string()) };
             Ok(copy(sh.surface.shader(&u, &[a, b])?))
         };
-        let mut parts = vec![];
+        // lines of one scale stand in rows of their own: one draw over all of them
+        let mut rows: Vec<(i32, i32, i32)> = vec![];
         for &(k, at, sz) in places {
-            parts.push((Rect::from_xywh(at.0 as f32, at.1 as f32, sz.0 as f32, sz.1 as f32), paint(self.lines[&k].dot)?));
+            let (dot, end) = (self.lines[&k].dot, at.1 + sz.1);
+            match rows.last_mut().filter(|r| r.0 == dot) {
+                Some(r) => r.2 = r.2.max(end),
+                None => rows.push((dot, at.1, end)),
+            }
+        }
+        let mut parts = vec![];
+        for (dot, from, to) in rows {
+            parts.push((Rect::from_ltrb(0.0, from as f32, size.0 as f32, to as f32), paint(dot)?));
         }
         let put = |c: &Canvas| parts.iter().for_each(|(r, p)| _ = c.draw_rect(r, p));
         let plain = gpu.plain;
@@ -404,9 +451,6 @@ impl Lines {
         for &(k, at, _) in places {
             let line = self.lines.get_mut(&k).ok_or("text: line lost")?;
             (line.made, line.own) = (Some(Made { image: image.clone(), at }), keep);
-            if keep {
-                (line.mesh, line.drops) = (None, vec![]);
-            }
         }
         Ok(())
     }
@@ -436,45 +480,65 @@ impl Lines {
         self.quads.clone().ok_or_else(|| "text: no index buffer".into())
     }
 
-    fn tidy(&mut self, frame: u64) {
-        let bytes = |l: &Line| if l.own && let Some(m) = &l.made { (m.image.width() * m.image.height() * 4) as usize } else { 0 };
-        let mut sum: usize = self.lines.values().map(bytes).sum();
-        if sum < MOST_BYTES && self.lines.len() < MOST_LINES {
+    /// Lines that aren't drawn now, but will be again: they are on a page that is kept.
+    pub fn keep(&mut self, keys: &[u64], now: f64, frame: u64) {
+        for k in keys {
+            if let Some(l) = self.lines.get_mut(k) {
+                (l.used, l.seen) = (frame, now);
+            }
+        }
+    }
+
+    fn tidy(&mut self, now: f64, frame: u64) {
+        self.lines.retain(|_, l| l.used == frame || (now - l.seen).abs() < FORGET);
+        if self.lines.len() > MOST_LINES {
+            self.lines.retain(|_, l| l.used == frame);
+        }
+        // many lines share a picture: it counts once, and goes when none of them was needed for long
+        let mut all: HashMap<u32, (u64, usize)> = HashMap::new();
+        for l in self.lines.values().filter(|l| l.own) {
+            if let Some(m) = &l.made {
+                let p = all.entry(m.image.unique_id()).or_insert((0, (m.image.width() * m.image.height() * 4) as usize));
+                p.0 = p.0.max(l.used);
+            }
+        }
+        let mut sum: usize = all.values().map(|p| p.1).sum();
+        if sum < MOST_BYTES {
             return;
         }
-        let mut old: Vec<(u64, u64)> = self.lines.iter().filter(|(_, l)| l.used < frame).map(|(k, l)| (l.used, *k)).collect();
+        let mut old: Vec<_> = all.into_iter().filter(|(_, p)| p.0 < frame).map(|(id, (used, bytes))| (used, id, bytes)).collect();
         old.sort_unstable();
-        for (_, k) in old {
-            if sum < MOST_BYTES * 3 / 4 && self.lines.len() < MOST_LINES * 3 / 4 {
+        for (_, id, bytes) in old {
+            if sum < MOST_BYTES * 3 / 4 {
                 break;
             }
-            sum -= self.lines.get(&k).map_or(0, bytes);
-            if self.lines.len() >= MOST_LINES * 3 / 4 {
-                self.lines.remove(&k);
-            } else if let Some(l) = self.lines.get_mut(&k) {
-                l.made = None;
-            }
+            sum -= bytes;
+            self.lines.values_mut().filter(|l| l.made.as_ref().is_some_and(|m| m.image.unique_id() == id)).for_each(|l| l.made = None);
         }
     }
 }
 
-fn draw(c: &Canvas, m: &Mesh, p: &Paint) {
+pub fn draw(c: &Canvas, m: &Mesh, p: &Paint) {
     c.draw_mesh(m, skia_safe::Blender::mode(BlendMode::Dst), p);
 }
 
-fn vertices(gpu: &mut Gpu, drops: &[Drop]) -> Result<(VertexBuffer, usize), String> {
-    let n = drops.len().min(MOST_DROPS);
-    let mut v: Vec<[f32; DROP_STRIDE / 4]> = Vec::with_capacity(n.max(1) * 4);
-    for d in &drops[..n] {
-        for c in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0f32)] {
-            v.push([d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1, d.much.0, d.much.1]);
-        }
+type Vertex = [f32; DROP_STRIDE / 4];
+
+fn vertices(v: &mut Vec<Vertex>, d: &Drop, line: [f32; 4]) {
+    for c in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0f32)] {
+        let [x, y, dot, begun] = line;
+        v.push([d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1, d.much.0, d.much.1, x, y, dot, begun]);
     }
-    v.resize(v.len().max(1), [0.0; DROP_STRIDE / 4]);
-    // floats as bytes
-    let v = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * DROP_STRIDE) };
-    let b = skia_safe::gpu::meshes::make_vertex_buffer(&mut gpu.skia, v).ok_or("text: no vertex buffer")?;
-    Ok((b, n))
+}
+
+fn upload(gpu: &mut Gpu, v: &[Vertex]) -> Result<Drops, String> {
+    let one = |v: &[Vertex]| {
+        // floats as bytes
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) };
+        let b = skia_safe::gpu::meshes::make_vertex_buffer(&mut gpu.skia, bytes).ok_or("text: no vertex buffer")?;
+        Ok((b, v.len() / 4))
+    };
+    v.chunks(MOST_DROPS * 4).map(one).collect()
 }
 
 #[cfg(test)]
@@ -482,6 +546,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+    use crate::geom::Color;
+    use crate::scene::Ink;
 
     #[test]
     fn unchanged_letters_stay_and_every_new_pixel_is_reached() {
@@ -490,10 +556,22 @@ mod tests {
         let w = ways(&a.iter().map(|&d| (d, 1.0)).collect::<Vec<_>>(), &b);
         assert!(w.iter().filter(|d| d.grow.1 == 1.0 && d.to.x < cells("Ubuntu 2", Face::Regular).0 as f32).all(|d| d.from == d.to), "a letter that stays moves");
         let ends: HashSet<_> = w.iter().filter(|d| d.grow.1 == 1.0).map(|d| key(d.to)).collect();
-        
         assert_eq!(ends, b.iter().map(|d| key(d.0)).collect());
         assert_eq!(w.iter().filter(|d| d.grow.1 == 1.0).count(), b.len());
         assert!(w.iter().all(|d| (d.to - d.from).len() < 12.0));
+    }
+
+    #[test]
+    fn a_line_that_nobody_needs_is_forgotten() {
+        let (mut l, t) = (Lines::default(), Theme::default());
+        let text = |id, text: &str| Text { id, text: text.into(), pos: vec2(0.0, 0.0), face: Face::Regular, dot: 2.0, ink: Ink { color: Color::hex(0xffffffff), glow: 0.0, wet: 0.0 } };
+        let (secret, page) = (l.update(&text(1, "hunter2"), 4, 10.0, &t, 1), l.update(&text(2, "a page"), 4, 10.0, &t, 1));
+        l.keep(&[page], 14.0, 2);
+        l.tidy(14.0, 2);
+        assert!(l.lines.contains_key(&secret), "it may come back at once");
+        l.keep(&[page], 15.5, 3);
+        l.tidy(15.5, 3);
+        assert!(!l.lines.contains_key(&secret) && l.lines.contains_key(&page));
     }
 
     #[test]

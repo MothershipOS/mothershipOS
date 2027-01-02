@@ -35,12 +35,13 @@ end once, the vertex shader moves them.
 | Pass | Target | When |
 |---|---|---|
 | background | full size | once per size and theme |
-| blur (of the background, of a page) | 1/4, 1/8, 1/16 of the screen, by halves | with the picture it is made from |
+| blur (of the background, of a page) | 1/4, 1/8, 1/16 of the screen, by halves | with the picture it is made from; a frame later when a sheet begins to come |
 | text field (drops added up) | half float, one atlas for all lines that need it | only lines that are new, changed or flow |
 | text light | 1/4 of the atlas | the same |
 | text (edge, glow, slope) | 8 bits; all lines that are new in a frame share one, flowing ones another | the same |
 | page (what lies below a sheet, or rests below something that moves) | full size | once, and when something on it changes |
-| screen: background, glass, text, pictures | full size, one pass | every frame that is due |
+| rest (what rests on the topmost page while a few things on it change) | full size | once, and when other things begin to change |
+| screen: background, glass, text, pictures, graphs | full size, one pass | every frame that is due |
 
 One full-size pass a frame, no reading back of it and no `saveLayer`: what a tile GPU (Adreno 630/650) is good at. Opacity and the
 soft edge of a clip are in each item's own shader. Glass samples the blur steps, so blur costs a few texture lookups per pixel. A
@@ -56,6 +57,13 @@ taken is in the log and in the bench. Software GL is refused (`MSHIP_SOFTWARE_GL
 Every shader is made before the first frame is shown (`Renderer::warm_up`; a test checks that none is made later). Skia has no cache
 on disk for them here, Mesa has its own (`MESA_SHADER_CACHE_DIR`).
 
+The topmost page needs no `Still` for a few things that change on it (numbers, a pill that fills up): when the same items move in two
+frames in a row, what neither moves nor lies over them becomes a picture by itself (`render/top.rs`), and a frame is that picture and
+the rest. All text that flows is one draw a size, its drops go to the GPU once a change.
+
+With `MSHIP_LOG=debug` the renderer logs once a second how many pictures it drew, their CPU time and what the slowest one did;
+`MSHIP_GPU_TIME=1` adds their GPU time. `Renderer::time_passes` times single passes, but waits for the GPU: for the bench only.
+
 Budget on the phone: 60 Hz on polaris, 90 Hz on the nio. `mship-liquid-bench` prints GPU and CPU time of each kind of frame and of each
 pass; PC numbers say nothing about the phone. polaris (Adreno 630): 3 pills at rest 4 ms GPU and 4 ms CPU, 8 pills 6 and 6.
 
@@ -70,6 +78,10 @@ corner. The surface is a level of the sum; the field also gives the slope (highl
 drops to the new letters; those too many or too few sink or rise, as a whole stroke. A new text is simply there.
 
 **A terminal** (`Item::Grid`) is the same font as it is, pixel by pixel, in one draw: nothing flows or glows.
+
+**Graphs** (`Item::Graph`) glide without a new scene: who measures writes into a `Series` from its own thread, the renderer reads it. A
+new value makes its row of texels again (a few kB), between two values only a uniform changes. `Renderer::draw` asks for another frame
+as long as something measured is in view. Below a sheet a graph is part of the picture and stands still.
 
 ## Keys
 - Every key press, from a real keyboard or ours on the screen, is `Input::Stroke(Stroke { typed, mods })`: `Stroke::text("c", mods)` or
