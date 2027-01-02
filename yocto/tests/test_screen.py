@@ -1,4 +1,4 @@
-"""The phone's own screen: a session, an icon or a letter that would fail on the phone stops the images"""
+"""The phone's own screen: a screen program, an icon or a letter that would fail on the phone stops the images"""
 import os
 import struct
 import sys
@@ -10,10 +10,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "../..")
 sys.path.insert(0, os.path.join(HERE, "../meta-mothership/lib"))
 from mothership import screen, tree as T
-
-UNIT = "usr/lib/systemd/system/mship-sway.service"
-CONF = "usr/share/mothership/sway.conf"
-
 
 def source(path):
     with open(os.path.join(REPO, path)) as f:
@@ -35,7 +31,6 @@ class Case(unittest.TestCase):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
         self.d = t.name
-        self.example = source("crates/mship-system/src/device.conf.example")
 
     def put(self, path, text=""):
         p = "%s/%s" % (self.d, path)
@@ -43,35 +38,31 @@ class Case(unittest.TestCase):
         with open(p, "wb" if isinstance(text, bytes) else "w") as f:
             f.write(text)
 
-    def session(self, conf=None, unit=None):
-        for p in ("usr/bin/swaybg", "usr/bin/wvkbd-mobintl", "usr/local/bin/mship", "usr/local/bin/mship-shell"):
+    def enable(self, unit):
+        """As the images do it: the unit, and a link to it in the target's wants"""
+        self.put("usr/lib/systemd/system/" + unit, source("dist/rootfs/etc/systemd/system/" + unit))
+        wants = self.d + "/etc/systemd/system/graphical.target.wants"
+        os.makedirs(wants, exist_ok=True)
+        os.symlink("/usr/lib/systemd/system/" + unit, wants + "/" + unit)
+
+    def test_the_screens_programs_start_with_the_phone(self):
+        self.put("usr/lib/systemd/system/mship-home.service")
+        r = screen.session(T.Tree(self.d))
+        self.assertEqual([x.split(":")[0] for x in r], list(screen.SERVICES))
+        os.remove(self.d + "/usr/lib/systemd/system/mship-home.service")
+        for u in screen.SERVICES:
+            self.enable(u)
+        self.assertEqual(screen.session(T.Tree(self.d)), [])
+
+    def test_no_compositor_is_left(self):
+        for u in screen.SERVICES:
+            self.enable(u)
+        there = ["usr/bin/sway", "usr/local/bin/sway-mship", "usr/bin/swaybg", "usr/bin/wvkbd-mobintl", "usr/bin/foot", "usr/bin/grim",
+                 "usr/sbin/seatd", "usr/lib/libwlroots-0.19.so", "usr/lib/libseat.so.1", "usr/lib/systemd/system/mship-sway.service"]
+        # names that only look alike
+        for p in there + ["usr/bin/footprint", "usr/share/X11/xkb/symbols/foot", "usr/lib/libseatbelt.so"]:
             self.put(p)
-        self.put(UNIT, unit or source("dist/rootfs/etc/systemd/system/mship-sway.service"))
-        self.put(CONF, conf or source("dist/rootfs/" + CONF))
-        return screen.session(T.Tree(self.d), self.example)
-
-    def test_the_session_as_it_is(self):
-        self.assertEqual(self.session(), [])
-
-    def test_a_configuration_that_isnt_ours(self):
-        self.assertIn("isn't told its configuration", self.session(unit="[Service]\nExecStart=/usr/bin/sway\n")[0])
-        r = self.session("swaynag_command -\ninclude /etc/sway/config\n")
-        self.assertEqual(len(r), 1, r)
-        self.assertIn("line 2: includes /etc/sway/config", r[0])
-
-    def test_what_a_configuration_names(self):
-        r = "\n".join(self.session("output * bg /usr/share/backgrounds/sway/x.png fill\nexec --no-startup-id gone -x\nbindsym Print exec grim\n"))
-        for want in ("no `swaynag_command -`", "line 1: names /usr/share/backgrounds/sway/x.png", "line 2: starts gone", "line 3: starts grim"):
-            self.assertIn(want, r)
-        self.assertEqual(len(r.splitlines()), 4, r)
-
-    def test_what_sway_says(self):
-        self.session()
-        seen = []
-        r = screen.session(T.Tree(self.d), self.example, lambda text: seen.append(text) or ["no"])
-        self.assertTrue(r[-1].endswith("sway: no"))
-        self.assertIn("map_to_output", seen[0])     # the phone's part with it
-        self.assertNotIn("\ninclude ", seen[0])
+        self.assertEqual([x.split(":")[0] for x in screen.session(T.Tree(self.d))], sorted("/" + p for p in there))
 
     def test_icons(self):
         self.put("usr/lib/libgtk-4.so.1", b"\0go-next-symbolic\0/icons/go-next-symbolic.svg\0use-symbolic\0")

@@ -7,15 +7,15 @@ REQUIRED_DISTRO_FEATURES = "wayland opengl systemd"
 
 DEPENDS = "gtk4 libadwaita libdrm virtual/libgbm virtual/egl virtual/libgles2 wayland libxkbcommon udev dbus gdk-pixbuf glib-2.0-native"
 
-SBIN = "mothershipd mship-system mship-audio mship-battery mship-bt-bridge mship-camera mship-fingerprint mship-gnss mship-modem mship-nfc \
+SBIN = "mothershipd mship-screen mship-system mship-audio mship-battery mship-bt-bridge mship-camera mship-fingerprint mship-gnss mship-modem mship-nfc \
         mship-net mship-sensors mship-usb mship-wifi-bridge"
 BIN = "mship mship-shell mship-home mship-launch mship-presenter mship-inputd"
 CARGO_BUILD_FLAGS += "${@' '.join('--bin ' + b for b in (d.getVar('SBIN') + ' ' + d.getVar('BIN')).split())}"
 
 # the session's user, the VMs' too; kvm: /dev/kvm and /dev/vhost-vsock
 USERADD_PACKAGES = "${PN}"
-GROUPADD_PARAM:${PN} = "-r kvm; -r render; -r seat; -g 1000 mship"
-USERADD_PARAM:${PN} = "-u 1000 -g mship -G video,render,input,audio,kvm,seat -m -s /bin/bash mship"
+GROUPADD_PARAM:${PN} = "-r kvm; -r render; -g 1000 mship"
+USERADD_PARAM:${PN} = "-u 1000 -g mship -G video,render,input,audio,kvm -m -s /bin/bash mship"
 
 # every unit of dist/rootfs, as the vendor's (/usr/lib/systemd/system)
 UNITS := "${@' '.join(sorted(f for f in os.listdir('${MOTHERSHIP_DIR}/dist/rootfs/etc/systemd/system') if not f.endswith('.d')))}"
@@ -38,9 +38,6 @@ do_install() {
 	# sound for the session user, from boot, without a login
 	install -d ${D}${nonarch_libdir}/tmpfiles.d
 	echo 'f /var/lib/systemd/linger/mship' > ${D}${nonarch_libdir}/tmpfiles.d/mothership-linger.conf
-	install -D -m 0644 /dev/null ${D}${systemd_system_unitdir}/mship-sway.service.d/audio.conf
-	printf '[Service]\nEnvironment=PIPEWIRE_RUNTIME_DIR=/run/user/1000\nEnvironment=PULSE_SERVER=unix:/run/user/1000/pulse/native\n' \
-		> ${D}${systemd_system_unitdir}/mship-sway.service.d/audio.conf
 	w=${D}${sysconfdir}/systemd/user
 	install -d $w/sockets.target.wants $w/default.target.wants $w/pipewire.service.wants
 	for u in pipewire pipewire-pulse; do
@@ -55,7 +52,7 @@ do_install() {
 FILES:${PN} += "${prefix}/local ${systemd_system_unitdir} ${prefix}/lib/systemd ${nonarch_libdir}/tmpfiles.d ${datadir}/mothership /home/mship ${localstatedir}/lib/mothership"
 
 # what the programs start: mship_core::programs (HOST_PACKAGES), by Yocto's names
-RDEPENDS:${PN} = "sway-mship swaybg swayidle seatd foot ncurses-terminfo ttf-dejavu-sans ttf-dejavu-sans-mono xkeyboard-config grim wvkbd \
+RDEPENDS:${PN} = "ncurses-terminfo ttf-dejavu-sans ttf-dejavu-sans-mono xkeyboard-config \
     networkmanager networkmanager-nmcli networkmanager-wifi wpa-supplicant iw wireless-regdb-static rfkill dnsmasq iptables iptables-modules iproute2 iproute2-tc ethtool kmod bluez5 \
     alsa-utils-amixer alsa-utils-aplay alsa-ucm-conf pipewire pipewire-tools pipewire-alsa pipewire-pulse wireplumber wireplumber-scripts wireplumber-modules-meta pipewire-spa-plugins-meta pipewire-modules-meta pipewire-alsa-card-profile \
     libcamera libcamera-gst gstreamer1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good-video4linux2 gdk-pixbuf shared-mime-info \

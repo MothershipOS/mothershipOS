@@ -133,7 +133,7 @@ BBPATH = "\${TOPDIR}"
 BBFILES ?= ""
 BBLAYERS = "/work/layers/openembedded-core/meta /work/layers/meta-openembedded/meta-oe /work/layers/meta-openembedded/meta-python \
  /work/layers/meta-openembedded/meta-networking /work/layers/meta-openembedded/meta-multimedia /work/layers/meta-openembedded/meta-filesystems \
- /work/layers/meta-wayland /mothershipOS/yocto/meta-mothership$own"
+ /mothershipOS/yocto/meta-mothership$own"
 X
 cp "$top/yocto/local.conf" "$work/build/conf/local.conf"
 [ ! -f "$work/site.conf" ] || cp "$work/site.conf" "$work/build/conf/site.conf"

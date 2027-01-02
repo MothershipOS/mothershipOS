@@ -9,7 +9,7 @@ inherit deploy nopackages mothership-port
 # the target ./build was given; each has its own folder, and making one leaves the other's in place
 MSHIP_TARGET = "${MACHINE}-${MSHIP_BOOT}"
 SSTATE_MANFILEPREFIX .= "-${MSHIP_BOOT}"
-do_compile[depends] += "mothership-system:do_image_complete mothership-port:do_deploy mship-boot-image:do_deploy virtual/kernel:do_shared_workdir zstd-native:do_populate_sysroot qemu-native:do_populate_sysroot"
+do_compile[depends] += "mothership-system:do_image_complete mothership-port:do_deploy mship-boot-image:do_deploy virtual/kernel:do_shared_workdir zstd-native:do_populate_sysroot"
 S = "${UNPACKDIR}"
 B = "${WORKDIR}/build"
 SRC_URI = "file://dt-core.txt file://${MOTHERSHIP_DIR}/crates/mship-core/src/programs.rs;subdir=src"
@@ -19,7 +19,7 @@ python () {
     if not port:
         raise bb.parse.SkipRecipe("MACHINE has no mothershipOS port")
     d.setVar('STAMPS', port_stamp(d, 'boot') + ' ' + port_stamp(d, 'system'))
-    d.appendVarFlag('do_compile', 'file-checksums', ' '.join(' %s:%s' % (port_file(d, f), os.path.exists(port_file(d, f))) for f in ('port.json', 'handles.json', 'handle-results.json', 'yocto/known-gaps.json')) + ' ${MOTHERSHIP_DIR}/handles.json:True ${MOTHERSHIP_DIR}/host-layout.json:True ${MOTHERSHIP_DIR}/crates/mship-system/src/device.conf.example:True')
+    d.appendVarFlag('do_compile', 'file-checksums', ' '.join(' %s:%s' % (port_file(d, f), os.path.exists(port_file(d, f))) for f in ('port.json', 'handles.json', 'handle-results.json', 'yocto/known-gaps.json')) + ' ${MOTHERSHIP_DIR}/handles.json:True ${MOTHERSHIP_DIR}/host-layout.json:True')
 }
 
 do_compile[cleandirs] = "${B}"
@@ -66,8 +66,6 @@ python do_compile() {
         json.dump({'missing': without_handles, 'untested': {**unsure, **unsure_ignored}}, f)
     with open(d.getVar('MOTHERSHIP_DIR') + '/host-layout.json') as f:
         layout = json.load(f)
-    with open(d.getVar('MOTHERSHIP_DIR') + '/crates/mship-system/src/device.conf.example') as f:
-        device_conf = f.read()
     found = {
         "layout": T.port_layout(T.Tree(b + '/system'), T.Tree(b + '/port'), layout),
         "the port's answers": answers,
@@ -78,7 +76,7 @@ python do_compile() {
         "libraries": T.libraries(tree),
         "services": T.units(tree, lambda u: u in ours or u.startswith(('mship', 'mothership', 'var-lib-mothership'))),
         "scripts": T.scripts(tree, '/usr/local/lib/mothership'),
-        "the session": screen.session(tree, device_conf, screen.run_sway(b + '/system')),
+        "the session": screen.session(tree),
         "icons": screen.icons(tree),
         "letters": screen.glyphs(tree, d.getVar('MOTHERSHIP_DIR') + '/crates'),
         "camera plugins": T.camera_plugins(tree),
