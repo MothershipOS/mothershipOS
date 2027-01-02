@@ -155,6 +155,13 @@ impl Home {
         let mid = r.center().y;
         let line = Line::new(&cx.m, &clock(wall, s.clock24), Vec2::default(), Face::Regular, t.text.body_dot);
         let mut x = r.right() - line.size.x;
+        if !s.clock24 {
+            let half = Line::new(&cx.m, if wall.hour < 12 { "am" } else { "pm" }, Vec2::default(), Face::Small, t.text.small_dot);
+            x -= half.size.x + 4.0;
+            // on the digits' line
+            let low = mid + line.size.y / 2.0 - half.size.y;
+            out.line("clock-half", "", &Line { pos: vec2(r.right() - half.size.x, low), ..half }, Ink { color: ink, glow: 0.0, wet: 0.5 });
+        }
         out.line("clock", "", &Line { pos: vec2(x, mid - line.size.y / 2.0), ..line }, cx.ink(ink));
         if let Some(b) = s.battery {
             // lying, like Android's: a shell, what is in it, its pole

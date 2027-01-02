@@ -110,7 +110,8 @@ impl Sim {
                 Some(why) => (State::NotHere, why, false),
                 None => (state, detail.into(), blocks),
             };
-            let vms = if blocks { self.vms.iter().map(|v| v.id.clone()).take(1).collect() } else { vec![] };
+            // as the real one: what an install needs is no VM's matter
+            let vms = if blocks && area != "install" { self.vms.iter().map(|v| v.id.clone()).take(1).collect() } else { vec![] };
             Item { id: id.into(), area: area.into(), title: title.into(), stops: stops.into(), need: need.into(), state, detail, fix: fix.into(), blocks, vms }
         };
         let mut items: Vec<Item> = FINE.iter().map(|r| item(r, State::Ok, false)).collect();

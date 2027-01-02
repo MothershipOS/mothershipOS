@@ -89,6 +89,8 @@ struct Vm {
     memory_mb: Option<u64>,
     trouble: Option<&'static str>,
     update: bool,
+    /// its vm.json can be read
+    intact: bool,
 }
 
 impl Vm {
@@ -104,6 +106,7 @@ impl Vm {
             memory_mb: Some(4096),
             trouble: None,
             update: false,
+            intact: true,
         }
     }
 
@@ -194,6 +197,12 @@ impl Sim {
                 v[0].trouble = Some("its sound stopped: nothing in the VM answers");
                 v[2].update = true;
                 v[5].last_stop = Some("failed");
+                v
+            }
+            // one runs without a vm.json that can be read
+            "broken" => {
+                let mut v = vec![pixel().running(), sailfish(), Vm::new("work", "Work").running()];
+                v[2].intact = false;
                 v
             }
             // two that didn't shut down when they were told to
@@ -493,7 +502,7 @@ impl Sim {
             vm: v.id.clone(),
             name: v.name().into(),
             package_name: v.name.is_some().then(|| v.package.clone()),
-            manifest: true,
+            manifest: v.intact,
             running: v.running,
             busy: v.busy.map(String::from),
             last_stop: v.last_stop.map(String::from),

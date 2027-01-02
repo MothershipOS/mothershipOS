@@ -7,7 +7,7 @@ use mship_liquid::theme::Theme;
 
 use super::kit::{Act, Cx, Out, mix, mix_rect, scaled, smooth};
 use super::layout::{self, Line};
-use crate::model::{State, Vm};
+use crate::model::{FALLS, State, Vm};
 
 /// Everything of a pill that has a value in every state.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,7 +72,7 @@ impl Look {
             fill: x.normal.alpha(0.0),
         };
         match &v.state {
-            _ if !v.intact => Look { glass: g.failed, state: x.error, ..off },
+            _ if !v.intact && v.state != State::Stopping => Look { glass: g.failed, state: x.error, ..off },
             State::Running if !v.troubles.is_empty() => Look { state: x.warn, ..on },
             State::Running => on,
             State::Asleep => asleep,
@@ -80,6 +80,7 @@ impl Look {
             State::Starting => Look { fill: x.normal.alpha(0.28), state: x.bright, icon_saturation: 0.7, icon_opacity: 0.8, ..on },
             // the same liquid as at a start: it runs out
             State::Stopping => Look { fill: x.normal.alpha(0.28), name: x.bright, state: x.bright, icon_opacity: 0.7, ..asleep },
+            State::Busy(b) if b == FALLS => Look { fill: x.normal.alpha(0.2), state: x.normal, ..asleep },
             State::Busy(_) => Look { fill: x.warn.alpha(0.25), state: x.warn, ..asleep },
             State::Failed(_) => {
                 let name = x.error.mix(x.bright, 0.45);
@@ -108,7 +109,7 @@ impl Look {
 /// What the state line says.
 pub fn words(v: &Vm) -> String {
     match &v.state {
-        _ if !v.intact => "damaged".into(),
+        _ if !v.intact && v.state != State::Stopping => "damaged".into(),
         State::Off => "off".into(),
         State::Starting => "starting…".into(),
         State::Running if !v.troubles.is_empty() => format!("{} trouble", v.troubles[0].0),
@@ -135,9 +136,9 @@ pub fn launch(v: &Vm) -> Option<(&'static str, Act)> {
     }
 }
 
-/// Whether it can be stopped now: also one that didn't stop the last time.
+/// Whether it can be stopped now: also one that didn't stop the last time, or whose vm.json is broken.
 pub fn stops(v: &Vm) -> bool {
-    v.intact && v.running && matches!(v.state, State::Running | State::Asleep | State::Failed(_))
+    v.running && matches!(v.state, State::Running | State::Asleep | State::Failed(_))
 }
 
 /// the liquid's waves are slow: half the frames do

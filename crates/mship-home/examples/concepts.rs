@@ -302,7 +302,7 @@ fn main() -> Result<(), String> {
         let cx = Cx { model: &model, theme: &theme, m: Metrics::new(Screen { px, top_inset_px: 0 }, &theme), now, dt: 0.0, presses: &[], touch: Default::default() };
         let mut out = Out::default();
         draw(&cx, &mut out);
-        Home::default().status(&cx, &mut out, Wall { hour: 9, minute: 41, left_s: 30.0 }, false);
+        Home::default().status(&cx, &mut out, Wall { hour: 9, minute: 41, day: mship_home::model::Day { weekday: 6, day: 2, month: 1 }, left_s: 30.0 }, false);
         let scene = Scene { size: cx.m.size, parallax: 0.0, tilt: Vec2::default(), items: out.items };
         for _ in 0..180 {
             now += 1.0 / 60.0;

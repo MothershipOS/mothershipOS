@@ -118,6 +118,8 @@ impl Phone {
             _ if self.radio_why.is_some() => self.radio_why.clone().unwrap_or_default(),
             _ if !on => "off".into(),
             (_, Some(s)) if w.state == "connected" => s.clone(),
+            // a hidden network may have no name
+            _ if w.state == "connected" => "connected".into(),
             _ => "not connected".into(),
         };
         if lent.is_none() && w.present {

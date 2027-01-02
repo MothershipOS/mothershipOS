@@ -77,6 +77,7 @@ pub struct Screen {
 pub struct Wall {
     pub hour: u8,
     pub minute: u8,
+    pub day: crate::model::Day,
     pub left_s: f64,
 }
 
@@ -90,6 +91,9 @@ pub struct Frame {
 enum Ask {
     /// a VM's start, stop, ...: a refused start is shown on its pill
     Vm { id: String, start: bool },
+    Sleep(String),
+    /// it woke, or was awake: now it is shown
+    Wake(String),
     Show,
     /// only an error is shown
     Quiet,
@@ -815,13 +819,22 @@ impl App {
                 self.vm_op(vm.clone(), Op::VmStop { vm }, Some(State::Stopping));
             }
             Act::Wake(vm) => self.vm_op(vm.clone(), Op::VmWake { vm, reason: Default::default() }, None),
-            Act::Sleep(vm) => self.vm_op(vm.clone(), Op::VmSleep { vm, by_guest: false, alarm_ms: None }, None),
+            Act::Sleep(vm) => {
+                self.feed.ask(&vm, State::Busy(crate::model::FALLS.into()));
+                self.dirty = true;
+                self.request(Op::VmSleep { vm: vm.clone(), by_guest: false, alarm_ms: None }, Ask::Sleep(vm));
+            }
             Act::Show(vm) => {
                 // while the screen changes hands; the VM's page says it too
                 if let Some(way) = way_back().filter(|_| !std::mem::replace(&mut self.told, true)) {
                     self.say(way.into(), false);
                 }
-                self.request(Op::VmShow { vm }, Ask::Show);
+                // mothershipd wakes only who is given the phone's own screen
+                if self.model.vm(&vm).is_some_and(|v| v.state == State::Asleep) {
+                    self.request(Op::VmWake { vm: vm.clone(), reason: Default::default() }, Ask::Wake(vm));
+                } else {
+                    self.request(Op::VmShow { vm }, Ask::Show);
+                }
             }
             Act::Edit(id) => {
                 if self.model.vm(&id).is_some() {
@@ -1045,6 +1058,12 @@ impl App {
                     self.request(Op::StoreStatus, Ask::Store);
                 }
             }
+            Ask::Sleep(id) => match r {
+                Ok(_) => self.feed.slept(&id),
+                Err(e) => self.answer(Ask::Vm { id, start: false }, Err(e), now),
+            },
+            // one that woke by itself meanwhile is "not asleep": shown all the same
+            Ask::Wake(vm) => self.request(Op::VmShow { vm }, Ask::Show),
             Ask::Show => match r {
                 Ok(v) => {
                     if let Some(m) = serde_json::from_value::<ShowResult>(v).ok().and_then(|s| s.message) {
@@ -1106,9 +1125,9 @@ impl App {
 
     fn learn(&mut self, now: f64) {
         if std::mem::take(&mut self.dirty) {
-            let seen = self.model.seen;
+            let (seen, day) = (self.model.seen, self.model.day);
             let (work, jobs) = (std::mem::take(&mut self.model.work), std::mem::take(&mut self.model.jobs));
-            self.model = Model { work, jobs, ..self.feed.model() };
+            self.model = Model { work, jobs, day, ..self.feed.model() };
             self.model.size = self.keep.size();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
@@ -1118,6 +1137,7 @@ impl App {
                     self.toast.take_if(|t| way_back().is_some_and(|w| t.says(w)));
                 } else {
                     self.request(Op::RegionStatus, Ask::Region);
+                    self.request(Op::StoreStatus, Ask::Store);
                     self.toast.take_if(|t| t.over(now));
                 }
             }
@@ -1127,6 +1147,7 @@ impl App {
     // ------------------------------------------------ a frame
     /// Take what the daemon has, move everything on to `now` (seconds, only forward), and say what to draw.
     pub fn frame(&mut self, screen: Screen, now: f64, wall: Wall) -> Frame {
+        self.model.day = wall.day;
         // a motion that begins now has not been going on since the last frame, which may be minutes ago: it is one frame old,
         // so that what a finger let go doesn't stop for a moment
         let dt = (now - self.last).clamp(0.0, if self.moving { 1.0 } else { FRAME_S }) as f32;

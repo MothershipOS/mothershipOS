@@ -302,7 +302,8 @@ fn wall() -> Wall {
     // localtime, not localtime_r: it looks whether the time zone was changed in the settings
     let tm = unsafe { libc::localtime(&t).as_ref().copied() };
     let (hour, minute, second) = tm.map_or((0, 0, 0), |t| (t.tm_hour, t.tm_min, t.tm_sec.min(59)));
-    Wall { hour: hour as u8, minute: minute as u8, left_s: 60.0 - second as f64 - d.subsec_nanos() as f64 / 1e9 }
+    let day = tm.map_or(Default::default(), |t| crate::model::Day { weekday: t.tm_wday as u8, day: t.tm_mday as u8, month: t.tm_mon as u8 + 1 });
+    Wall { hour: hour as u8, minute: minute as u8, day, left_s: 60.0 - second as f64 - d.subsec_nanos() as f64 / 1e9 }
 }
 
 #[cfg(test)]

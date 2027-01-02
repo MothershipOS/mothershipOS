@@ -38,6 +38,8 @@ pub struct Model {
     pub work: Vec<Work>,
     /// how many each line had since it was empty
     pub jobs: BTreeMap<&'static str, usize>,
+    /// today, as the backend's clock has it
+    pub day: Day,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
     /// how large the UI draws everything: its own choice, not mothershipd's
@@ -116,6 +118,28 @@ pub enum State {
     Busy(String),
     /// its last start or stop went wrong, and why; until it is started again
     Failed(String),
+}
+
+/// "Sleep" was touched, and it is still awake.
+pub const FALLS: &str = "falling asleep";
+
+/// Weekday (0: Sunday), day and month (1..12); all 0: unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Day {
+    pub weekday: u8,
+    pub day: u8,
+    pub month: u8,
+}
+
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        match (DAYS.get(self.weekday as usize), (self.month as usize).checked_sub(1).and_then(|m| MONTHS.get(m))) {
+            (Some(d), Some(m)) => write!(f, "{d}, {} {m}", self.day),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -209,7 +233,12 @@ impl Feed {
     /// True: the power key was held.
     pub fn topic(&mut self, t: Topic, v: Value) -> bool {
         match t {
-            Topic::Power => self.power = parse(v),
+            Topic::Power => {
+                self.power = parse(v);
+                // who was asked to sleep, and does
+                let asleep: Vec<String> = self.asked.keys().filter(|vm| self.suspended(vm)).cloned().collect();
+                self.asked.retain(|vm, s| *s != State::Asleep && !(*s == State::Busy(FALLS.into()) && asleep.contains(vm)));
+            }
             Topic::Handover => self.handover = parse(v),
             Topic::Handles => self.handles = parse(v),
             Topic::Host => self.host = parse(v).or(self.host.take()),
@@ -287,6 +316,21 @@ impl Feed {
         self.asked.insert(vm.into(), s);
     }
 
+    /// It sleeps, says the answer: so it is until the next news of who is awake, or that is here already.
+    pub fn slept(&mut self, vm: &str) {
+        let here = self.suspended(vm);
+        if let Some(s) = self.asked.get_mut(vm).filter(|s| **s == State::Busy(FALLS.into())) {
+            *s = State::Asleep;
+            if here {
+                self.asked.remove(vm);
+            }
+        }
+    }
+
+    fn suspended(&self, vm: &str) -> bool {
+        self.power.as_ref().and_then(|p| p.participants.get(vm)).is_some_and(|e| e.state == VoteState::Suspended)
+    }
+
     /// The request was refused. `start`: it was to start, and that is why it didn't.
     pub fn refused(&mut self, vm: &str, start: Option<&str>) {
         self.asked.remove(vm);
@@ -305,7 +349,7 @@ impl Feed {
         if let Some(s) = self.asked.get(&v.vm) {
             return s.clone();
         }
-        let asleep = self.power.as_ref().and_then(|p| p.participants.get(&v.vm)).is_some_and(|e| e.state == VoteState::Suspended);
+        let asleep = self.suspended(&v.vm);
         match (v.running, self.failed.get(&v.vm), v.last_stop.as_deref()) {
             (_, None, Some("failed")) => State::Failed("it didn't stop".into()),
             (true, ..) if asleep => State::Asleep,
@@ -375,6 +419,7 @@ impl Feed {
             work: vec![],
             jobs: BTreeMap::new(),
             // (without mothershipd what it said last is old; whether anything is drawn is the lease's and the panel's business)
+            day: Day::default(),
             seen: !self.connected || !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
             host: self.host.clone(),
             power: self.power.clone(),
@@ -513,6 +558,44 @@ mod tests {
         assert!(!f.topic(Topic::Keys, json!({"power_menu": 3})));
         assert!(!f.topic(Topic::Keys, json!({"power_menu": 3})));
         assert!(f.topic(Topic::Keys, json!({"power_menu": 4})));
+    }
+
+    #[test]
+    fn one_that_falls_asleep_says_so_until_it_sleeps() {
+        let power = |s: &str| asleep(if s == "suspended" { &["a"] } else { &[] });
+        let falls = State::Busy(FALLS.into());
+        let begin = || {
+            let mut f = Feed::default();
+            f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None)]}));
+            f.topic(Topic::Power, power("active"));
+            f.ask("a", State::Busy(FALLS.into()));
+            f
+        };
+        // other news of the phone in between change nothing; then the answer or the news that it sleeps, whichever is first
+        let mut f = begin();
+        f.topic(Topic::Power, power("active"));
+        assert_eq!(state(&f), falls);
+        f.slept("a");
+        assert_eq!(state(&f), State::Asleep);
+        f.topic(Topic::Power, power("suspended"));
+        assert_eq!(state(&f), State::Asleep);
+        f.topic(Topic::Power, power("active"));
+        assert_eq!(state(&f), State::Running);
+        let mut f = begin();
+        f.topic(Topic::Power, power("suspended"));
+        assert_eq!(state(&f), State::Asleep);
+        f.slept("a");
+        f.topic(Topic::Power, power("active"));
+        assert_eq!(state(&f), State::Running);
+        let mut f = begin();
+        f.refused("a", None);
+        assert_eq!(state(&f), State::Running);
+    }
+
+    #[test]
+    fn a_day_in_words() {
+        assert_eq!(Day { weekday: 6, day: 2, month: 1 }.to_string(), "Saturday, 2 January");
+        assert_eq!(Day::default().to_string(), "");
     }
 
     #[test]

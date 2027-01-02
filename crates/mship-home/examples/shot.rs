@@ -240,7 +240,7 @@ fn run(a: &Args, sim: Sim, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(
         hand.step(&mut app, now);
         // the clock's minute turns in the third second
         let s = 57.5 + now;
-        let wall = Wall { hour: 9, minute: 40 + (s / 60.0) as u8, left_s: 60.0 - s % 60.0 };
+        let wall = Wall { hour: 9, minute: 40 + (s / 60.0) as u8, day: mship_home::model::Day { weekday: 6, day: 2, month: 1 }, left_s: 60.0 - s % 60.0 };
         each(&app.frame(screen, now, wall).scene.unwrap_or_default(), now)?;
     }
     Ok(())

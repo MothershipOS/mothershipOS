@@ -21,9 +21,9 @@ use super::page::Page;
 use super::pages::check::Notice;
 use super::place::Place;
 use crate::input::{Input, Key};
-use crate::model::{self, State, Vm};
+use crate::model::{self, FALLS, State, Vm};
 
-const STEP: u64 = 512;
+const STEP: u64 = 256;
 /// the counters are asked this often (s)
 const EVERY: f64 = 2.0;
 /// how long the self check's notice grows (s)
@@ -160,6 +160,7 @@ fn state_color(v: &Vm, cx: &Cx) -> Color {
         _ if !v.intact => x.error,
         State::Failed(_) => x.error,
         State::Running if !v.troubles.is_empty() => x.warn,
+        State::Busy(b) if b == FALLS => x.normal,
         State::Busy(_) => x.warn,
         State::Off | State::Stopping => x.dim,
         State::Asleep => x.dim,
@@ -295,7 +296,7 @@ impl VmPage {
         let t = cx.theme;
         let id = || v.id.clone();
         let quiet = match &v.state {
-            _ if !v.intact => Some("Damaged: it can only be removed."),
+            _ if !v.intact && !v.running => Some("Damaged: it can only be removed."),
             State::Starting | State::Stopping | State::Busy(_) => Some("One moment…"),
             _ => None,
         };
@@ -308,6 +309,7 @@ impl VmPage {
             return 56.0;
         }
         let all: Vec<(&str, &str, Tone, Act)> = match v.state {
+            _ if !v.intact => vec![("stop", "Stop", Tone::Danger, Act::Stop(id()))],
             State::Asleep => vec![("wake", "Wake", Tone::Main, Act::Wake(id())), ("stop", "Stop", Tone::Danger, Act::Stop(id()))],
             _ if v.running => vec![
                 ("show", "Show", Tone::Main, Act::Show(id())),
@@ -336,6 +338,9 @@ impl VmPage {
     fn wrong(&self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
         let t = cx.theme;
         let mut all: Vec<(String, Color)> = vec![];
+        if !v.intact && v.running {
+            all.push(("Damaged: it runs, but it will not start again. It can only be stopped and removed.".into(), t.text.error));
+        }
         if let State::Failed(why) = &v.state {
             let why = match v.last_stop.as_deref() {
                 _ if why == model::NO_REASON => "It ended while it started, and didn't say why.",
@@ -543,7 +548,7 @@ impl Page for VmPage {
             self.limit = None;
         }
         // it was started from elsewhere: nothing to remove now
-        if !is_off(v) && v.intact {
+        if !is_off(v) && (v.intact || v.running) {
             self.asking = None;
         }
         if let Some(what) = self.asking {
@@ -569,7 +574,7 @@ impl Page for VmPage {
         y += 20.0;
         let r = |y: f32| rect(at.x, y, at.w, 0.0);
         if !v.intact {
-            y += self.remove_row(cx, out, r(y));
+            y += if v.running { row(cx, out, r(y), "remove", "Remove", "stop it first", t.text.dim, None) } else { self.remove_row(cx, out, r(y)) };
             return y + 4.0 - at.y;
         }
 
@@ -649,7 +654,7 @@ impl Page for VmPage {
                 fx.tells.push((Op::VmRepair { vm: vm() }, format!("{} is repaired", self.name(v))));
                 fx.say(format!("Repairing {}: this can take minutes…", self.name(v)));
             }
-            Act::Page("remove") if is_off(v) || !v.intact => {
+            Act::Page("remove") if is_off(v) || !(v.intact || v.running) => {
                 self.stop_editing(fx);
                 (self.asking, self.size, self.sizing) = (Some(Asks::Remove), None, true);
                 fx.ask(Op::VmSize { vm: vm() }, "size");
@@ -913,14 +918,14 @@ mod tests {
 
     #[test]
     fn memory_goes_in_steps_up_to_no_limit() {
-        assert_eq!((stepped(Some(4096), true, 7168), stepped(Some(4096), false, 7168)), (Some(4608), Some(3584)));
-        assert_eq!((stepped(Some(GUEST_MIN_MB), false, 7168), stepped(Some(6656), true, 7168)), (Some(GUEST_MIN_MB), None));
-        assert_eq!((stepped(None, false, 7168), stepped(None, true, 7168), stepped(Some(3000), true, 7168)), (Some(6656), None, Some(3072)));
+        assert_eq!((stepped(Some(4096), true, 7168), stepped(Some(4096), false, 7168)), (Some(4352), Some(3840)));
+        assert_eq!((stepped(Some(GUEST_MIN_MB), false, 7168), stepped(Some(6912), true, 7168)), (Some(GUEST_MIN_MB), None));
+        assert_eq!((stepped(None, false, 7168), stepped(None, true, 7168), stepped(Some(3000), true, 7168)), (Some(6912), None, Some(3072)));
         let mut r = Run::vm("3", "sailfish");
         r.tap(Act::Page("more"));
         r.tap(Act::Page("more"));
-        assert_eq!(r.app.model.vm("sailfish").unwrap().memory_mb, Some(5120));
-        assert!(r.says("5 GB"));
+        assert_eq!(r.app.model.vm("sailfish").unwrap().memory_mb, Some(4608));
+        assert!(r.says("4.5 GB"));
     }
 
     #[test]
@@ -947,6 +952,10 @@ mod tests {
         let mut r = Run::vm("3", "ubuntu");
         r.pass(3.0);
         assert!(!r.says("Needs attention"), "{:?}", r.texts());
+        // what is missing for installs is on the check's page and in the store, not on a VM's
+        let mut r = Run::vm("3", "pixelos");
+        r.pass(3.0);
+        assert!(r.says("Finding cameras") && !r.says("Python"), "{:?}", r.texts());
     }
 
     #[test]
@@ -966,6 +975,23 @@ mod tests {
             last = Some((y, s.at.h));
         }
         assert!(r.says("Needs attention") && most > 1.0, "it grew while the sheet was up");
+    }
+
+    #[test]
+    fn a_damaged_vm_that_runs_can_be_stopped_and_then_removed() {
+        let mut r = Run::vm("broken", "work");
+        assert!(r.says("Damaged: it runs") && r.says("stop it first") && !r.has(Act::Page("remove")), "{:?}", r.texts());
+        r.tap(Act::Stop("work".into()));
+        r.pass(0.3);
+        assert!(r.says("stopping"));
+        r.pass(6.0);
+        assert!(r.has(Act::Page("remove")) && !r.has(Act::Stop("work".into())), "{:?}", r.texts());
+        // and from its pill
+        let mut r = Run::new("broken");
+        r.tap(Act::AskStop("work".into()));
+        r.pass(1.0);
+        r.tap(Act::Stop("work".into()));
+        assert_eq!(r.asked_for(|o| matches!(o, Op::VmStop { .. })), 1);
     }
 
     #[test]

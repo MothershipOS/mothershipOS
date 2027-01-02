@@ -79,6 +79,10 @@ impl Page for Power {
         let mut y = at.y + 4.0;
         y += heading(cx, out, "power", "Phone", rect(at.x, y, at.w, 0.0)) + 6.0;
         let line = |cx: &Cx, out: &mut Out, who: &str, s: &str, y: f32| paragraph(cx, out, who, s, rect(at.x + 4.0, y, at.w - 8.0, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 5);
+        let day = cx.model.day.to_string();
+        if !day.is_empty() {
+            y += line(cx, out, "phone-day", &day, y) + 2.0;
+        }
         y += line(cx, out, "phone-battery", &battery(&cx.model.status), y) + 18.0;
         y += row(cx, out, rect(at.x, y, at.w, 0.0), "settings", "Settings", "Wi-Fi, display, battery, performance", t.text.bright, Some(Act::Go(Place::Phone))) + 8.0;
         y += row(cx, out, rect(at.x, y, at.w, 0.0), "terminal", "Terminal", "mothershipOS's own shell", t.text.bright, Some(Act::Go(Place::Terminal))) + 24.0;
@@ -156,6 +160,13 @@ mod tests {
             r.pass(1.0);
             assert!(r.app.sheet.is_none() && r.sent().iter().filter(|o| **o == wanted).count() == 1);
         }
+    }
+
+    #[test]
+    fn the_sheet_says_what_day_it_is() {
+        let mut r = Run::new("3");
+        r.power();
+        assert!(r.says("Saturday, 2 January") && r.says("Battery"), "{:?}", r.texts());
     }
 
     #[test]

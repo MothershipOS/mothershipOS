@@ -114,7 +114,7 @@ impl Run {
     }
 
     pub fn frame(&mut self) -> Frame {
-        let wall = Wall { hour: 12, minute: (self.now / 60.0) as u8 % 60, left_s: 60.0 - self.now % 60.0 };
+        let wall = Wall { hour: 12, minute: (self.now / 60.0) as u8 % 60, day: crate::model::Day { weekday: 6, day: 2, month: 1 }, left_s: 60.0 - self.now % 60.0 };
         let f = self.app.frame(self.screen, self.now, wall);
         if f.scene.is_some() {
             self.app.drew();
@@ -381,7 +381,7 @@ fn behind_a_vm_nothing_is_drawn() {
 fn the_first_picture_is_drawn_although_nobody_sees_it() {
     // as the backend asks: a scene that isn't drawn yet is still owed
     let mut app = App::new(Box::new(Sim::new("3")), Theme::default());
-    let wall = Wall { hour: 12, minute: 0, left_s: 60.0 };
+    let wall = Wall { hour: 12, minute: 0, day: crate::model::Day { weekday: 6, day: 2, month: 1 }, left_s: 60.0 };
     app.model.seen = false;
     app.feed.topic(Topic::Handover, serde_json::json!({"holders": {"display": "/x/pixelos"}, "assoc": {}}));
     app.learn(0.0);
@@ -1460,4 +1460,20 @@ fn work_that_waits_is_dropped_when_mothershipd_goes() {
     r.app.feed.connected(false);
     r.app.worked("demo", Err("mothershipd isn't running".into()), r.now);
     assert!(given(&r) == 1 && r.app.model.work.is_empty() && r.app.toast.is_some(), "{} {:?}", given(&r), r.app.model.work);
+}
+
+#[test]
+fn the_hardware_page_follows_what_is_changed_elsewhere() {
+    let mut r = Run::open(Place::Hardware);
+    let was = r.texts();
+    // not by this page
+    r.app.request(Op::HandoverAssign { item: "bluetooth".into(), owner: "pixelos".into() }, super::Ask::Quiet);
+    r.pass(1.5);
+    let now = r.texts();
+    assert!(r.app.toast.is_none() && was != now, "{now:?}");
+    // a VM that is gone is on no list of it
+    assert!(r.says("Sailfish OS"));
+    r.app.request(Op::VmRemove { vm: "sailfish".into() }, super::Ask::Quiet);
+    r.pass(6.0);
+    assert!(!r.says("Sailfish OS"), "{:?}", r.texts());
 }
