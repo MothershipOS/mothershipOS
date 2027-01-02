@@ -1523,6 +1523,26 @@ fn twice_beside(r: &mut Run, p: Vec2, gap: f64) {
 }
 
 #[test]
+fn the_second_of_two_taps_on_a_sheets_button_does_nothing_to_what_is_below() {
+    for gap in [0.06, 0.15, 0.25, 0.4] {
+        let mut r = Run::open(Place::Hardware);
+        r.act(Act::Show("ubuntu".into()));
+        r.pass(1.5);
+        let p = r.at(&Act::Page("no")).center();
+        r.pass(1.0);
+        r.app.input(Input::Down(p), r.now);
+        r.pass(0.03);
+        r.app.input(Input::Up(p), r.now);
+        assert!(!r.sheet(), "no is no");
+        // whatever lies there when the sheet is gone
+        r.pass(gap - 0.03);
+        assert!(r.app.early(r.now), "every {gap} s");
+        r.pass(1.0);
+        assert!(!r.app.early(r.now), "and then it is touched as ever");
+    }
+}
+
+#[test]
 fn the_second_of_two_taps_beside_a_sheet_does_nothing_to_what_is_below() {
     for gap in [0.06, 0.15, 0.25, 0.4] {
         // the store: nothing is installed

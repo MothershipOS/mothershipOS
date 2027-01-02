@@ -104,6 +104,7 @@ impl Vms {
                     name: shown,
                     manifest: conf.is_some(),
                     running: vm::running(&d),
+                    boots: vm::running(&d) && self.handover.rises(&d),
                     busy: busy.get(&name).cloned(),
                     last_stop: last_stop.get(&name).cloned(),
                     display_mode: c["display_mode"].as_str().map(String::from),
@@ -218,6 +219,7 @@ impl Vms {
             return fail(format!("{name}: {}", mship_core::programs::failed(&launcher, &e)));
         }
         println!("{name}: starting ({launcher})");
+        self.handover.begins(d);
         self.last_stop.lock().unwrap().remove(name);
         let me = self.clone();
         let (name, d) = (name.to_string(), d.to_path_buf());
@@ -326,16 +328,18 @@ impl Vms {
     /// Bring the VM to the front (a message when there is nothing to switch).
     pub fn show(&self, name: &str) -> Result<ShowResult> {
         let d = vm::vm_dir(name)?;
-        let conf = load_value(d.join("vm.json"));
-        let c = conf.clone().unwrap_or_default();
         // assigned the external display and not the panel (a VM's page › Hardware): it shows there, the panel stays
         let assoc = self.handover.assoc();
         let mine = |item: &str| assoc.get(item).is_some_and(|o| o == name);
-        if conf.is_some() && !mine("display") && mine("display-ext") {
+        if d.join("vm.json").exists() && !mine("display") && mine("display-ext") {
             let refused = self.handover.give_all(&d);
             let msg = if device::external_output().is_some() { "is on the external display" } else { "shows once a monitor is connected" };
             let more = not_given(&refused).map(|t| format!(". {t}")).unwrap_or_default();
             return Ok(ShowResult { message: Some(format!("{} {msg}{more}", shown_name(name))) });
+        }
+        if mine("display") && !self.handover.has_screen(&d) && (self.starts(name) || self.handover.rises(&d)) {
+            self.handover.wanted(&d);
+            return Ok(ShowResult { message: Some(format!("{} is still starting: it is shown with its first picture", shown_name(name))) });
         }
         let refused = self.handover.give_all(&d); // everything assigned to the VM (a VM's page › Hardware)
         let owner = match assoc.get("display").map(String::as_str) {
@@ -350,13 +354,14 @@ impl Vms {
     pub fn screen(&self, name: &str) -> Result<ShowResult> {
         let d = vm::vm_dir(name)?;
         self.handover.assign_screen(name)?;
-        let starts = self.busy.lock().unwrap().what(name).is_some_and(|w| w == "starting");
-        if vm::running(&d) && !starts {
+        if vm::running(&d) || self.starts(name) {
             return self.show(name);
         }
-        // its launcher asks for what is assigned to it when it draws
-        let when = if starts { "comes onto the screen when it is up" } else { "has the screen from its next start on" };
-        Ok(ShowResult { message: Some(format!("{} {when}", shown_name(name))) })
+        Ok(ShowResult { message: Some(format!("{} has the screen from its next start on", shown_name(name))) })
+    }
+
+    fn starts(&self, name: &str) -> bool {
+        self.busy.lock().unwrap().what(name).is_some_and(|w| w == "starting")
     }
 }
 

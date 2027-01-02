@@ -221,14 +221,14 @@ fn rest(cx: &Cx, out: &mut Out, at: Rect, groups: &[GroupInfo], leave: impl Fn(&
     let shared: Vec<&str> = l.handles.iter().map(|i| &i.handle).filter(|h| h.lend == Lend::EveryVm && h.present).map(|h| h.label.as_str()).collect();
     if !shared.is_empty() {
         y += heading(cx, out, Rect { y, ..at }, "Shared by all VMs");
-        y += para(cx, out, text(y), "shared", &format!("{}.", and(&shared)), t.normal, 6) + GAP;
+        y += para(cx, out, text(y), "shared", &format!("{}.", and(&shared)), t.bright, 6) + GAP;
     }
     let gone: Vec<&GroupInfo> = groups.iter().filter(|g| !g.present && !leave(&g.name)).collect();
     if !gone.is_empty() {
         y += heading(cx, out, Rect { y, ..at }, "Not there");
         for g in gone {
             let why = l.handles.iter().map(|i| &i.handle).filter(|h| h.group.as_deref() == Some(&g.name)).find_map(|h| h.why.as_deref());
-            y += para(cx, out, text(y), &format!("gone/{}", g.name), &format!("{}: {}.", short(g), why.unwrap_or("not there now").trim_end_matches('.')), t.normal, 3) + 4.0;
+            y += para(cx, out, text(y), &format!("gone/{}", g.name), &format!("{}: {}.", short(g), why.unwrap_or("not there now").trim_end_matches('.')), t.bright, 3) + 4.0;
         }
         y += GAP - 4.0;
     }

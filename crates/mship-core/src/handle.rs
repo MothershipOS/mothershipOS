@@ -430,6 +430,15 @@ pub fn can_lend<'a>(group: &GroupInfo, handles: impl Iterator<Item = &'a Handle>
     }
 }
 
+/// Has this VM a place for the phone's screen itself? [`can_lend`] is not enough: the power key is in the screen's group, and
+/// every VM takes keys. (A vm.json without slots is from before they were declared: nobody knows.)
+pub fn can_show<'a>(group: &GroupInfo, handles: impl Iterator<Item = &'a Handle>, conf: &Value) -> Result<(), String> {
+    if !conf["slots"].is_object() {
+        return Ok(());
+    }
+    can_lend(group, handles.filter(|h| h.contract == "mship.display"), conf).map(drop)
+}
+
 /// A device service's handle file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandleFile {

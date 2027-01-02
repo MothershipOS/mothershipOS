@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use mship_core::api::{HandoverState, When};
-use mship_core::handle::{DISPLAY_STATE, GroupState, Handle, INPUT_STATE, Lend, Progress, Report, Seen, can_lend};
+use mship_core::handle::{DISPLAY_STATE, GroupState, Handle, INPUT_STATE, Lend, Progress, Report, Seen, can_lend, can_show};
 use mship_host::util::{Result, fail, load_value};
 use mship_host::vm;
 
@@ -43,6 +43,8 @@ const WATCH: Duration = Duration::from_secs(2);
 const NO_DRIVER: Duration = Duration::from_secs(60);
 /// how often a service is asked whose guest lost its driver, while nobody looks: until it is back
 const SLOW: Duration = Duration::from_secs(30);
+/// a VM that hasn't drawn this long after its start is shown all the same: what is wrong may be seen then
+const FIRST_PICTURE: Duration = Duration::from_secs(90);
 
 fn base(d: &str) -> String {
     Path::new(d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -96,6 +98,8 @@ struct Inner {
     kept: BTreeMap<String, String>,
     /// the VMs (dirs) whose guest is up: groups that need its driver may go to them
     up: BTreeSet<String>,
+    /// when a VM (dir) was started. Not known after mothershipd's own restart: then it counts as up
+    began: BTreeMap<String, Instant>,
     /// what the service of a lent group said last
     reports: BTreeMap<String, Report>,
     published: BTreeMap<String, GroupState>,
@@ -155,6 +159,10 @@ pub struct Handover {
     env: Env,
 }
 
+fn rises(i: &Inner, d: &str) -> bool {
+    !i.up.contains(d) && i.began.get(d).is_some_and(|t| t.elapsed() < FIRST_PICTURE)
+}
+
 /// who holds a group now ("host" | VM dir)
 fn holder(i: &Inner, item: &str) -> String {
     i.st.get(item).cloned().unwrap_or_else(|| "host".into())
@@ -176,7 +184,7 @@ impl Handover {
         }
         let mut kept: BTreeMap<String, String> = load_value(env.recover.with_extension("kept")).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         kept.retain(|_, d| (env.running)(Path::new(d)));
-        let inner = Inner { st, kept, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), had: BTreeSet::new(), lost: BTreeMap::new(), away: BTreeMap::new(), up: BTreeSet::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
+        let inner = Inner { st, kept, resume: None, changed_at: None, refused: BTreeMap::new(), lent_at: BTreeMap::new(), had: BTreeSet::new(), lost: BTreeMap::new(), away: BTreeMap::new(), up: BTreeSet::new(), began: BTreeMap::new(), reports: BTreeMap::new(), published: BTreeMap::new() };
         Self { inner: Mutex::new(inner), looked: Default::default(), reg, publish: Box::new(publish), env }
     }
 
@@ -619,6 +627,22 @@ impl Handover {
         refused.into_iter().filter_map(|(g, why)| self.reg.group(&g).filter(|g| g.present).map(|g| (if g.name == "display" { g.name } else { g.label }, why))).collect()
     }
 
+    /// It was started just now.
+    pub fn begins(&self, d: &Path) {
+        self.inner.lock().unwrap().began.insert(self.dir(&base(&d.to_string_lossy())), Instant::now());
+    }
+
+    /// Its guest hasn't drawn yet: the screen would be black until it does.
+    pub fn rises(&self, d: &Path) -> bool {
+        rises(&self.inner.lock().unwrap(), &self.dir(&base(&d.to_string_lossy())))
+    }
+
+    /// It is to be shown with its first picture ([`When::Shown`]), also with what was taken from it by hand.
+    pub fn wanted(&self, d: &Path) {
+        let d = self.dir(&base(&d.to_string_lossy()));
+        self.inner.lock().unwrap().kept.retain(|_, o| *o != d);
+    }
+
     /// The VM has the phone's screen.
     pub fn has_screen(&self, d: &Path) -> bool {
         holder(&self.inner.lock().unwrap(), "display") == d.canonicalize().unwrap_or_else(|_| d.to_path_buf()).to_string_lossy()
@@ -626,6 +650,11 @@ impl Handover {
 
     /// The phone's screen with its touch, and the volume keys if the VM has a place for them: both or none.
     pub fn assign_screen(&self, vm: &str) -> Result<()> {
+        if let (Some(g), Some(conf)) = (self.reg.group("display"), load_value(self.env.vms.join(vm).join("vm.json")))
+            && let Err(why) = can_show(&g, self.reg.list().handles.iter().map(|i| &i.handle as &Handle), &conf)
+        {
+            return fail(format!("{} can't go to {vm}: {why}", g.label));
+        }
         let before = self.assoc().get("display").cloned().unwrap_or_else(|| "host".into());
         self.assign("display", vm)?;
         if self.may_lend("buttons", &self.env.vms.join(vm)).is_ok()
@@ -712,6 +741,7 @@ impl Handover {
         let mut i = self.inner.lock().unwrap();
         i.refused.retain(|_, (v, _)| *v != base(&d)); // its next start tries again
         i.up.remove(&d);
+        i.began.remove(&d);
         i.had.retain(|(_, v)| *v != d); // its next start is another one
         i.away.retain(|_, o| *o != d);
         let kept = i.kept.len();
@@ -741,9 +771,15 @@ impl Handover {
             let screen = self.reg.screen_groups();
             return self.take_locked(&mut i, &screen.iter().map(String::as_str).collect::<Vec<_>>());
         }
-        match vm::running_dirs().first() {
+        // who the screen is assigned to; only without one that runs, any
+        let owner = self.assoc().remove("display").filter(|o| o != "host").map(|o| self.dir(&o)).filter(|d| (self.env.running)(Path::new(d)));
+        if owner.as_ref().is_some_and(|d| rises(&i, d)) {
+            i.kept.retain(|_, d| Some(&*d) != owner.as_ref());
+            return i.st.clone(); // with its first picture
+        }
+        match owner.map(PathBuf::from).or_else(|| vm::running_dirs().into_iter().next()) {
             Some(d) => {
-                self.give_locked(&mut i, d, None);
+                self.give_locked(&mut i, &d, None);
                 i.st.clone()
             }
             None => {
@@ -797,6 +833,7 @@ impl Handover {
     pub fn tick(&self) {
         let mut i = self.inner.lock().unwrap();
         i.up.retain(|d| (self.env.running)(Path::new(d)));
+        i.began.retain(|_, t| t.elapsed() < FIRST_PICTURE);
         i.had.retain(|(_, d)| (self.env.running)(Path::new(d)));
         i.away.retain(|_, d| (self.env.running)(Path::new(d)));
         i.kept.retain(|_, d| (self.env.running)(Path::new(d)));
@@ -972,6 +1009,48 @@ mod lending_tests {
         // what is refused when it is shown is told
         services.lock().unwrap().insert("gnss".into(), "the receiver is gone".into());
         assert_eq!(h.give_all(&dir.join("vms/vm")), [("location".to_string(), "the receiver is gone".to_string())]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn home_held_again_shows_who_the_screen_is_assigned_to() {
+        let (h, _, _, dir) = starting("toggle");
+        for vm in ["a-first", "other"] {
+            std::fs::create_dir_all(dir.join("vms").join(vm)).unwrap();
+            std::fs::copy(dir.join("vms/vm/vm.json"), dir.join("vms").join(vm).join("vm.json")).unwrap();
+        }
+        let hold = || {
+            h.inner.lock().unwrap().changed_at = None;
+            h.toggle()["display"].clone()
+        };
+        h.assign_screen("other").unwrap();
+        assert!(hold().ends_with("/other"));
+        assert_eq!(hold(), "host");
+        assert!(hold().ends_with("/other"), "again, and not the first of the list");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_vm_that_hasnt_drawn_yet_gets_the_screen_with_its_first_picture() {
+        let (h, _, _, dir) = starting("rises");
+        let vm = dir.join("vms/vm");
+        assert!(!h.rises(&vm), "mothershipd was restarted: it may run for days");
+        h.begins(&vm);
+        assert!(h.rises(&vm));
+        h.toggle();
+        assert!(!h.has_screen(&vm), "no black screen");
+        // its launcher, as at every start
+        h.give_when(&vm, Some(When::Running));
+        assert!(h.rises(&vm) && !h.has_screen(&vm));
+        h.take_named(&[]);
+        h.wanted(&vm);
+        h.give_when(&vm, Some(When::Shown));
+        assert!(!h.rises(&vm) && h.has_screen(&vm));
+        // one that never draws isn't waited for
+        h.release(&vm);
+        h.begins(&vm);
+        h.inner.lock().unwrap().began.values_mut().for_each(|t| *t = t.checked_sub(FIRST_PICTURE).unwrap());
+        assert!(!h.rises(&vm));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

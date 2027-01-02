@@ -91,6 +91,8 @@ pub struct Vm {
     pub state: State,
     /// also true in a few states that don't say so: one that failed to stop, one that stops
     pub running: bool,
+    /// it runs and hasn't drawn yet: the screen goes to it with its first picture
+    pub boots: bool,
     /// how its last stop ended, until it starts again (as in `VmInfo`)
     pub last_stop: Option<String>,
     /// it has the phone's screen, or the external one
@@ -375,6 +377,7 @@ impl Feed {
                 package_name: v.package_name.clone().unwrap_or_else(|| v.name.clone()),
                 state: self.state(v),
                 running: v.running,
+                boots: v.boots,
                 last_stop: v.last_stop.clone(),
                 shown: v.running && (has("display", id) || has("display-ext", id)),
                 image: Some(crate::icons::vm(id, None, icon, Some(&std::path::Path::new(VMS).join(id)))),

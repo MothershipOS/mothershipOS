@@ -452,6 +452,9 @@ pub struct VmInfo {
     /// it has a vm.json
     pub manifest: bool,
     pub running: bool,
+    /// it runs, and its guest hasn't drawn its first picture yet: the phone's screen goes to it with that
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boots: bool,
     /// "starting" | "stopping" | "repairing" | "removing"
     pub busy: Option<String>,
     /// how the last `vm.stop` ended, until it starts again: "clean" (the guest shut down) | "unplugged" (it didn't,

@@ -1,7 +1,7 @@
 //! A VM is to be shown. One the phone's screen isn't assigned to would get nothing: whose the screen is is said, and whether it
 //! is to change hands is asked. Agreed to, mothershipd assigns the screen and the volume keys and shows it, all in one request.
 
-use mship_core::handle::can_lend;
+use mship_core::handle::{can_lend, can_show};
 use mship_liquid::geom::Rect;
 
 use super::cards::Question;
@@ -28,8 +28,9 @@ pub fn way(m: &Model, id: &str) -> Way {
     }
     let can = |g: &str| {
         let Some(l) = m.handles.as_ref().filter(|_| !v.conf.is_null()) else { return true };
+        let all = || l.handles.iter().map(|i| &i.handle);
         let group = l.groups.iter().find(|i| i.name == g);
-        group.is_some_and(|g| can_lend(g, l.handles.iter().map(|i| &i.handle), &v.conf).is_ok())
+        group.is_some_and(|i| can_lend(i, all(), &v.conf).is_ok() && (g != "display" || can_show(i, all(), &v.conf).is_ok()))
     };
     if !can("display") {
         return Way::No(format!("{} can't use the phone's screen", name(m, v)));
@@ -66,7 +67,7 @@ fn question(m: &Model, v: &Vm, owner: &str, keys: bool) -> Question {
         text += " The volume keys go with the screen.";
     }
     match v.state {
-        State::Starting => text += &format!(" {} is still starting: it is shown when it is up.", v.name),
+        _ if v.boots || v.state == State::Starting => text += &format!(" {} is still starting: it is shown with its first picture.", v.name),
         State::Asleep => text += &format!(" {} sleeps: it is woken.", v.name),
         _ => {}
     }
@@ -228,10 +229,35 @@ mod tests {
         assert!(told(&mut r, "still starting"), "{:?}", r.texts());
         r.tap(YES);
         r.pass(0.5);
-        assert!(told(&mut r, "when it is up") && assoc(&r)["display"] == "sailfish", "{:?}", r.texts());
+        assert!(told(&mut r, "with its first picture") && assoc(&r)["display"] == "sailfish", "{:?}", r.texts());
         assert!(!r.app.model.vm("sailfish").unwrap().shown);
-        r.pass(5.0);
+        r.pass(3.0);
         assert!(r.app.model.vm("sailfish").unwrap().shown);
+        // its process runs, its guest hasn't drawn: the same, also when the screen is its own
+        for own in [false, true] {
+            let mut r = Run::new("3");
+            r.act(Act::Start("sailfish".into()));
+            r.pass(4.3);
+            let v = r.app.model.vm("sailfish").unwrap();
+            assert!(v.boots && v.state == State::Running, "{v:?}");
+            if own {
+                r.app.request(Op::HandoverAssign { item: "display".into(), owner: "sailfish".into() }, crate::ui::Ask::Quiet);
+                r.pass(0.1);
+            }
+            r.act(show("sailfish"));
+            r.pass(0.1);
+            if !own {
+                assert!(told(&mut r, "still starting"), "{:?}", r.texts());
+                r.act(Act::Screen("sailfish".into()));
+                r.pass(0.1);
+            }
+            let v = r.app.model.vm("sailfish").unwrap();
+            assert!(v.boots && !v.shown, "no black screen: {v:?}");
+            assert!(told(&mut r, "with its first picture"), "{:?}", r.texts());
+            r.pass(1.5);
+            let v = r.app.model.vm("sailfish").unwrap();
+            assert!(v.shown && !v.boots, "{v:?}");
+        }
     }
 
     #[test]

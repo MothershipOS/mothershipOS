@@ -251,7 +251,7 @@ pub struct App {
     holds: Vec<Act>,
     /// when the last finger went up
     lifted: f64,
-    /// when a tap beside a sheet closed it
+    /// when a tap closed a sheet: beside it, or on a button of it
     beside: f64,
     touch: Touch,
     hits: Vec<Hit>,
@@ -721,6 +721,8 @@ impl App {
     fn close_sheet(&mut self) {
         if let Some(s) = self.sheet.as_mut().filter(|s| !s.closing) {
             s.close(self.theme.motion.sheet_down);
+            // the tap that closed it, on a button of it too
+            self.beside = self.beside.max(self.lifted);
             self.hush();
         }
     }
@@ -974,8 +976,8 @@ impl App {
             self.dirty = true;
             self.learn(now);
         }
-        if !self.feed.is_connected() {
-            // nobody is there to do the others either
+        // nobody is there to do the others either; and a refused country takes the time zone with it that was to follow
+        if !self.feed.is_connected() || r.is_err() && matches!(w.op, Op::RegionCountry { .. }) {
             self.model.work.retain(|w| w.line != line);
         }
         let cx = cx!(self, now, 0.0);

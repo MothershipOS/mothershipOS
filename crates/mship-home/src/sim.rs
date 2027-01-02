@@ -38,6 +38,8 @@ use crate::gauge::Gauges;
 
 const SLOW_S: f64 = 3.0;
 const START_S: f64 = 4.0;
+/// ... until its first picture
+const BOOT_S: f64 = 1.0;
 const STOP_S: f64 = 3.0;
 /// how long a VM "has the display" before the simulation takes it back, so that a PC window isn't stuck
 const SHOWN_S: f64 = 3.0;
@@ -61,8 +63,8 @@ enum Do {
     /// a start is over
     Started(String, Ticket),
     Stopped(String),
-    /// one that was to come onto the screen when it is up
-    Shown(String),
+    /// its first picture
+    Up(String),
     ScreenBack(String),
     Repaired(String, Ticket),
     Removed(String, Ticket),
@@ -86,6 +88,10 @@ struct Vm {
     package: String,
     running: bool,
     asleep: bool,
+    /// it hasn't drawn yet
+    boots: bool,
+    /// it is to be shown when it does
+    wanted: bool,
     busy: Option<&'static str>,
     last_stop: Option<&'static str>,
     memory_mb: Option<u64>,
@@ -103,6 +109,8 @@ impl Vm {
             package: name.into(),
             running: false,
             asleep: false,
+            boots: false,
+            wanted: false,
             busy: None,
             last_stop: None,
             memory_mb: Some(4096),
@@ -303,8 +311,9 @@ impl Sim {
                 if id == "lab" {
                     self.answer(ticket, Err(LAB_WHY.into()));
                 } else {
-                    v.running = true;
+                    (v.running, v.boots) = (true, true);
                     self.lend_running(&id);
+                    self.plan(t + BOOT_S, Do::Up(id));
                 }
             }
             Do::Stopped(id) => {
@@ -313,7 +322,15 @@ impl Sim {
                 }
                 self.release(&id);
             }
-            Do::Shown(id) => drop(self.show(&id)),
+            Do::Up(id) => {
+                let wanted = self.vm(&id).is_ok_and(|v| {
+                    v.boots = false;
+                    std::mem::take(&mut v.wanted) && v.running
+                });
+                if wanted {
+                    self.show(&id);
+                }
+            }
             Do::ScreenBack(id) => {
                 if self.hardware.holder("display") == Some(id.as_str()) {
                     self.screen_off();
@@ -503,6 +520,7 @@ impl Sim {
             package_name: v.name.is_some().then(|| v.package.clone()),
             manifest: v.intact,
             running: v.running,
+            boots: v.running && v.boots,
             busy: v.busy.map(String::from),
             last_stop: v.last_stop.map(String::from),
             display_mode: None,

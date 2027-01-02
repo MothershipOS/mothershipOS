@@ -256,6 +256,9 @@ impl Page for Region {
             return false;
         }
         let r = read::<RegionStatus>(r.clone());
+        if key == "country" && r.is_err() {
+            self.zone = None;
+        }
         let (what, asked, name) = match key {
             "country" => (What::Country, self.country.take(), "country"),
             _ => (What::Zone, self.zone.take(), "time zone"),
@@ -642,6 +645,7 @@ mod tests {
     use mship_liquid::scene::Next;
 
     use super::*;
+    use crate::model::Work;
     use crate::ui::tests::{Run, SHORT, targets};
 
     fn pick(key: &str) -> Act {
@@ -777,6 +781,26 @@ mod tests {
         r.tap(Act::Page("clock24"));
         r.pass(1.0);
         assert!(r.says("Couldn't change the clock. Read-only file system.") && !r.says("os error") && r.says("12:00") && !r.says("12:00 pm"), "{:?}", r.texts());
+    }
+
+    #[test]
+    fn a_refused_country_leaves_the_time_zone_alone_also_when_the_page_is_gone() {
+        for leave in [false, true] {
+            let mut r = Run::open(Place::Region);
+            // one the phone doesn't know, with a zone of its own to come with it
+            r.app.hand_over(Work { line: LINE_OF_WORK, key: "country".into(), op: Op::RegionCountry { code: "XX".into() } });
+            r.app.hand_over(Work { line: LINE_OF_WORK, key: "zone".into(), op: Op::RegionTimezone { tz: "Asia/Tokyo".into() } });
+            if leave {
+                r.key(Key::Back);
+            }
+            r.pass(2.0);
+            assert!(!r.sent().iter().any(|o| matches!(o, Op::RegionTimezone { .. })) && r.app.model.work.is_empty(), "{:?}", r.sent());
+            assert!(r.says("nknown country"), "{:?}", r.texts());
+            r.pass(0.1);
+            r.app.hand_over(Work { line: LINE_OF_WORK, key: "zone".into(), op: Op::RegionTimezone { tz: "Asia/Tokyo".into() } });
+            r.pass(1.0);
+            assert_eq!(r.asked_for(|o| matches!(o, Op::RegionTimezone { .. })), 1, "the line goes on");
+        }
     }
 
     #[test]

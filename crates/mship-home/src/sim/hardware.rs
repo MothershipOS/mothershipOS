@@ -9,7 +9,7 @@ use mship_core::handle::{Direction, GroupState, Handle, Lend, Progress, Report, 
 use mship_core::vmdata::VMS;
 use serde_json::{Value, json};
 
-use super::{Do, SHOWN_S, START_S, Sim, to};
+use super::{Do, SHOWN_S, Sim, to};
 
 /// s until a group lent just now has got as far as it gets
 const SETTLE_S: f64 = 2.0;
@@ -256,6 +256,12 @@ impl Sim {
     /// when it isn't on the phone's screen, as mothershipd says it.
     pub(super) fn show(&mut self, vm: &str) -> Option<String> {
         let (items, name) = (self.assigned(vm), self.name_of(vm));
+        if items.iter().any(|g| g == "display")
+            && let Some(v) = self.vms.iter_mut().find(|v| v.id == vm && (v.boots || v.busy == Some("starting")))
+        {
+            v.wanted = true;
+            return Some(format!("{name} is still starting: it is shown with its first picture"));
+        }
         if items.iter().any(|g| g == "display") {
             self.screen_off();
             self.later.retain(|(_, d)| !matches!(d, Do::ScreenBack(_)));
@@ -286,11 +292,7 @@ impl Sim {
         }
         let (name, v) = (self.name_of(vm), self.vms.iter().find(|v| v.id == vm));
         match v.map(|v| (v.running, v.busy)) {
-            Some((_, Some("starting"))) => {
-                self.plan(self.now + START_S, Do::Shown(vm.into()));
-                Ok(Some(format!("{name} comes onto the screen when it is up")))
-            }
-            Some((true, _)) => Ok(self.show(vm)),
+            Some((true, _) | (_, Some("starting"))) => Ok(self.show(vm)),
             _ => Ok(Some(format!("{name} has the screen from its next start on"))),
         }
     }
