@@ -158,18 +158,27 @@ fn a_flood_leaves_time_for_the_screen_and_no_memory_behind() {
     // 100 MB, MSHIP_FLOOD=1 cargo test a_flood -- --nocapture: 14 s without optimizing
     let much = std::env::var_os("MSHIP_FLOOD").is_some();
     let h = sh(if much { "yes 'a line of a flood, like any other' | head -c 100000000; echo; echo done; sleep 9" } else { "yes 'a line of a flood, like any other' | head -c 8000000; echo; echo done; sleep 9" });
-    let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+    // what this thread computes: a busy machine takes the CPU away in between, and that isn't the terminal's time
+    let computed = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    let (start, mut slowest, mut longest) = (Instant::now(), Duration::ZERO, Duration::ZERO);
     while !text(&h).ends_with("done") {
         assert!(start.elapsed().as_secs() < 100, "{}", text(&h));
         let mut p = h.poll();
         unsafe { libc::poll(p.as_mut_ptr(), 2, 1000) };
-        let t = Instant::now();
+        let (t, c) = (Instant::now(), computed());
         h.ready();
-        slowest = slowest.max(t.elapsed());
+        slowest = slowest.max(computed() - c);
+        longest = longest.max(t.elapsed());
     }
-    println!("in {:.1} s, the longest turn {slowest:?}, {} MB more", start.elapsed().as_secs_f32(), memory().saturating_sub(before));
-    // a turn is 4 ms; a busy machine may take the CPU away in between
+    println!("in {:.1} s, the longest turn {slowest:?} of computing, {longest:?} in all, {} MB more", start.elapsed().as_secs_f32(), memory().saturating_sub(before));
+    // a turn is 4 ms
     assert!(slowest < Duration::from_millis(60), "{slowest:?}");
+    // and waits for nothing
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
     // 10000 lines of 40 cells are 10 MB; other tests run beside this one
     assert!(memory() < before + 150, "{} MB, {before} MB before", memory());
     h.scroll(f32::MAX);
