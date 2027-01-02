@@ -11,6 +11,8 @@ SBIN = "mothershipd mship-screen mship-system mship-audio mship-battery mship-bt
         mship-net mship-sensors mship-usb mship-wifi-bridge"
 BIN = "mship mship-shell mship-home mship-launch mship-presenter mship-inputd"
 CARGO_BUILD_FLAGS += "${@' '.join('--bin ' + b for b in (d.getVar('SBIN') + ' ' + d.getVar('BIN')).split())}"
+# mship-home's default feature is a window on a PC's desktop (no other crate has one)
+CARGO_BUILD_FLAGS += "--no-default-features"
 
 # the session's user, the VMs' too; kvm: /dev/kvm and /dev/vhost-vsock
 USERADD_PACKAGES = "${PN}"
