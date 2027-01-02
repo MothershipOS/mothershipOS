@@ -99,18 +99,18 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Bluetooth
 
-- [ ] Switch "Bluetooth" | `bt.power on=<bool>` → BtStatus; shows `powered="yes"` | settings.rs:720,739 | turning it on does not scan
-- [ ] "Visible to other devices": `lets phones and computers find and pair with this device` | `bt.discoverable on=<bool>` (also pairable); shows `discoverable="yes"` | settings.rs:721,746 | disabled while off
-- [ ] "This device": `alias · address` | `bt.status` `alias, address` | settings.rs:639 |
-- [ ] No controller: `lent to <VM>` or `no Bluetooth controller`, everything disabled | `present=false`; `handover.holders.bluetooth` = VM folder | settings.rs:621 | BUG: the Scan button stays live
-- [ ] "My devices": name (alias, else name, else MAC), `connected` / `not connected` | `paired[]`, `connected="yes"` | settings.rs:641 | none: `No paired devices` / `pair one from the list below`; section disabled while off
-- [ ] Connect | `bt.connect mac=<mac>` | settings.rs:650 | toast `Connecting…`; error is a raw `org.bluez…` code
-- [ ] Disconnect | `bt.disconnect mac` | settings.rs:648 |
-- [ ] Forget | `bt.remove mac` | settings.rs:656 | no question asked
-- [ ] "Available devices": scan on opening (if powered) and by the Scan button | `bt.scan` → `[{mac,name,named,rssi}]` | settings.rs:664,754 | `Scanning (10 s)…`; named first then strongest (mothershipd); error is a toast
-- [ ] Per found device: name or `Unnamed device`, `MAC · N dBm` | `named, rssi?` | settings.rs:676 | none: `Nothing found` / `put the other device in pairing mode and scan again`
-- [ ] Tap one: `Pair with X?` `The other device must be in pairing mode.` Cancel / Pair | `bt.pair mac` (pairs, trusts, connects) | settings.rs:689 | toasts `Pairing with X…`, `Paired with X` (then rescan), `X: <error or "pairing failed">`; no passkey entry
-- [ ] Status live | `bt.status` every 4 s, errors silent | settings.rs:760 | BUG: paired rows are rebuilt each time, a tap can be lost
+- [x] Switch "Bluetooth" | `bt.power on=<bool>` → BtStatus; shows `powered="yes"` | settings.rs:720,739 | turning it on does not scan; new: ui/pages/bluetooth.rs, switched on, it also searches
+- [x] "Visible to other devices": `lets phones and computers find and pair with this device` | `bt.discoverable on=<bool>` (also pairable); shows `discoverable="yes"` | settings.rs:721,746 | disabled while off; new: ui/pages/bluetooth.rs
+- [x] "This device": `alias · address` | `bt.status` `alias, address` | settings.rs:639 | new: ui/pages/bluetooth.rs
+- [x] No controller: `lent to <VM>` or `no Bluetooth controller`, everything disabled | `present=false`; `handover.holders.bluetooth` = VM folder | settings.rs:621 | BUG: the Scan button stays live; new: ui/pages/bluetooth.rs, nothing else is offered, no search button
+- [x] "My devices": name (alias, else name, else MAC), `connected` / `not connected` | `paired[]`, `connected="yes"` | settings.rs:641 | none: `No paired devices` / `pair one from the list below`; section disabled while off; new: ui/pages/bluetooth.rs
+- [x] Connect | `bt.connect mac=<mac>` | settings.rs:650 | toast `Connecting…`; error is a raw `org.bluez…` code; new: ui/pages/bluetooth.rs, a tap on the row; the reason in words below it
+- [x] Disconnect | `bt.disconnect mac` | settings.rs:648 | new: ui/pages/bluetooth.rs, a tap on the row
+- [x] Forget | `bt.remove mac` | settings.rs:656 | no question asked; new: ui/pages/bluetooth.rs, asks first
+- [x] "Available devices": scan on opening (if powered) and by the Scan button | `bt.scan` → `[{mac,name,named,rssi}]` | settings.rs:664,754 | `Scanning (10 s)…`; named first then strongest (mothershipd); error is a toast; new: ui/pages/bluetooth.rs
+- [x] Per found device: name or `Unnamed device`, `MAC · N dBm` | `named, rssi?` | settings.rs:676 | none: `Nothing found` / `put the other device in pairing mode and scan again`; new: ui/pages/bluetooth.rs, `MAC, strong / good / weak` instead of dBm; unnamed last
+- [x] Tap one: `Pair with X?` `The other device must be in pairing mode.` Cancel / Pair | `bt.pair mac` (pairs, trusts, connects) | settings.rs:689 | toasts `Pairing with X…`, `Paired with X` (then rescan), `X: <error or "pairing failed">`; no passkey entry; new: ui/pages/bluetooth.rs, a sheet; a failed pairing says why in words
+- [x] Status live | `bt.status` every 4 s, errors silent | settings.rs:760 | BUG: paired rows are rebuilt each time, a tap can be lost; new: ui/pages/bluetooth.rs, rows keep their places; a new search result waits while a row is held
 
 ## SSH
 
@@ -155,28 +155,28 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Region & time
 
-- [ ] Says: the country sets the Wi-Fi regulatory domain (channels and transmit power) | - | settings.rs:946 |
-- [ ] Country or region: its name, tap to pick | `region.status` `country` (`00` = world) named from `region.countries` | settings.rs:916,937 | the code until the list is there
-- [ ] Wi-Fi regulatory domain in force | `wifi_regdom` (none: `unknown`) | settings.rs:921 |
-- [ ] Time zone, tap to pick; `_` shown as a space | `timezone` | settings.rs:918,939 |
-- [ ] 24-hour clock switch (also sets Home's clock) | `region.clock24 on=<bool>` → RegionStatus | settings.rs:940,993 |
-- [ ] Current time `YYYY-MM-DD HH:MM:SS TZ` | `time` | settings.rs:922 | BUG: seconds shown but moved every 4 s
-- [ ] Live | `region.countries` once, then `region.status`, then every 4 s | settings.rs:999,1008 | poll errors silent
+- [x] Says: the country sets the Wi-Fi regulatory domain (channels and transmit power) | - | settings.rs:946 | new: ui/pages/region.rs
+- [x] Country or region: its name, tap to pick | `region.status` `country` (`00` = world) named from `region.countries` | settings.rs:916,937 | the code until the list is there; new: ui/pages/region.rs
+- [x] Wi-Fi regulatory domain in force | `wifi_regdom` (none: `unknown`) | settings.rs:921 | new: ui/pages/region.rs
+- [x] Time zone, tap to pick; `_` shown as a space | `timezone` | settings.rs:918,939 | new: ui/pages/region.rs
+- [x] 24-hour clock switch (also sets Home's clock) | `region.clock24 on=<bool>` → RegionStatus | settings.rs:940,993 | new: ui/pages/region.rs
+- [x] Current time `YYYY-MM-DD HH:MM:SS TZ` | `time` | settings.rs:922 | BUG: seconds shown but moved every 4 s; new: ui/pages/region.rs, hours and minutes only, and the date in words
+- [x] Live | `region.countries` once, then `region.status`, then every 4 s | settings.rs:999,1008 | poll errors silent; new: ui/pages/region.rs
 
 ## Countries (picker)
 
-- [ ] Full page "Country or region": `World (most restrictive)` first, then `Name (CC)` by name | `region.countries` → `[{code,name,zones}]`; `00` added by the UI | settings.rs:955,1000 | empty until the answer is there
-- [ ] Field "Search": filters as typed, case-insensitive, anywhere in the label (code too) | - | settings.rs:82,101 | no "nothing found" text
-- [ ] Tick on the current one | `country` | settings.rs:89 |
-- [ ] Tap: page closes, country set | `region.country code=<CC or "00">` | settings.rs:961 | toast `Region: <name>`; unknown: `unknown country X`
-- [ ] A new country also sets its first time zone unless the present one is among its zones | `region.timezone tz=<zones[0]>` | settings.rs:964 | world has none: zone stays
-- [ ] A page, not a drop-down (the keyboard would dismiss a popover); not focused on opening | - | settings.rs:79 |
+- [x] Full page "Country or region": `World (most restrictive)` first, then `Name (CC)` by name | `region.countries` → `[{code,name,zones}]`; `00` added by the UI | settings.rs:955,1000 | empty until the answer is there; new: ui/pages/region.rs, titled `Country`
+- [x] Field "Search": filters as typed, case-insensitive, anywhere in the label (code too) | - | settings.rs:82,101 | no "nothing found" text; new: ui/pages/region.rs, also without accents; `Nothing found.`
+- [x] Tick on the current one | `country` | settings.rs:89 | new: ui/pages/region.rs
+- [x] Tap: page closes, country set | `region.country code=<CC or "00">` | settings.rs:961 | toast `Region: <name>`; unknown: `unknown country X`; new: ui/pages/region.rs, no toast: the Region page shows it
+- [x] A new country also sets its first time zone unless the present one is among its zones | `region.timezone tz=<zones[0]>` | settings.rs:964 | world has none: zone stays; new: ui/pages/region.rs
+- [x] A page, not a drop-down (the keyboard would dismiss a popover); not focused on opening | - | settings.rs:79 | new: ui/pages/region.rs
 
 ## Time zones (picker)
 
-- [ ] Full page "Time zone": the country's zones first, then `Etc/UTC`, then every zone sorted | zones of `region.countries` | settings.rs:976 | the country's appear twice (and are ticked twice)
-- [ ] Search, `_` as space; tick on the current one | - | settings.rs:82,986 |
-- [ ] Tap: page closes, zone set | `region.timezone tz="Area/City"` | settings.rs:987 | `unknown time zone X` is a toast
+- [x] Full page "Time zone": the country's zones first, then `Etc/UTC`, then every zone sorted | zones of `region.countries` | settings.rs:976 | the country's appear twice (and are ticked twice); new: ui/pages/region.rs, `In <country>`, then `Everywhere else` with `Etc/UTC`; none twice
+- [x] Search, `_` as space; tick on the current one | - | settings.rs:82,986 | new: ui/pages/region.rs
+- [x] Tap: page closes, zone set | `region.timezone tz="Area/City"` | settings.rs:987 | `unknown time zone X` is a toast; new: ui/pages/region.rs, a refusal is said on the Region page
 
 ## Hardware overview (on the Phone page)
 
