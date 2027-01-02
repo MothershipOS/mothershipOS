@@ -13,6 +13,7 @@ use mship_core::client::Client;
 use mship_core::handle::Lend;
 use serde_json::{Value, json};
 
+use crate::classes::display::eye::{OWNER, PRESENTER};
 use crate::guest::{self, Addr};
 use crate::{Ctx, Outcome, TestVm};
 
@@ -89,7 +90,7 @@ impl Phone {
 
     pub fn op(&self, op: Op) -> Result<Value, String> {
         let mut c = Client::connect_to(&self.paths.at(mship_core::api::SOCKET).to_string_lossy()).map_err(|e| e.to_string())?;
-        // a display handover waits for sway, a service for its hardware
+        // a display handover waits for mship-screen, a service for its hardware
         let _ = c.set_timeout(Some(Duration::from_secs(45)));
         c.call(op).map_err(|e| e.to_string())
     }
@@ -348,9 +349,18 @@ impl Ctx for Phone {
         }
         if group == "display" {
             let on = self.op(Op::ScreenStatus)? == json!(true);
-            match self.scanout() {
-                Some(by) if by.iter().any(|b| b.starts_with("mship-presenter")) => return Err(format!("the panel still shows the VM's picture (drawn by {})", by.join(", "))),
+            // the home screen draws its first picture a moment after the display is its again
+            let mut by = self.scanout();
+            if on {
+                wait(Duration::from_secs(2), || {
+                    by = self.scanout();
+                    (!by.as_ref().is_some_and(|b| b.iter().all(|b| b == OWNER))).then_some(())
+                });
+            }
+            match by {
+                Some(by) if by.iter().any(|b| b == PRESENTER) => return Err(format!("the panel still shows the VM's picture (drawn by {})", by.join(", "))),
                 Some(by) if by.is_empty() && on => return Err("the screen is on and the panel shows nothing".into()),
+                Some(by) if on && by.iter().all(|b| b == OWNER) => return Err("the screen is on and the panel shows mship-screen's picture, not the home screen's".into()),
                 Some(by) if on => said.push(format!("the panel shows {}", by.join(", "))),
                 _ => {}
             }

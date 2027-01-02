@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::{Case, Ctx, Level, Outcome};
-use eye::{Drawn, Eye, PRESENTER, Panel, Scan, compare};
+use eye::{Drawn, Eye, OWNER, PRESENTER, Panel, Scan, compare};
 
 /// Ok: the evidence. Err: any other outcome.
 pub type Verdict = Result<String, Outcome>;
 
 const GROUP: &str = "display";
-/// The lease's handshake (sway gives its CRTC up, the presenter takes it): the contract's "within one refresh of
+/// The lease's handshake (mship-screen takes the home screen's lease back and lends the presenter one): the contract's "within one refresh of
 /// attach" counts from there, and this side can only see the whole.
 const HANDSHAKE: Duration = Duration::from_millis(500);
 
@@ -218,7 +218,7 @@ fn lent_now(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
         let s = e.scan().map_err(|x| fail(x, "run as root"))?;
         let ok = match &s {
             None => false,
-            Some(s) => (s.by == PRESENTER) == (who != "host"),
+            Some(s) => (s.by == PRESENTER) == (who != "host") && s.by != OWNER,
         };
         if ok {
             let s = s.unwrap();
@@ -507,19 +507,21 @@ fn newest_on_attach(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     Ok(format!("the newest of two frames drawn before was the first on the panel, {} ms after the handle said lent", took.as_millis()))
 }
 
-/// The presenter's picture is gone from the panel, and the host's is there.
+const HOST_AGAIN: &str = "journalctl -u mship-screen -u mship-home; mship-presenter's release (display.log `lease finished`); mothershipd/src/handover.rs";
+
+/// The presenter's picture is gone from the panel, and the home screen's is there.
 fn host_again(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     let mut by = String::new();
     for _ in 0..10 {
         match e.scan() {
-            Ok(Some(s)) if s.by != PRESENTER => return c.host_default(GROUP).map(|t| format!("{} drives the panel again; {t}", s.by)).map_err(|x| fail(x, "mothershipd/src/handover.rs, sway-mship's lease end")),
+            Ok(Some(s)) if s.by != PRESENTER && s.by != OWNER => return c.host_default(GROUP).map(|t| format!("{} drives the panel again; {t}", s.by)).map_err(|x| fail(x, HOST_AGAIN)),
             Ok(Some(s)) => by = format!("the panel still scans out {}'s picture", s.by),
             Ok(None) => by = "the panel is off".into(),
             Err(x) => by = x,
         }
         e.sleep(Duration::from_millis(50));
     }
-    Err(fail(format!("half a second after the display went back to the host {by}"), "sway-mship's lease end; mship-presenter's release (display.log `lease finished`)"))
+    Err(fail(format!("half a second after the display went back to the host {by}"), HOST_AGAIN))
 }
 
 fn back_to_host(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
@@ -556,7 +558,7 @@ fn daemon_restart(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
     let d = show(c, path, token(), Value::Null)?;
     shown(c, e, &d, None)?;
     e.restart_mothershipd().map_err(|x| fail(x, "journalctl -u mothershipd"))?;
-    // the session's screen comes back as sway notices that the lease's holder is gone
+    // the home screen comes back once mship-screen notices that the lease's holder is gone
     let mut host = host_again(c, e);
     for _ in 0..10 {
         if host.is_ok() {
@@ -624,7 +626,7 @@ pub mod tests {
     pub enum Fault {
         #[default]
         None,
-        /// lent, and sway keeps the panel (2026-12: no display_mode)
+        /// lent, and the home screen keeps the panel (2026-12: no display_mode)
         NoLease,
         /// the host reads rows of another length
         Skew,
@@ -634,6 +636,8 @@ pub mod tests {
         Stale,
         /// the VM's picture stays when the display goes back
         Stuck,
+        /// the home screen doesn't draw when the display goes back: mship-screen's black stays
+        NoHome,
         /// a power OFF is not followed
         NeverOff,
         /// an OFF from before attach is forgotten
@@ -796,7 +800,7 @@ pub mod tests {
                     s.src = [0, 0, d.w, d.h];
                     s.dst = [(W - d.w) / 2, (H - d.h) / 2, d.w, d.h];
                 }
-                _ => s.by = "sway-mship".into(),
+                _ => s.by = if w.fault == Fault::NoHome && !w.pictures.is_empty() { OWNER } else { "mship-home" }.into(),
             }
             Ok(Some(s))
         }
@@ -850,7 +854,7 @@ pub mod tests {
 
     #[test]
     fn each_fault_is_seen() {
-        let all: [(Fault, Test, &str); 16] = [
+        let all: [(Fault, Test, &str); 18] = [
             (Fault::NoLease, lent_means_shown, "no lease"),
             (Fault::NoLease, newest_on_attach, "no lease"),
             (Fault::DisplayMode, lent_means_shown, "sets display_mode"),
@@ -864,6 +868,8 @@ pub mod tests {
             (Fault::Stuck, daemon_restart, "still scans out"),
             (Fault::Stuck, back_to_host, "still scans out"),
             (Fault::Stuck, vm_killed, "still scans out"),
+            (Fault::NoHome, back_to_host, "mship-screen's picture"),
+            (Fault::NoHome, vm_killed, "mship-screen's picture"),
             (Fault::BadFetch, same_crc, "two checksums"),
             (Fault::CapsLie, caps_match_panel, "the handle says 224x432"),
             (Fault::CapsLie, mode_stays, "before it is lent"),
@@ -875,7 +881,7 @@ pub mod tests {
         // a VM that holds the display and isn't on it, whichever it is
         let f = Fake::new(Fault::NoLease);
         f.0.lock().unwrap().lent = true;
-        assert!(failed(&f.run(lent_now), "sway-mship"));
+        assert!(failed(&f.run(lent_now), "mship-home"));
     }
 
     #[test]

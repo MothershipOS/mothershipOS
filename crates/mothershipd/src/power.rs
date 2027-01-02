@@ -934,7 +934,7 @@ impl Power {
         ok
     }
 
-    /// While a VM sleeps with its USB devices on the host: grab their input devices (sway does not see the wake-up
+    /// While a VM sleeps with its USB devices on the host: grab their input devices (the home screen does not see the wake-up
     /// keystroke) and wake the VMs on the first key, button or motion.
     fn wake_loop(self: Arc<Self>) {
         let mut fds: BTreeMap<String, i32> = BTreeMap::new();

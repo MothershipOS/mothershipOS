@@ -10,6 +10,8 @@ use super::pattern;
 
 /// The presenter's name in the kernel's list of framebuffers (`allocated by = `, 15 characters).
 pub const PRESENTER: &str = "mship-presenter";
+/// mship-screen's, which puts black (or its note) on a display between two who draw on it: not the home screen's picture.
+pub const OWNER: &str = "mship-screen";
 
 /// One picture being scanned out.
 #[derive(Debug, Clone, PartialEq)]
@@ -415,8 +417,8 @@ pub mod tests {
 
     #[test]
     fn who_made_it() {
-        let s = "plane[59]: plane-0\n\tcrtc=crtc-0\n\tfb=127\n\t\tallocated by = sway-mship\n\t\trefcount=2\nplane[65]: plane-1\n\tcrtc=(null)\n\tfb=12\n\t\tallocated by = mship-presenter\n";
-        assert_eq!((maker(s, 127).as_deref(), maker(s, 12).as_deref(), maker(s, 1)), (Some("sway-mship"), Some("mship-presenter"), None));
+        let s = "plane[59]: plane-0\n\tcrtc=crtc-0\n\tfb=127\n\t\tallocated by = mship-home\n\t\trefcount=2\nplane[65]: plane-1\n\tcrtc=(null)\n\tfb=12\n\t\tallocated by = mship-presenter\n";
+        assert_eq!((maker(s, 127).as_deref(), maker(s, 12).as_deref(), maker(s, 1)), (Some("mship-home"), Some("mship-presenter"), None));
     }
 
     #[test]

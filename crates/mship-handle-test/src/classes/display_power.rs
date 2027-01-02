@@ -5,7 +5,7 @@ use std::time::Duration;
 use mship_core::handle::Progress;
 use serde_json::{Value, json};
 
-use super::display::{Verdict, attach, detach, eye::Eye, eye::PRESENTER, fail, guest, on_panel, lit, show, shown, slot, token, usual};
+use super::display::{Verdict, attach, detach, eye::Eye, eye::OWNER, eye::PRESENTER, fail, guest, on_panel, lit, show, shown, slot, token, usual};
 use crate::{Case, Ctx, Level, Outcome};
 
 macro_rules! case {
@@ -147,13 +147,13 @@ fn ignored_while_away(c: &mut dyn Ctx, e: &mut dyn Eye) -> Verdict {
         let host_on = |e: &mut dyn Eye, when: &str| {
             let mut n = 0;
             for _ in 0..30 {
-                n = if matches!(e.scan(), Ok(Some(s)) if s.by != PRESENTER) && !matches!(e.backlight(), Some((0, _))) { n + 1 } else { 0 };
+                n = if matches!(e.scan(), Ok(Some(s)) if s.by != PRESENTER && s.by != OWNER) && !matches!(e.backlight(), Some((0, _))) { n + 1 } else { 0 };
                 if n == 10 {
                     return Ok(());
                 }
                 e.sleep(Duration::from_millis(100));
             }
-            Err(fail(format!("{when} the phone's own screen is dark"), "sway-mship's lease end, mothershipd's brightness; who follows the guest's power lines while it has no display"))
+            Err(fail(format!("{when} the phone's own screen is dark"), "journalctl -u mship-screen -u mship-home, mothershipd's brightness; who follows the guest's power lines while it has no display"))
         };
         host_on(e, "after the display went back from a guest whose screen is off")?;
         mode(c, "ON")?;

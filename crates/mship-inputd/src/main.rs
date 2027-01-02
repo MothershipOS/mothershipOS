@@ -4,9 +4,8 @@
 //!
 //! The devices come from mship_core::device (the launcher passes them): the volume keys' devices, which may carry
 //! other buttons too (e.g. the nio's gpio-keys has volume up and the assist key, volume down is the PMIC's resin).
-//! The key devices are never grabbed (grabbing/releasing re-announces key state to sway, which retriggered the home
-//! key's binding in a loop): volume keys are read and, while the buttons are lent, forwarded; sway leaves volume
-//! keys unbound, so the host does nothing with them.
+//! The key devices are never grabbed, as others read them too (a grab and its release would announce the keys' state
+//! to them again): volume keys are read and, while the buttons are lent, forwarded.
 //!
 //! crosvm connects to <vm dir>/touch.sock (`--input multi-touch[path=...]`) and <vm dir>/keys.sock
 //! (`--input keyboard[path=...]`); events go out as virtio_input_event (le16 type, le16 code, le32 value). The

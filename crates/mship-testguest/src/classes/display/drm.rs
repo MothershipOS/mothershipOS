@@ -75,7 +75,7 @@ fn cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(&[])).into()
 }
 
-/// A connector's name as sysfs and sway spell it.
+/// A connector's name as sysfs and mship-screen spell it.
 pub fn connector_name(kind: u32, index: u32) -> String {
     let t = match kind {
         1 => "VGA", 2 => "DVI-I", 3 => "DVI-D", 4 => "DVI-A", 7 => "LVDS", 10 => "DP", 11 => "HDMI-A", 14 => "eDP", 15 => "Virtual",
