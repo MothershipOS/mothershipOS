@@ -1,0 +1,13 @@
+[package]
+name = "mship-screen"
+description = "mothershipOS: who has the displays (the DRM master), and lends them to the home screen and the VMs by leases"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mship-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+drm = "0.14"

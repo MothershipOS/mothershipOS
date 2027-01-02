@@ -1344,6 +1344,7 @@ dependencies = [
  "mship-check",
  "mship-core",
  "mship-host",
+ "mship-screen",
  "serde",
  "serde_json",
  "vsock",
@@ -1358,6 +1359,7 @@ dependencies = [
  "mship-check",
  "mship-core",
  "mship-host",
+ "mship-screen",
  "serde_json",
 ]
 
@@ -1515,9 +1517,19 @@ dependencies = [
  "drm",
  "libc",
  "mship-core",
+ "mship-screen",
  "smithay",
- "wayland-client",
- "wayland-protocols",
+]
+
+[[package]]
+name = "mship-screen"
+version = "2026.1.0"
+dependencies = [
+ "drm",
+ "libc",
+ "mship-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1539,6 +1551,7 @@ dependencies = [
  "libc",
  "mship-core",
  "mship-disk",
+ "mship-screen",
  "serde_json",
 ]
 

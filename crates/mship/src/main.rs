@@ -1,9 +1,6 @@
 //! mship: the mothershipOS command line. Everything goes through mothershipd (root, or the session user mship);
 //! results are printed as JSON.
-//!
-//! Run in the session: sway starts `mship idle` (swayidle with the screen timeout, Settings › Display).
 
-use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -48,8 +45,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ScreenCmd,
     },
-    /// run swayidle with the screen timeout (in the session; 0 = never)
-    Idle,
+    /// a picture of the home screen, as a PNG (root and the session's user only; not of a VM, nor while a password is to be read)
+    Screenshot { file: std::path::PathBuf },
     /// mship.power: participants, votes, floors, whether the phone may sleep
     Power,
     /// CPU temperature guard
@@ -121,30 +118,22 @@ fn topic(s: &str) -> Result<Topic, String> {
     serde_json::from_value(Value::String(s.into())).map_err(|_| format!("unknown topic {s}"))
 }
 
-/// The session user's swayidle: the timeout from Settings, the screen off when it fires.
-fn idle() -> Result<(), String> {
-    let me = unsafe { libc::getuid() };
-    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else { continue };
-        use std::os::unix::fs::MetadataExt;
-        let comm = std::fs::read_to_string(e.path().join("comm")).unwrap_or_default();
-        if comm.trim() == "swayidle" && e.metadata().is_ok_and(|m| m.uid() == me) {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-    }
-    let t = mship_host::power::power_conf().screen_timeout;
-    if t == 0 {
-        return Ok(());
-    }
-    let err = std::process::Command::new("swayidle")
-        .args(["-w", "timeout", &t.to_string(), "/usr/local/bin/mship screen off"])
-        .exec();
-    Err(format!("swayidle: {err}"))
+/// From the home screen itself, through mship-screen. For nobody else to read.
+fn screenshot(file: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let no = |e: std::io::Error| format!("{}: {e}", file.display());
+    let png = mship_screen::client::Client::connect().map_err(|e| format!("mship-screen: {e}"))?.shot()?;
+    let mut to = std::fs::File::options().write(true).create(true).truncate(true).mode(0o600).open(file).map_err(no)?;
+    use std::io::Seek;
+    let mut from = std::fs::File::from(png);
+    from.rewind().map_err(no)?;
+    std::io::copy(&mut from, &mut to).map_err(no)?;
+    Ok(())
 }
 
 fn run(cmd: Cmd) -> Result<Value, String> {
     let op = match cmd {
-        Cmd::Idle => return idle().map(|_| Value::Null),
+        Cmd::Screenshot { file } => return screenshot(&file).map(|_| Value::Null),
         Cmd::Watch { topics } => {
             let topics = if topics.is_empty() { Ok(TOPICS.to_vec()) } else { topics.iter().map(|t| topic(t)).collect() }?;
             let err = |e: ClientError| e.to_string();

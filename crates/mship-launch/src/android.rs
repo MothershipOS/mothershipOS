@@ -110,7 +110,7 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         .stdout(log.try_clone().map_err(err)?).stderr(log))?;
     wait_for(&d.join("input.ctl"), 30); // its last socket
 
-    // the display goes to the panel through a DRM lease, never as a sway window
+    // the display goes to the panel through a DRM lease
     let _ = std::fs::remove_file(d.join("display.sock"));
     let log = log_file(d, "display")?;
     // zero copy: the guest's buffers are scanned out directly. Its page flips complete when the frame is on screen

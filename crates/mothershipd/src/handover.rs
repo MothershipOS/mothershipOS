@@ -10,12 +10,10 @@
 //! refused with the reason, an assignment that can't take effect isn't kept, and how far each lent group got in the guest
 //! is asked of its service and published ([`HandoverState::states`]).
 //!
-//! mothershipd lends the session's groups itself: display = panel + touchscreen + power key. VMs with
-//! "display_mode": "lease" (crosvm + mship-vm-display) get the panel itself: sway leases the panel's connector to the
-//! VM's presenter (`swaymsg lease_output <connector> on`) and gets it back on take. Other VMs: their window fullscreen
-//! at scale one. Either way the host idle timeout is off while a VM has the display, and touch goes to the VM (its
-//! input bridge, `<vm dir>/input.ctl`). The buttons group is the volume keys, internet the shared internet
-//! (mship-net), display-ext the USB-C external display, leased to the VM's presenter (sway itself never uses it).
+//! mothershipd lends the screen's groups itself: display = panel + touchscreen + power key. The panel goes to the VM's
+//! presenter as a DRM lease from mship-screen (screen.rs) and comes back on take; touch goes to the VM (its input bridge,
+//! `<vm dir>/input.ctl`). The buttons group is the volume keys, internet the shared internet (mship-net), display-ext the
+//! USB-C external display, leased like the panel (the home screen itself never uses it).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::UnixDatagram;
@@ -29,21 +27,9 @@ use mship_host::util::{Result, fail, load_value};
 use mship_host::vm;
 
 use crate::handles::Registry;
+use crate::screen::{Owner, Screen};
 use crate::session;
 
-/// the panel's connector and the session's scale on it (mship_core::device)
-fn out() -> String {
-    mship_core::device::panel_output()
-}
-
-fn session_scale() -> String {
-    mship_core::device::panel().map_or(2.0, |p| p.scale).to_string()
-}
-
-/// display-ext: leased to a VM, never sway's
-fn ext_out() -> String {
-    mship_core::device::output("display-ext")
-}
 use mship_core::vmdata::HARDWARE as ASSOC;
 /// a repeated toggle (re-announced key state) is ignored; well under the shortest home hold (1 s, the volume pair), so
 /// one begun right after a hand-over counts
@@ -57,20 +43,6 @@ const WATCH: Duration = Duration::from_secs(2);
 const NO_DRIVER: Duration = Duration::from_secs(60);
 /// how often a service is asked whose guest lost its driver, while nobody looks: until it is back
 const SLOW: Duration = Duration::from_secs(30);
-
-fn conf(d: &Path) -> serde_json::Value {
-    load_value(d.join("vm.json")).unwrap_or_default()
-}
-
-/// The VM's presenter shows it through a DRM lease: every launcher does; only a vm.json that says "window" doesn't.
-/// (A package may leave display_mode out, as the store's PixelOS 16 did: without the lease its panel stayed dark.)
-fn leased(d: &str) -> bool {
-    lease_mode(&conf(Path::new(d)))
-}
-
-fn lease_mode(vm: &serde_json::Value) -> bool {
-    vm["display_mode"].as_str() != Some("window")
-}
 
 fn base(d: &str) -> String {
     Path::new(d).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -104,18 +76,10 @@ fn write_display_held(st: &BTreeMap<String, String>) {
     }
 }
 
-/// The host's idle timeout (swayidle, in the session): off while a VM has the display.
-pub fn idle(on: bool) {
-    session::pkill("swayidle");
-    if on {
-        let _ = session::spawn(&["/usr/local/bin/mship", "idle"], &[], None);
-    }
-}
-
 struct Inner {
     /// who holds each item now: "host" | VM dir
     st: BTreeMap<String, String>,
-    /// a leased VM's display, taken back for the power key's screen off
+    /// a VM's display, taken back for the power key's screen off
     resume: Option<String>,
     changed_at: Option<Instant>,
     /// a lend that failed: group -> (VM name, why); until it succeeds, or the VM stops
@@ -148,6 +112,7 @@ struct Env {
     light: Light,
     /// the VM (by name) sleeps
     asleep: Asleep,
+    screen: Box<dyn Screen>,
 }
 
 type Asleep = Box<dyn Fn(&str) -> bool + Send + Sync>;
@@ -177,7 +142,7 @@ fn seen(d: &Path, group: &str, light: &Light) -> Report {
 
 impl Env {
     fn phone(light: Light, asleep: Asleep) -> Self {
-        Self { vms: vm::VMS.into(), assoc: ASSOC.into(), recover: RECOVER.into(), running: vm::running, ask: Box::new(request), light, asleep }
+        Self { vms: vm::VMS.into(), assoc: ASSOC.into(), recover: RECOVER.into(), running: vm::running, ask: Box::new(request), light, asleep, screen: Box::new(Owner::default()) }
     }
 }
 
@@ -488,49 +453,52 @@ impl Handover {
     }
 
     // ------------------------------------------------ screen
-    fn show_vm(d: &str) {
-        // sway doesn't have the panel: the VM's presenter has it already, and the VM may have switched it off. All that
-        // the host could light then is the backlight, behind a dark panel.
-        if leased(d) && session::outputs().is_some_and(|o| !o.contains(&out())) {
-            return idle(false);
-        }
-        crate::screen::panel(true);
-        if leased(d) {
-            session::sway(&["lease_output", &out(), "on"]); // the VM's presenter takes it
-        } else {
-            session::sway(&["workspace", "number", "2"]);
-            session::sway(&["output", &out(), "scale", "1"]);
-            session::sway(&["[workspace=\"^2$\"]", "fullscreen", "enable"]);
-        }
-        idle(false); // the VM is in charge of its screen; the host would blank it under a grabbed touchscreen
+    pub fn display(&self) -> &dyn Screen {
+        &*self.env.screen
     }
 
-    fn show_host(prev: Option<&str>) {
-        if prev.is_some_and(leased) {
-            session::sway(&["lease_output", &out(), "off"]); // revoke: the panel comes back to sway as a new output
-            for _ in 0..30 {
-                if session::outputs().is_some_and(|o| o.iter().any(|n| *n == out())) {
-                    break; // sway has it again: configure it
-                }
-                std::thread::sleep(Duration::from_millis(100));
+    fn show_vm(&self, d: &str) {
+        let vm = base(d);
+        // it has the panel already, and may have switched it off: what the host could light then is the backlight alone, in
+        // front of nothing
+        if self.display().state().is_some_and(|s| s.output(&mship_core::device::panel_output()).is_some_and(|o| o.front.as_ref() == Some(&vm))) {
+            return;
+        }
+        self.display().panel_to(Some(&vm));
+    }
+
+    /// mship-screen decided something itself: a VM that doesn't draw lost the panel, or a key was pressed while mothershipd
+    /// was away. Its word counts for the panel; the external display is given again to who has it here.
+    pub fn adopt(&self, panel: &str, external: &str) {
+        let mut i = self.inner.lock().unwrap();
+        // read with the lock: no hand-over is half done
+        let Some(s) = self.display().state() else { return };
+        let vm = |i: &Inner, g: &str| Some(holder(i, g)).filter(|h| h != "host").map(|h| base(&h));
+        let front = |o: &str| s.output(o).and_then(|o| o.front.clone()).filter(|f| f != mship_screen::UI);
+        let has = vm(&i, "display");
+        if has != front(panel) {
+            println!("handover: the panel is {}'s, not {}'s", front(panel).as_deref().unwrap_or("mothershipOS"), has.as_deref().unwrap_or("mothershipOS"));
+            if has.is_some() {
+                let screen = self.reg.screen_groups();
+                self.take_locked(&mut i, &screen.iter().map(String::as_str).filter(|g| *g != "display-ext").collect::<Vec<_>>());
+            } else {
+                self.display().panel_to(None);
             }
         }
-        session::sway(&["output", &out(), "scale", &session_scale()]);
-        session::sway(&["workspace", "number", "1"]);
-        idle(true);
+        let has = vm(&i, "display-ext");
+        if has != front(external) && s.output(external).is_some() {
+            self.display().external_to(has.as_deref());
+        }
     }
 
     // ------------------------------------------------ transitions
     fn take_locked(&self, i: &mut Inner, items: &[&str]) -> BTreeMap<String, String> {
-        let prev = holder(i, "display");
         i.away.retain(|g, _| !items.contains(&g.as_str()));
         let items: Vec<&str> = items.iter().copied().filter(|it| holder(i, it) != "host").collect();
         for item in &items {
             let holder = holder(i, item);
             match *item {
-                "display-ext" => {
-                    session::sway(&["lease_output", &ext_out(), "off"]); // revokes only this output's lease
-                }
+                "display-ext" => self.display().external_to(None),
                 g => {
                     for (sock, arg) in self.reg.controls(g) {
                         let _ = self.tell(&sock, format!("detach {} user {}", base(&holder), arg.unwrap_or_default()).trim_end());
@@ -547,7 +515,7 @@ impl Handover {
             i.lost.remove(*item);
         }
         if items.contains(&"display") {
-            Self::show_host((prev != "host").then_some(prev.as_str()));
+            self.display().panel_to(None);
         }
         if !items.is_empty() {
             println!("handover: took {}", items.join(", "));
@@ -575,10 +543,7 @@ impl Handover {
         let (name, holder) = (base(d), holder(i, item));
         let other = holder != "host" && holder != d;
         if item == "display-ext" {
-            if other {
-                session::sway(&["lease_output", &ext_out(), "off"]);
-            }
-            session::sway(&["lease_output", &ext_out(), "on"]); // the VM's presenter takes it
+            self.display().external_to(Some(&name));
             return Ok(());
         }
         let controls = self.reg.controls(item);
@@ -640,8 +605,8 @@ impl Handover {
             }
         }
         if lent.iter().any(|i| i == "display") {
-            write_display_held(&i.st); // before the offer: the presenter takes the panel at once
-            Self::show_vm(&d);
+            write_display_held(&i.st); // the presenter asks for the panel at once
+            self.show_vm(&d);
         }
         println!("handover: gave {} to {name}", if lent.is_empty() { "nothing".into() } else { lent.join(", ") });
         self.done(i);
@@ -797,20 +762,16 @@ impl Handover {
     pub fn screen(&self, on: bool) -> BTreeMap<String, String> {
         let mut i = self.inner.lock().unwrap();
         let shown = holder(&i, "display");
-        if !on && shown != "host" && leased(&shown) {
-            // sway can only switch the panel off while it has it: take it back, re-lend on screen on
+        if !on && shown != "host" {
+            // a VM's panel is its own: taken back, and lent again on screen on
             i.resume = Some(shown);
             return self.take_locked(&mut i, &["display"]);
         }
-        if !on && shown != "host" {
-            ctl(&shown, "pause");
-        } else if on && i.resume.is_some() {
+        if on && i.resume.is_some() {
             let d = PathBuf::from(i.resume.take().unwrap());
             if (self.env.running)(&d) {
                 self.give_locked(&mut i, &d, Some(vec!["display".into()]));
             }
-        } else if on && shown != "host" {
-            ctl(&shown, "resume");
         }
         i.st.clone()
     }
@@ -840,22 +801,12 @@ impl Handover {
         for k in &stale {
             i.st.insert(k.clone(), "host".into());
         }
+        if stale.iter().any(|k| k == "display") {
+            self.display().panel_to(None);
+        }
         if !stale.is_empty() {
             self.done(&mut i);
         }
-    }
-}
-
-#[cfg(test)]
-mod lease_tests {
-    use super::lease_mode;
-    use serde_json::json;
-
-    #[test]
-    fn lease_unless_a_window_is_asked_for() {
-        assert!(lease_mode(&json!({})));
-        assert!(lease_mode(&json!({"display_mode": "lease"})));
-        assert!(!lease_mode(&json!({"display_mode": "window"})));
     }
 }
 
@@ -864,6 +815,40 @@ mod lending_tests {
     use super::*;
     use mship_core::handle::Direction;
     use serde_json::json;
+
+    /// mship-screen: whose turn it is on the panel and on the external display, and what it was told.
+    #[derive(Clone, Default)]
+    struct Displays(Arc<Mutex<(BTreeMap<String, Option<String>>, Vec<String>)>>);
+
+    impl Displays {
+        fn set(&self, output: &str, vm: Option<&str>, said: String) {
+            let mut d = self.0.lock().unwrap();
+            d.0.insert(output.into(), vm.map(Into::into));
+            d.1.push(said);
+        }
+        fn said(&self) -> Vec<String> {
+            std::mem::take(&mut self.0.lock().unwrap().1)
+        }
+    }
+
+    impl Screen for Displays {
+        fn panel_to(&self, vm: Option<&str>) {
+            self.set("DSI-1", vm, format!("panel {}", vm.unwrap_or("home")));
+        }
+        fn external_to(&self, vm: Option<&str>) {
+            self.set("DP-1", vm, format!("external {}", vm.unwrap_or("nobody")));
+        }
+        fn power(&self, on: bool) {
+            self.0.lock().unwrap().1.push(format!("power {on}"));
+        }
+        fn state(&self) -> Option<mship_screen::proto::State> {
+            let d = self.0.lock().unwrap();
+            let of = |o: &str, none: Option<&str>| mship_screen::proto::Output {
+                name: o.into(), connected: true, front: d.0.get(o).cloned().flatten().or(none.map(Into::into)), lent: None, shown: false, on: true,
+            };
+            Some(mship_screen::proto::State { outputs: vec![of("DSI-1", Some(mship_screen::UI)), of("DP-1", None)], inside: false })
+        }
+    }
 
     type Services = Arc<Mutex<BTreeMap<&'static str, String>>>;
 
@@ -885,6 +870,7 @@ mod lending_tests {
             ask: Box::new(move |_, cmd| Ok(s.lock().unwrap()[cmd.split(' ').next().unwrap()].clone())),
             light: Box::new(|_| None),
             asleep: Box::new(|_| false),
+            screen: Box::new(Displays::default()),
         };
         (Handover::with(env, Arc::new(reg), |_| {}), says, dir)
     }
@@ -982,6 +968,59 @@ mod lending_tests {
         (Handover::with(env, Arc::new(reg), |_| {}), asked, says2, dir)
     }
 
+    /// The screen and the external display are the VM's, and it is shown.
+    fn shown(name: &str) -> (Handover, Displays, PathBuf, PathBuf) {
+        let (h, _, _, dir) = starting(name);
+        let screen = Displays::default();
+        let Handover { inner, looked, reg, publish, env } = h;
+        let n = |id: &str, contract: &str, group: &str| Handle::new(id, contract, group, "", Direction::Both, group).while_shown();
+        reg.set(vec![n("display:panel0", "mship.display", "display"), n("display:external", "mship.display", "display-ext")]);
+        let h = Handover { inner, looked, reg, publish, env: Env { screen: Box::new(screen.clone()), ..env } };
+        let vm = dir.join("vms/vm").canonicalize().unwrap();
+        h.give_named(&vm, vec!["display".into(), "display-ext".into()]).unwrap();
+        assert_eq!(held(&h), ["display", "display-ext"]);
+        (h, screen, vm, dir)
+    }
+
+    #[test]
+    fn the_panel_and_the_external_display_go_to_the_vm_and_come_back() {
+        let (h, screen, vm, dir) = shown("panel");
+        assert_eq!(screen.said(), ["external vm", "panel vm"]);
+        // home: both
+        h.toggle(); // (right after the other: a bounce)
+        assert!(screen.said().is_empty());
+        h.take_screen();
+        assert_eq!(screen.said(), ["external nobody", "panel home"]);
+        h.give_named(&vm, vec!["display".into()]).unwrap();
+        // the power key from outside: the panel is taken back for it, and given again
+        h.screen(false);
+        assert_eq!((screen.said(), held(&h).len()), (vec!["panel vm".to_string(), "panel home".into()], 0));
+        h.screen(true);
+        assert_eq!((screen.said(), held(&h)), (vec!["panel vm".to_string()], vec!["display".to_string()]));
+        // it stops
+        h.release(&vm);
+        assert!(screen.said() == ["panel home"] && held(&h).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_mship_screen_did_itself_is_taken_over() {
+        let (h, screen, _, dir) = shown("adopt");
+        screen.said();
+        h.adopt("DSI-1", "DP-1");
+        assert!(screen.said().is_empty(), "nothing to do while they agree");
+        // it started from nothing: the external display is asked for again, the panel is the home screen's
+        *screen.0.lock().unwrap() = Default::default();
+        h.adopt("DSI-1", "DP-1");
+        assert_eq!((screen.said(), held(&h)), (vec!["panel home".to_string(), "external vm".into()], vec!["display-ext".to_string()]));
+        // mothershipd doesn't know of a VM that is shown: home
+        screen.panel_to(Some("other"));
+        screen.said();
+        h.adopt("DSI-1", "DP-1");
+        assert_eq!(screen.said(), ["panel home"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn held(h: &Handover) -> Vec<String> {
         h.holders().into_iter().filter(|(_, d)| d.ends_with("/vm")).map(|(g, _)| g).collect()
     }
@@ -1018,7 +1057,7 @@ mod lending_tests {
         assert_eq!((st.state, st.why.as_str()), (Progress::Refused, "the camera service doesn't answer"));
         says.lock().unwrap().clear();
         attaches(&asked);
-        // (the screen's own groups go through sway: usb and cameras here)
+        // (usb and cameras here; the screen's own groups have their own test)
         std::fs::write(dir.join("config/hardware.json"), json!({"wifi-2g": "vm", "location": "vm", "cameras": "vm", "usb": "vm"}).to_string()).unwrap();
         h.give_when(&vm, Some(When::Shown));
         assert_eq!(attaches(&asked), ["camera", "usb"], "only what it didn't hold");

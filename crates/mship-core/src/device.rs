@@ -58,12 +58,17 @@ pub struct Panel {
 
 const BUILT_IN: &[&str] = &["DSI", "eDP", "DPI", "LVDS"];
 
+/// A connector of the phone's own (MSHIP_PANEL: the one that plays it in a virtual machine).
+fn built_in(output: &str) -> bool {
+    BUILT_IN.iter().any(|t| output.strip_prefix(t).is_some_and(|r| r.starts_with('-'))) || std::env::var("MSHIP_PANEL").is_ok_and(|p| p == output)
+}
+
 pub fn panel() -> Option<Panel> {
     let c = &conf()["panel"];
     entries("/sys/class/drm").into_iter().find_map(|p| {
         let name = p.file_name()?.to_string_lossy().into_owned();
         let (card, output) = name.split_once('-')?;
-        if !card.starts_with("card") || !BUILT_IN.iter().any(|t| output.starts_with(&format!("{t}-"))) {
+        if !card.starts_with("card") || !built_in(output) {
             return None;
         }
         // a panel lists its mode whether or not it is on
@@ -91,7 +96,7 @@ pub fn external_output() -> Option<String> {
     entries("/sys/class/drm").into_iter().find_map(|p| {
         let n = p.file_name()?.to_string_lossy().into_owned();
         let (card, out) = n.split_once('-')?;
-        (card.starts_with("card") && !BUILT_IN.iter().any(|t| out.starts_with(&format!("{t}-"))) && !out.starts_with("Writeback")
+        (card.starts_with("card") && !built_in(out) && !out.starts_with("Writeback")
             && read(p.join("status")).as_deref() == Some("connected"))
             .then(|| out.to_string())
     })

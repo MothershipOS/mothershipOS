@@ -7,8 +7,8 @@
 //! - `swap`: the swap file, made at the first start ([`swap`])
 //! - `gadget-rebind <udc>`, `typec-host <port-partner>`: the USB-C port, from udev ([`usb`])
 //! - `boot-ok`: this start came up ([`boot`])
-//! - `splash-out`, `splash-in`: the boot logo's fade out and the shell's fade in, around the compositor ([`splash`])
-//! - `session-setup`: the host session's phone-specific sway settings, found on the hardware ([`session`])
+//! - `splash-out`, `splash-in`: the boot logo's fade out and the home screen's fade in ([`splash`])
+//! - `session-setup`: waits until the session's user can open the GPU ([`session`])
 //! - `vm-install <repository | package> [--name <id>] [--from <id>] [--sha256 <sum>]`: install or update a VM from its repository
 //!   (built on the phone) or a prebuilt package; `vm-repair <id>`: an installed one made what its package says again
 //!   ([`vminstall`]; `vm-disks <id>` is a step of both)

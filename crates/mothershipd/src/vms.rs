@@ -336,22 +336,7 @@ impl Vms {
             let msg = if device::external_output().is_some() { "is on the external display" } else { "shows once a monitor is connected" };
             return Ok(ShowResult { message: Some(format!("{} {msg}", vmconf::shown_name(Path::new("/"), name, c["name"].as_str()))) });
         }
-        if c["display_mode"].as_str() == Some("window") {
-            // a window in the host's compositor, on its workspace (sway config: 3 = the external display if any)
-            let ws = c["workspace"].as_u64().unwrap_or(2).to_string();
-            if ws == "3" && device::external_output().is_some_and(|ext| session::outputs().is_some_and(|o| o.contains(&ext))) {
-                session::sway(&["workspace", "number", &ws]); // the panel stays with whoever has it
-                return Ok(ShowResult::default());
-            }
-            self.handover.take_screen(); // on the panel: a leased VM gives it back
-            session::sway(&["workspace", "number", &ws]);
-            session::sway(&["output", &device::panel_output(), "scale", "1"]);
-        } else if conf.is_some() {
-            self.handover.give(&d, None); // everything assigned to the VM (a VM's page › Hardware)
-        } else {
-            session::sway(&["workspace", "2"]);
-            session::sway(&["output", &device::panel_output(), "scale", "1"]);
-        }
+        self.handover.give(&d, None); // everything assigned to the VM (a VM's page › Hardware)
         Ok(ShowResult::default())
     }
 }

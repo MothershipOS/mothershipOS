@@ -1,58 +1,73 @@
-//! The boot logo's fade out and the shell's fade in, around the compositor (mship-sway.service): the logo was faded
-//! in by mship-init (initramfs) to the saved brightness.
-//! - `splash-out` (ExecStartPre): the backlight to 0, before sway takes the panel from the boot logo
-//! - `splash-in` (ExecStartPost): once the shell's window is on screen (at most 15 s), the backlight to the saved
-//!   brightness. Also after a compositor restart: the panel never stays dark.
+//! The boot logo's fade out and the home screen's fade in: the logo was faded in by mship-init (initramfs) to the saved
+//! brightness.
+//! - `splash-out` (before mship-screen starts): the backlight to 0, before the panel is taken from the boot logo
+//! - `splash-in` (after mship-home started): once its first picture is on the panel (at most 15 s), the backlight to the
+//!   saved brightness. Nothing where the panel is off or a VM's: a home screen that is started again lights nobody's pocket.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use mship_core::backlight;
-use mship_core::sway::Sway;
+use mship_core::{backlight, device};
+use mship_screen::client::Client;
+use mship_screen::proto::State;
 
 use crate::Res;
 
-/// the home screen's window, whichever of the two sway.conf starts (GTK's app_id is the program's name; the GTK application
-/// id as a fallback)
-const SHELL: &[&str] = &["mship-shell", "os.mothership.Shell", "mship-home"];
-
 pub fn fade_out() -> Res<()> {
+    // started again: the logo is long gone, and somebody may be looking at a VM
+    if Path::new("/run/mothership/screen.json").exists() {
+        return Ok(());
+    }
     backlight::fade(0, 450).map_err(|e| format!("backlight: {e}"))
 }
 
-/// Does the tree have a visible window with one of these app_ids?
-fn shown(node: &serde_json::Value, ids: &[&str]) -> bool {
-    (node["app_id"].as_str().is_some_and(|a| ids.contains(&a)) && node["visible"] == true)
-        || ["nodes", "floating_nodes"].iter().any(|k| node[*k].as_array().is_some_and(|a| a.iter().any(|n| shown(n, ids))))
+#[derive(Debug, PartialEq)]
+enum Panel {
+    /// the home screen is to come
+    Waits,
+    Shown,
+    NotOurs,
+}
+
+fn panel(s: &State, output: &str) -> Panel {
+    match s.output(output) {
+        Some(o) if !o.on || o.front.as_deref() != Some(mship_screen::UI) => Panel::NotOurs,
+        Some(o) if o.shown => Panel::Shown,
+        _ => Panel::Waits,
+    }
 }
 
 pub fn fade_in() -> Res<()> {
-    let t = Instant::now();
+    let (t, output) = (Instant::now(), device::panel_output());
     while t.elapsed() < Duration::from_secs(15) {
-        if Sway::session().and_then(|mut s| s.tree()).is_ok_and(|tree| shown(&tree, SHELL)) {
-            // its first frame
-            std::thread::sleep(Duration::from_millis(150));
-            break;
+        match Client::connect().map_err(|e| e.to_string()).and_then(|mut c| c.state()).map(|s| panel(&s, &output)) {
+            Ok(Panel::NotOurs) => return Ok(()),
+            Ok(Panel::Shown) => break,
+            _ => std::thread::sleep(Duration::from_millis(50)),
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    // the compositor stopped while the screen was off: its new session starts with it on
+    if !backlight::blanked() && backlight::get() > 0 {
+        return Ok(()); // lit: the home screen was only started again
+    }
     backlight::unblank_dark().and_then(|_| backlight::fade(backlight::saved(), 600)).map_err(|e| format!("backlight: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use mship_screen::proto::Output;
 
     #[test]
-    fn either_home_screen_ends_the_dark() {
-        let tree = |id: &str, visible: bool| json!({"nodes": [{"nodes": [{"app_id": null, "nodes": []}, {"app_id": id, "visible": visible}]}]});
-        for id in ["mship-shell", "mship-home"] {
-            assert!(shown(&tree(id, true), SHELL) && !shown(&tree(id, false), SHELL), "{id}");
+    fn only_a_home_screen_that_is_to_be_seen_is_waited_for() {
+        let of = |front: &str, shown: bool, on: bool| State {
+            outputs: vec![Output { name: "DSI-1".into(), connected: true, front: Some(front.into()), lent: None, shown, on }], inside: false,
+        };
+        for (s, want) in [
+            (of(".home", false, true), Panel::Waits), (of(".home", true, true), Panel::Shown),
+            (of(".home", false, false), Panel::NotOurs), (of("pixel", true, true), Panel::NotOurs),
+        ] {
+            assert_eq!(panel(&s, "DSI-1"), want, "{s:?}");
         }
-        // a page or a terminal alone is no home screen
-        for id in ["mship-shell-page", "mship-home-x", "foot"] {
-            assert!(!shown(&tree(id, true), SHELL), "{id}");
-        }
+        assert_eq!(panel(&State { outputs: vec![], inside: false }, "DSI-1"), Panel::Waits);
     }
 }

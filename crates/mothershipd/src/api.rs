@@ -149,15 +149,11 @@ impl Daemon {
             Op::RegionClock24 { on } => host(region::set_clock24(on)),
             Op::ScreenSet { on } => host(screen::set(&self.handover, on)),
             Op::ScreenToggle => host(screen::toggle(&self.handover)),
-            Op::ScreenStatus => ok(screen::is_on()),
+            Op::ScreenStatus => ok(screen::is_on(&self.handover)),
             Op::PowerStatus => ok(hpower::power_status(&self.power.last_decision.lock().unwrap())),
             Op::PowerSet { key, value } => {
                 let last = self.power.last_decision.lock().unwrap().clone();
-                let r = host(hpower::set_power(&key, &value, &last));
-                if r.is_ok() && key == "screen_timeout" && self.handover.holders()["display"] == "host" {
-                    crate::handover::idle(true); // the new timeout (a VM with the display keeps it off)
-                }
-                r
+                host(hpower::set_power(&key, &value, &last))
             }
             Op::BatteryStatus => ok(hpower::battery_status()),
             Op::BatterySet { key, value } => host(hpower::set_battery(&key, &value)),

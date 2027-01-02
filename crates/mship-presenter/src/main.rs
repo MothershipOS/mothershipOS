@@ -17,11 +17,9 @@
 //!
 //! crosvm (`--wayland-sock=<socket path>`) sees a minimal Wayland compositor (compositor, subcompositor, shm,
 //! linux-dmabuf, xdg-shell, seat) and draws its virtio-gpu scanout into one toplevel, configured fullscreen at the
-//! leased mode's size. The presenter is also a client of sway's wp_drm_lease_device_v1: whenever sway offers the
-//! display (`swaymsg lease_output DSI-1 on`, done by mothershipd when the VM gets it) it takes the lease and
-//! page-flips the VM's frames on the leased CRTC/plane with atomic KMS, pacing the guest with real vsync (frame
-//! callbacks complete on page flip). When sway revokes the lease the display goes back to sway and frames are just
-//! dropped. The guest's display power drives the display: off = CRTC off (panel and backlight off, the newest frame
+//! leased mode's size. The display itself comes from mship-screen as a DRM lease when mothershipd says it is the VM's
+//! turn, and the VM's frames are page-flipped on its CRTC/plane with atomic KMS, pacing the guest with real vsync (frame
+//! callbacks complete on page flip). When the lease ends frames are just dropped. The guest's display power drives the display: off = CRTC off (panel and backlight off, the newest frame
 //! kept), on = modeset + that frame. The launcher writes the guest's word (GUEST_POWER) and sends SIGHUP; mothershipd
 //! sends SIGUSR1 (off) and SIGUSR2 (on) when a VM's mship.power vote says its screen is off or the VM sleeps.
 //!
@@ -32,7 +30,6 @@
 //! into dumb buffers.
 
 mod copying;
-mod kms;
 mod lease;
 mod report;
 
@@ -67,8 +64,8 @@ use smithay::wayland::shm::{ShmHandler, ShmState, with_buffer_contents};
 use smithay::{delegate_compositor, delegate_dmabuf, delegate_seat, delegate_shm, delegate_xdg_shell};
 
 use copying::{Auto, Copying};
-use kms::{Commit, Kms, Planes};
 use mship_core::handle::{DISPLAY_STATE, GUEST_POWER, Progress, Report, Seen};
+use mship_screen::kms::{Commit, Kms, Planes};
 
 pub fn log(msg: impl AsRef<str>) {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -358,7 +355,9 @@ impl State {
             log(format!("the guest draws into the buffer on screen (its flips don't wait for the display): copying its frames for {} s", d.as_secs()));
         }
         self.overdrawn = false;
-        self.seen = true;
+        if !std::mem::replace(&mut self.seen, true) {
+            self.lease.screen.shown();
+        }
         let old = std::mem::replace(&mut self.shown, std::mem::replace(&mut self.flipping, Scan::None));
         self.release(old);
         self.free_copies();
@@ -428,10 +427,8 @@ impl State {
             Commit::Drop => {
                 // the display came back after an unplug: give the lease back, once this frame is done with its buffers
                 self.lh.insert_idle(|st| {
-                    if st.lease.lease.is_some() {
-                        log("lease dropped: commits keep failing");
-                        st.lease_finished();
-                    }
+                    log("the display goes back: commits keep failing");
+                    st.lease.screen.anew();
                 });
                 false
             }
@@ -672,7 +669,7 @@ impl State {
         }
     }
 
-    /// A lease fd from sway: KMS on it, the newest frame on screen.
+    /// A lease fd: KMS on it, the newest frame on screen.
     pub fn lease_granted(&mut self, fd: OwnedFd) {
         log(format!("lease granted (fd {})", fd.as_raw_fd()));
         match Kms::open(fd, self.want_mode) {
@@ -701,49 +698,32 @@ impl State {
             }
             Err(e) => {
                 log(e);
-                self.lease.destroy();
+                // asked for again with the next look at the handles
+                self.output.clear();
+                self.lease.screen.want(None);
             }
         }
     }
 
-    /// The display the VM's handles name, if sway offers it (or we hold it already); the lease moves there.
+    /// The display the VM's handles name is the one we want.
     pub fn retarget(&mut self) {
         self.last_target_check = Instant::now();
         let want = match &self.vm_dir {
             Some(d) => mship_core::device::vm_output(d),
             None => Some(std::env::var("MSHIP_VM_OUTPUT").ok().filter(|o| !o.is_empty()).unwrap_or_else(mship_core::device::panel_output)),
         };
-        let held = self.lease.lease.is_some() && !self.output.is_empty();
-        let want = want.filter(|w| (held && *w == self.output) || self.lease.offers.iter().any(|(n, _)| n == w));
-        let cur = (!self.output.is_empty()).then(|| self.output.clone());
-        if want == cur {
-            if want.is_some() && self.lease.connector.is_none() {
-                self.lease.connector = self.lease.offers.iter().find(|(n, _)| *n == self.output).map(|(_, c)| c.clone());
-            }
-            lease::try_lease(self);
-            return;
-        }
-        if self.lease.lease.is_some() {
-            log(format!("leaving {}", self.output));
-            self.kms_close();
-            self.lease.destroy();
-        }
-        self.lease.connector = None;
-        match want {
-            Some(w) => {
-                log(format!("showing on {w}"));
-                self.lease.connector = self.lease.offers.iter().find(|(n, _)| *n == w).map(|(_, c)| c.clone());
-                self.output = w;
-                lease::try_lease(self);
-            }
-            None => self.output.clear(),
+        let output = want.clone().unwrap_or_default();
+        if output != self.output {
+            log(if output.is_empty() { format!("leaving {}", self.output) } else { format!("showing on {output}") });
+            self.output = output;
+            self.lease.screen.want(want);
         }
     }
 
+    /// The display is somebody else's.
     pub fn lease_finished(&mut self) {
-        log(format!("lease finished: {} back with sway", self.output));
+        log("lease finished");
         self.kms_close();
-        self.lease.destroy();
     }
 
     pub fn kms_close(&mut self) {
@@ -760,7 +740,7 @@ impl State {
         }
         (self.seen, self.unshown, self.refused.0) = (false, false, 0);
         if let Some(k) = self.kms.take() {
-            k.close();
+            k.forget();
         }
         self.send_frame_done();
     }
@@ -770,6 +750,10 @@ impl State {
         if let Some(t) = &self.teller {
             let _ = t.send(on);
         }
+    }
+
+    pub fn host_off(&mut self, off: bool) {
+        self.screen(Screen { host_off: off, ..self.screen });
     }
 
     /// The guest said or did something about its screen.
@@ -1024,14 +1008,14 @@ fn run(sock: PathBuf) -> Result<(), String> {
     let mut seat_state = SeatState::new();
     let seat = seat_state.new_wl_seat(&dh, "seat0");
 
-    // sway: its drm lease device
-    let (lease, queue) = lease::connect().map_err(|e| format!("cannot connect to sway: {e}"))?;
+    let vm_dir = std::env::var_os("MSHIP_VM_DIR").map(PathBuf::from);
+    let vm = vm_dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned());
     let mut st = State {
         dh: dh.clone(),
         lh: ev.handle(),
         stop: ev.get_signal(),
         output: String::new(),
-        vm_dir: std::env::var_os("MSHIP_VM_DIR").map(PathBuf::from),
+        vm_dir,
         last_target_check: Instant::now(),
         want_mode,
         compositor: CompositorState::new::<State>(&dh),
@@ -1049,7 +1033,7 @@ fn run(sock: PathBuf) -> Result<(), String> {
         seen: false,
         told: None,
         overdrawn: false,
-        lease,
+        lease: lease::Lease::new(vm.as_deref().unwrap_or("test")),
         kms: None,
         kms_token: None,
         shown: Scan::None,
@@ -1061,11 +1045,10 @@ fn run(sock: PathBuf) -> Result<(), String> {
         toplevel: None,
         panel_off: false,
         screen: Screen::default(),
-        teller: std::env::var_os("MSHIP_VM_DIR").and_then(|d| PathBuf::from(d).file_name().map(|n| teller(n.to_string_lossy().into_owned()))),
+        teller: vm.map(teller),
         report: report::Report::new(std::env::var_os("MSHIP_VM_DISPLAY_STATS").is_some()),
         start: Instant::now(),
     };
-    lease::start(&mut st, queue)?;
 
     // crosvm's socket
     let _ = std::fs::remove_file(&sock);
@@ -1104,7 +1087,7 @@ fn run(sock: PathBuf) -> Result<(), String> {
                     let said = st.vm_dir.as_ref().and_then(|d| std::fs::read_to_string(d.join(GUEST_POWER)).ok());
                     st.screen(Screen { off: guest_off(said.as_deref()), ..st.screen });
                 }
-                s @ (Signal::SIGUSR1 | Signal::SIGUSR2) => st.screen(Screen { host_off: s == Signal::SIGUSR1, ..st.screen }),
+                s @ (Signal::SIGUSR1 | Signal::SIGUSR2) => st.host_off(s == Signal::SIGUSR1),
                 _ => st.stop.stop(),
             }
         })
@@ -1116,14 +1099,13 @@ fn run(sock: PathBuf) -> Result<(), String> {
         if st.last_target_check.elapsed() >= Duration::from_millis(500) {
             st.retarget();
         }
-        st.lease.flush();
-        st.write_state();
-        if st.lease.lost {
-            log("sway connection lost");
-            st.stop.stop();
+        if st.lease.screen.link().is_none() {
+            lease::follow(st); // (it waits between two tries itself)
         }
+        st.write_state();
     })
     .map_err(|e| e.to_string())?;
+    st.lease.screen.leave();
     st.kms_close();
     let _ = std::fs::remove_file(&sock);
     Ok(())

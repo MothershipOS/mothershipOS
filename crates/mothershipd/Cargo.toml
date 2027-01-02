@@ -9,6 +9,7 @@ license.workspace = true
 mship-core.workspace = true
 mship-host = { path = "../mship-host" }
 mship-check = { path = "../mship-check" }
+mship-screen = { path = "../mship-screen" }
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true

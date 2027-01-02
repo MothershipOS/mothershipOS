@@ -33,7 +33,7 @@ use std::time::Duration;
 use mship_core::api::Op;
 use mship_core::uevent::{poll, read_uevent, uevents};
 
-use crate::{CROSVM, GPU_LIBS, INPUTD, PRESENTER, Res, SOUND_QUEUE, Vm, camera_nodes, daemon, env_or, err, log_file, net_args, signal, sway, video_decoder, wait_for};
+use crate::{CROSVM, GPU_LIBS, INPUTD, PRESENTER, Res, SOUND_QUEUE, Vm, camera_nodes, daemon, env_or, err, log_file, net_args, signal, video_decoder, wait_for};
 
 /// The buttons device's name on this platform: installed Ubuntu VMs have a udev rule for this name that keeps the
 /// phone's power key from logind (user-data.in), which would power the VM off.
@@ -116,8 +116,7 @@ fn display_for(target: &str) -> Option<(String, u32)> {
 /// The guest's display follows the VM's display handles: the display they name gets a guest display at its mode
 /// (virtio-gpu tells the guest, which reconfigures as on a real hotplug); another target -> the old one out, a new one
 /// in. With no target (the VM not shown) the guest keeps its display. Kernel uevents (a monitor's hotplug) and a
-/// tick (the handles) wake it. While the VM holds display-ext, the external display is offered to its presenter
-/// again whenever a monitor is connected and not leased.
+/// tick (the handles) wake it. (The presenter asks for the display itself.)
 fn follow_display(vm: &Arc<Vm>, vm_pid: u32) {
     let me = vm.clone();
     std::thread::spawn(move || {
@@ -137,16 +136,6 @@ fn follow_display(vm: &Arc<Vm>, vm_pid: u32) {
                 {
                     println!("{}: display added ({mode} for {})", me.name, target.as_deref().unwrap_or(""));
                     shown = want.clone();
-                }
-            }
-            let ext = mship_core::device::external_output();
-            if ext.is_some() && target == ext && daemon(Op::HandoverStatus).is_some_and(|h| h["display-ext"] == me.dir_str().as_str()) {
-                let log = std::fs::read_to_string(me.path("display.log")).unwrap_or_default();
-                let last = log.lines().rev().find(|l| l.contains("lease granted") || l.contains("lease finished"));
-                if !last.is_some_and(|l| l.contains("lease granted")) {
-                    let e = ext.unwrap_or_default();
-                    sway(&format!("lease_output {e} off"));
-                    sway(&format!("lease_output {e} on"));
                 }
             }
             match &ue {
@@ -226,8 +215,7 @@ pub fn run(vm: &Arc<Vm>) -> Res<i32> {
         None
     };
     // on the way out: the sound stream first (DP audio left playing delays the DP pipe's shutdown), then the
-    // presenter while it still holds its lease (it switches its pipe off on the way out, which it can't once the
-    // lease is revoked); then the hardware goes back
+    // presenter while crosvm's last picture is there (it gives the display back before that goes); then the hardware
     *vm.before_release.lock().unwrap() = Some(Box::new(move |vm: &Vm| {
         if let Some(pid) = holder.and_then(|h| *h.lock().unwrap()) {
             signal(pid, libc::SIGTERM);

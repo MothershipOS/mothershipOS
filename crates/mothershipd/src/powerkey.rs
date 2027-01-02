@@ -1,5 +1,5 @@
 //! The power key. Short press: the screen off (on release) or on (at once). Held for [`LONG`]: the shell's power menu.
-//! Nothing else acts on it: logind ignores it (`logind.conf.d/mothership.conf`) and sway leaves it unbound. While a
+//! Nothing else acts on it: logind ignores it (`logind.conf.d/mothership.conf`) and the home screen leaves it alone. While a
 //! VM has the display, mship-inputd grabs the key and nothing arrives here.
 //!
 //! The touchscreen's wake gesture (mship_core::gesture) goes the same way: a double tap turns the screen on, never off.
@@ -13,15 +13,13 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mship_core::api::Topic;
 use mship_core::device::{self, KEY_POWER, KEY_WAKEUP};
 use mship_core::gesture;
 use mship_host::power::power_conf;
-use serde_json::json;
 
 use crate::handover::Handover;
 use crate::hub::Hub;
-use crate::{screen, session};
+use crate::{keys, screen};
 
 const LONG: Duration = Duration::from_millis(1000);
 const SETTLE: Duration = Duration::from_millis(50);
@@ -143,7 +141,7 @@ impl Key {
     }
 
     /// One event; false when the device is gone.
-    fn read(&mut self, out: &mut Vec<Action>) -> bool {
+    fn read(&mut self, handover: &Handover, out: &mut Vec<Action>) -> bool {
         let mut ev = [0u8; 24]; // struct input_event (64-bit): timeval, type u16, code u16, value i32
         if self.f.read_exact(&mut ev).is_err() {
             return false;
@@ -154,12 +152,12 @@ impl Key {
         let value = i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]);
         if self.gesture {
             if (ty, code, value) == (EV_KEY, KEY_WAKEUP, 1) {
-                out.extend(tapped(screen::is_on, || power_conf().double_tap_wake));
+                out.extend(tapped(|| screen::is_on(handover), || power_conf().double_tap_wake));
             }
         } else if ty == EV_KEY && code == KEY_POWER && value != 2 {
-            out.extend(self.press.event(t, value == 1, screen::is_on));
+            out.extend(self.press.event(t, value == 1, || screen::is_on(handover)));
         } else if ty == EV_SYN && code == SYN_DROPPED && !self.pressed() {
-            out.extend(self.press.event(t, false, screen::is_on)); // events were lost: its release may be one
+            out.extend(self.press.event(t, false, || screen::is_on(handover))); // events were lost: its release may be one
         }
         true
     }
@@ -195,15 +193,13 @@ fn rescan(keys: &mut Vec<Key>, seen: &mut Vec<std::ffi::OsString>) {
     }
 }
 
-fn act(a: Action, handover: &Handover, hub: &Hub, menus: &mut u64) {
+fn act(a: Action, handover: &Handover, hub: &Hub) {
     println!("power key: {a:?}");
     let r = match a {
         Action::ScreenOn => screen::set(handover, true),
         Action::ScreenOff => screen::set(handover, false),
         Action::Menu => {
-            *menus += 1;
-            session::sway(&["workspace", "number", "1"]); // the shell's
-            hub.set(Topic::Keys, json!({"power_menu": *menus}));
+            keys::say(hub, keys::MENU);
             Ok(())
         }
     };
@@ -213,11 +209,11 @@ fn act(a: Action, handover: &Handover, hub: &Hub, menus: &mut u64) {
 }
 
 pub fn start(handover: Arc<Handover>, hub: Arc<Hub>) {
-    hub.set(Topic::Keys, json!({"power_menu": 0}));
+    keys::say(&hub, "");
     std::thread::Builder::new()
         .name("powerkey".into())
         .spawn(move || {
-            let (mut keys, mut seen, mut menus) = (vec![], vec![], 0);
+            let (mut keys, mut seen) = (vec![], vec![]);
             // a device that comes or goes
             let changes = mship_core::uevent::inotify(&[("/dev/input", libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB)]).ok();
             loop {
@@ -235,7 +231,7 @@ pub fn start(handover: Arc<Handover>, hub: Arc<Hub>) {
                 let mut ready = p.iter().map(|p| p.revents != 0);
                 keys.retain_mut(|k| {
                     if ready.next() == Some(true) {
-                        let there = k.read(&mut acts);
+                        let there = k.read(&handover, &mut acts);
                         if !there {
                             seen.clear(); // rebound or unplugged: look again
                         }
@@ -245,7 +241,7 @@ pub fn start(handover: Arc<Handover>, hub: Arc<Hub>) {
                     true
                 });
                 for a in acts {
-                    act(a, &handover, &hub, &mut menus);
+                    act(a, &handover, &hub);
                 }
             }
         })

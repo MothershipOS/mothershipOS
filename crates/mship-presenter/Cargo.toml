@@ -7,9 +7,8 @@ license.workspace = true
 
 [dependencies]
 mship-core.workspace = true
+mship-screen = { path = "../mship-screen" }
 libc.workspace = true
 drm = "0.14"
 calloop = { version = "0.14", features = ["signals"] }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "backend_egl", "backend_gbm", "renderer_gl"] }

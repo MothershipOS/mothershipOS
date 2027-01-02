@@ -498,12 +498,6 @@ pub fn daemon(op: Op) -> Option<Value> {
     }
 }
 
-pub fn sway(cmd: &str) {
-    if let Err(e) = mship_core::sway::Sway::session().and_then(|mut s| s.command(cmd)) {
-        println!("sway: {e}");
-    }
-}
-
 /// crosvm and its children inherit this. Its GPU device keeps an eventfd per fence and a dma-buf per exported buffer:
 /// an Android desktop needs well over the usual soft limit of 1024 (at the limit the renderer can't export a buffer,
 /// the guest's mapping fails and Mesa takes SurfaceFlinger down with it). The hard limit stays the cap.

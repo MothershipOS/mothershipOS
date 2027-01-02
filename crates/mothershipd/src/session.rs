@@ -1,22 +1,11 @@
-//! The graphical session (sway, user mship) as seen from the root daemon: its environment, and running things in it
-//! as the session user (swayidle, VM launchers).
+//! The session (user mship) as seen from the root daemon: its environment, and running things in it (VM launchers).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-use mship_core::sway::Sway;
-use mship_host::util::run;
 
 pub const UI_USER: &str = "mship";
-const RUN: &str = "/run/mship-wayland";
-/// process names of the host compositor
-const SWAY: &[&str] = &["sway-mship", "sway"];
-/// sway's unit's, not the session's
-const UNIT_VARS: &[&str] = &["INVOCATION_ID", "JOURNAL_STREAM", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH",
-                             "MEMORY_PRESSURE_WRITE", "NOTIFY_SOCKET", "RUNTIME_DIRECTORY"];
+const HOME: &str = "/home/mship";
 
 pub fn user() -> (u32, u32) {
     let name = std::ffi::CString::new(UI_USER).unwrap();
@@ -24,67 +13,35 @@ pub fn user() -> (u32, u32) {
     if pw.is_null() { (1000, 1000) } else { unsafe { ((*pw).pw_uid, (*pw).pw_gid) } }
 }
 
-static CACHE: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
+/// Its folder for sockets.
+pub const RUN: &str = "/run/mship-session";
+/// where its sound server is, and whatever else an image wants in it (KEY=value lines)
+const ENV: &str = "/usr/share/mothership/session.env";
 
-fn proc_uid(p: &Path) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(p).ok().map(|m| m.uid())
+/// The session's folder, its user's alone. Before anything is started in it.
+pub fn prepare() {
+    use std::os::unix::fs::PermissionsExt;
+    let (uid, gid) = user();
+    let r = std::fs::create_dir_all(RUN)
+        .and_then(|()| std::fs::set_permissions(RUN, std::fs::Permissions::from_mode(0o700)))
+        .and_then(|()| std::os::unix::fs::chown(RUN, Some(uid), Some(gid)));
+    if let Err(e) = r {
+        println!("{RUN}: {e}");
+    }
 }
 
-/// The session's environment: sway's own (what its children, e.g. the shell, inherit) plus the sway IPC and Wayland
-/// sockets it sets for them (cached for a few seconds: one handover runs several sway commands).
+/// The environment of what runs as the session's user.
 pub fn env() -> BTreeMap<String, String> {
-    if let Some((t, e)) = CACHE.lock().unwrap().as_ref()
-        && t.elapsed() < Duration::from_secs(5)
-    {
-        return e.clone();
-    }
-    let uid = user().0;
-    let mut e = BTreeMap::new();
-    for p in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let p = p.path();
-        if proc_uid(&p) != Some(uid) {
-            continue;
-        }
-        let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
-        if !SWAY.contains(&comm.trim()) {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read(p.join("environ")) {
-            e = raw
-                .split(|b| *b == 0)
-                .filter_map(|kv| {
-                    let kv = String::from_utf8_lossy(kv);
-                    kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))
-                })
-                .collect();
-            break;
-        }
-    }
-    let run_dir = e.get("XDG_RUNTIME_DIR").cloned().unwrap_or_else(|| RUN.into());
-    e.entry("XDG_RUNTIME_DIR".into()).or_insert_with(|| run_dir.clone());
-    e.entry("HOME".into()).or_insert_with(|| format!("/home/{UI_USER}"));
-    e.entry("USER".into()).or_insert_with(|| UI_USER.into());
-    e.entry("LOGNAME".into()).or_insert_with(|| UI_USER.into());
-    e.entry("PATH".into()).or_insert_with(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin".into());
-    let mut entries: Vec<String> = std::fs::read_dir(&run_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|x| x.file_name().into_string().ok())
-        .collect();
-    entries.sort();
-    if let Some(s) = entries.iter().find(|n| n.starts_with("sway-ipc.") && n.ends_with(".sock")) {
-        e.insert("SWAYSOCK".into(), format!("{run_dir}/{s}"));
-    }
-    if let Some(w) = entries.iter().find(|n| n.starts_with("wayland-") && !n.ends_with(".lock")) {
-        e.insert("WAYLAND_DISPLAY".into(), w.clone());
-    }
-    for k in UNIT_VARS {
-        e.remove(*k);
-    }
-    *CACHE.lock().unwrap() = Some((Instant::now(), e.clone()));
-    e
+    env_with(&std::fs::read_to_string(ENV).unwrap_or_default())
+}
+
+fn env_with(file: &str) -> BTreeMap<String, String> {
+    let base = [
+        ("XDG_RUNTIME_DIR", RUN), ("HOME", HOME), ("USER", UI_USER), ("LOGNAME", UI_USER),
+        ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"),
+    ];
+    let lines = file.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('='));
+    base.into_iter().chain(lines).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
 /// A cgroup's list of processes, to write to.
@@ -136,12 +93,7 @@ fn supplementary_groups(uid: u32, gid: u32) -> Vec<libc::gid_t> {
     groups
 }
 
-/// Start detached (its own session) as the session user, output to `log` (owned by the user) or nowhere.
-pub fn spawn(cmd: &[&str], extra: &[(&str, &str)], log: Option<&Path>) -> std::io::Result<u32> {
-    spawn_in(cmd, extra, log, None)
-}
-
-/// [`spawn`], in `cgroup`.
+/// Start detached (its own session) as the session user, output to `log` (owned by the user) or nowhere, in `cgroup`.
 pub fn spawn_in(cmd: &[&str], extra: &[(&str, &str)], log: Option<&Path>, cgroup: Option<&Path>) -> std::io::Result<u32> {
     let mut c = command(cmd, extra, cgroup)?;
     match log {
@@ -179,46 +131,15 @@ pub fn spawn_in(cmd: &[&str], extra: &[(&str, &str)], log: Option<&Path>, cgroup
     Ok(pid)
 }
 
-/// A sway command (words joined), in the session's sway; false if it failed.
-pub fn sway(args: &[&str]) -> bool {
-    let cmd = args.join(" ");
-    let r = sway_conn().and_then(|mut s| s.command(&cmd));
-    if let Err(e) = &r {
-        println!("sway: {e}");
-    }
-    r.is_ok()
-}
-
-fn sway_conn() -> std::io::Result<Sway> {
-    let e = env();
-    let sock = e.get("SWAYSOCK").ok_or_else(|| std::io::Error::other("sway is not running"))?;
-    Sway::connect(Path::new(sock))
-}
-
-/// The focused workspace's name, if sway answers.
-pub fn focused_workspace() -> Option<String> {
-    sway_conn().and_then(|mut s| s.focused_workspace()).ok().flatten()
-}
-
-/// sway's outputs (names), or None if sway does not answer.
-pub fn outputs() -> Option<Vec<String>> {
-    let o = sway_conn().and_then(|mut s| s.outputs()).ok()?;
-    Some(o.iter().filter_map(|o| o["name"].as_str().map(String::from)).collect())
-}
-
-/// Is this output on (DPMS)?
-pub fn output_power(name: &str) -> Option<bool> {
-    sway_conn().and_then(|mut s| s.output_power(name)).ok().flatten()
-}
-
-/// Kill the session user's processes named `name`.
-pub fn pkill(name: &str) {
-    run("pkill", &["-u", &user().0.to_string(), "-x", name]);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_image_says_where_the_sound_is() {
+        let e = env_with("# sound\nPULSE_SERVER=unix:/run/user/1000/pulse/native\n\nPATH=/bin\n");
+        assert_eq!((e["PULSE_SERVER"].as_str(), e["PATH"].as_str(), e["XDG_RUNTIME_DIR"].as_str()), ("unix:/run/user/1000/pulse/native", "/bin", RUN));
+    }
 
     #[test]
     fn a_missing_cgroup_is_named_not_the_program() {

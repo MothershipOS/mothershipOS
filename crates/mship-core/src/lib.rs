@@ -12,6 +12,7 @@
 //! - [`sway`]: sway's IPC
 //! - [`ctl`]: the device services' control sockets, [`crosvm`]: a running crosvm's
 //! - [`protection`]: what protects each speaker in the phone, and whether it does now
+//! - [`hold`]: the home keys, held; [`fdstore`]: descriptors that outlive a service
 //! - [`uevent`]: the kernel's events (uevents, inotify, network, processes) and waiting for them
 
 pub mod api;
@@ -20,7 +21,9 @@ pub mod client;
 pub mod contracts;
 pub mod crosvm;
 pub mod ctl;
+pub mod fdstore;
 pub mod gesture;
+pub mod hold;
 pub mod handle;
 pub mod installed;
 pub mod manifest;

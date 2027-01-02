@@ -16,6 +16,7 @@ mod handles;
 mod handover;
 mod homekey;
 mod hub;
+mod keys;
 mod pool;
 mod power;
 mod powerkey;
@@ -215,9 +216,11 @@ impl Daemon {
                 println!("cpu mode: {e}");
             }
         });
+        session::prepare();
+        screen::follow(self.handover.clone());
         self.power.start();
         self.handover.clone().watch(); // how far each lent handle got in its VM
-        homekey::start(self.handover.clone()); // holding the assist key: home
+        homekey::start(self.handover.clone(), self.hub.clone()); // holding the assist key: home
         powerkey::start(self.handover.clone(), self.hub.clone());
         let me = self.clone();
         std::thread::Builder::new().name("host-status".into()).spawn(move || me.host_loop()).unwrap();

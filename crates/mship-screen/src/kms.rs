@@ -1,4 +1,4 @@
-//! Atomic KMS on the leased display: one connector, its CRTC and primary plane.
+//! Atomic KMS on a borrowed display: one connector, its CRTC and primary plane.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -7,8 +7,6 @@ use drm::buffer::{DrmFourcc, DrmModifier, PlanarBuffer};
 use drm::control::dumbbuffer::DumbBuffer;
 use drm::control::{AtomicCommitFlags, Device as _, Mode, ResourceHandle, atomic, connector, crtc, framebuffer, plane, property};
 use drm::{ClientCapability, Device as _};
-
-use crate::log;
 
 /// dumb buffers for copied (shm) frames
 const NBUF: usize = 3;
@@ -63,20 +61,20 @@ impl PlanarBuffer for Spec {
     }
 }
 
-struct Props {
-    fb: property::Handle,
-    crtc: property::Handle,
-    src_x: property::Handle,
-    src_y: property::Handle,
-    src_w: property::Handle,
-    src_h: property::Handle,
-    crtc_x: property::Handle,
-    crtc_y: property::Handle,
-    crtc_w: property::Handle,
-    crtc_h: property::Handle,
-    active: property::Handle,
-    mode_id: property::Handle,
-    conn_crtc: property::Handle,
+pub(crate) struct Props {
+    pub(crate) fb: property::Handle,
+    pub(crate) crtc: property::Handle,
+    pub(crate) src_x: property::Handle,
+    pub(crate) src_y: property::Handle,
+    pub(crate) src_w: property::Handle,
+    pub(crate) src_h: property::Handle,
+    pub(crate) crtc_x: property::Handle,
+    pub(crate) crtc_y: property::Handle,
+    pub(crate) crtc_w: property::Handle,
+    pub(crate) crtc_h: property::Handle,
+    pub(crate) active: property::Handle,
+    pub(crate) mode_id: property::Handle,
+    pub(crate) conn_crtc: property::Handle,
 }
 
 pub enum Commit {
@@ -101,7 +99,12 @@ pub struct Kms {
     fails: u32,
 }
 
-fn prop(card: &Card, h: impl ResourceHandle, name: &str) -> io::Result<(property::Handle, u64)> {
+fn log(msg: impl AsRef<str>) {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    eprintln!("{:02}:{:02}:{:02} {}", t / 3600 % 24, t / 60 % 60, t % 60, msg.as_ref());
+}
+
+pub(crate) fn prop(card: &Card, h: impl ResourceHandle, name: &str) -> io::Result<(property::Handle, u64)> {
     let props = card.get_properties(h)?;
     let (ids, vals) = props.as_props_and_values();
     for (id, v) in ids.iter().zip(vals) {
@@ -112,8 +115,58 @@ fn prop(card: &Card, h: impl ResourceHandle, name: &str) -> io::Result<(property
     Err(io::Error::other(format!("no property {name}")))
 }
 
-fn raw(v: u64) -> property::Value<'static> {
+pub(crate) fn raw(v: u64) -> property::Value<'static> {
     property::Value::UnsignedRange(v)
+}
+
+impl Props {
+    pub(crate) fn of(card: &Card, conn: connector::Handle, crtc: crtc::Handle, plane: plane::Handle) -> io::Result<Props> {
+        let p = |n: &str| prop(card, plane, n).map(|x| x.0);
+        Ok(Props {
+            fb: p("FB_ID")?,
+            crtc: p("CRTC_ID")?,
+            src_x: p("SRC_X")?,
+            src_y: p("SRC_Y")?,
+            src_w: p("SRC_W")?,
+            src_h: p("SRC_H")?,
+            crtc_x: p("CRTC_X")?,
+            crtc_y: p("CRTC_Y")?,
+            crtc_w: p("CRTC_W")?,
+            crtc_h: p("CRTC_H")?,
+            active: prop(card, crtc, "ACTIVE")?.0,
+            mode_id: prop(card, crtc, "MODE_ID")?.0,
+            conn_crtc: prop(card, conn, "CRTC_ID")?.0,
+        })
+    }
+
+    /// The whole of `fb` at this place of the CRTC.
+    pub(crate) fn show(&self, req: &mut atomic::AtomicModeReq, plane: plane::Handle, crtc: crtc::Handle, fb: framebuffer::Handle, (w, h): (u32, u32), at: (u32, u32, u32, u32)) {
+        req.add_property(plane, self.fb, raw(u32::from(fb) as u64));
+        req.add_property(plane, self.crtc, raw(u32::from(crtc) as u64));
+        req.add_property(plane, self.src_x, raw(0));
+        req.add_property(plane, self.src_y, raw(0));
+        req.add_property(plane, self.src_w, raw((w as u64) << 16));
+        req.add_property(plane, self.src_h, raw((h as u64) << 16));
+        req.add_property(plane, self.crtc_x, raw(at.0 as u64));
+        req.add_property(plane, self.crtc_y, raw(at.1 as u64));
+        req.add_property(plane, self.crtc_w, raw(at.2 as u64));
+        req.add_property(plane, self.crtc_h, raw(at.3 as u64));
+    }
+}
+
+/// The mode for a display: `want` if it has it, else its preferred one (the size the launcher gives the guest's display); of
+/// that size the highest refresh. Everybody takes the same one, so that no hand-over is a change of modes.
+pub fn best(modes: &[Mode], want: Option<(u16, u16)>) -> Mode {
+    let mut mode = modes.iter().find(|m| m.mode_type().contains(drm::control::ModeTypeFlags::PREFERRED)).copied().unwrap_or(modes[0]);
+    if let Some(m) = want.and_then(|w| modes.iter().find(|m| m.size() == w)) {
+        mode = *m;
+    }
+    for m in modes {
+        if m.size() == mode.size() && m.vrefresh() > mode.vrefresh() {
+            mode = *m;
+        }
+    }
+    mode
 }
 
 impl Kms {
@@ -137,47 +190,15 @@ impl Kms {
         if modes.is_empty() {
             return Err("lease: no connector mode".into());
         }
-        // MSHIP_VM_MODE if the display has it, else the display's preferred mode (the size the launcher gives the
-        // guest's display); then the highest refresh of that size
-        let mut mode = modes.iter().find(|m| m.mode_type().contains(drm::control::ModeTypeFlags::PREFERRED)).copied().unwrap_or(modes[0]);
-        if let Some(m) = want.and_then(|w| modes.iter().find(|m| m.size() == w)) {
-            mode = *m;
-        }
-        for m in modes {
-            if m.size() == mode.size() && m.vrefresh() > mode.vrefresh() {
-                mode = *m;
-            }
-        }
+        let mode = best(modes, want);
         let mode_blob = match card.create_property_blob(&mode).map_err(e("mode blob"))? {
             property::Value::Blob(b) => b,
             _ => return Err("lease: mode blob".into()),
         };
-        let p = |h: plane::Handle, n: &str| prop(&card, h, n).map(|x| x.0).map_err(|err| format!("lease: {err}"));
-        let props = Props {
-            fb: p(plane, "FB_ID")?,
-            crtc: p(plane, "CRTC_ID")?,
-            src_x: p(plane, "SRC_X")?,
-            src_y: p(plane, "SRC_Y")?,
-            src_w: p(plane, "SRC_W")?,
-            src_h: p(plane, "SRC_H")?,
-            crtc_x: p(plane, "CRTC_X")?,
-            crtc_y: p(plane, "CRTC_Y")?,
-            crtc_w: p(plane, "CRTC_W")?,
-            crtc_h: p(plane, "CRTC_H")?,
-            active: prop(&card, crtc, "ACTIVE").map_err(|err| format!("lease: {err}"))?.0,
-            mode_id: prop(&card, crtc, "MODE_ID").map_err(|err| format!("lease: {err}"))?.0,
-            conn_crtc: prop(&card, conn, "CRTC_ID").map_err(|err| format!("lease: {err}"))?.0,
-        };
+        let props = Props::of(&card, conn, crtc, plane).map_err(|err| format!("lease: {err}"))?;
         let (w, h) = mode.size();
         log(format!("lease: connector {conn:?} crtc {crtc:?} plane {plane:?}, mode {w}x{h}@{}", mode.vrefresh()));
-        let mut dumb = vec![];
-        for _ in 0..NBUF {
-            let mut db = card.create_dumb_buffer((w as u32, h as u32), DrmFourcc::Xrgb8888, 32).map_err(e("dumb buffer"))?;
-            card.map_dumb_buffer(&mut db).map_err(e("map"))?.as_mut().fill(0);
-            let fb = card.add_framebuffer(&db, 24, 32).map_err(e("addfb"))?;
-            dumb.push((db, fb));
-        }
-        Ok(Kms { card, conn, crtc, plane, mode, mode_blob, props, dumb, next: 0, flip_pending: false, modeset_done: false, fails: 0 })
+        Ok(Kms { card, conn, crtc, plane, mode, mode_blob, props, dumb: vec![], next: 0, flip_pending: false, modeset_done: false, fails: 0 })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -197,19 +218,9 @@ impl Kms {
             req.add_property(self.conn, pr.conn_crtc, raw(u32::from(self.crtc) as u64));
             flags |= AtomicCommitFlags::ALLOW_MODESET;
         }
-        req.add_property(self.plane, pr.fb, raw(u32::from(fb) as u64));
-        req.add_property(self.plane, pr.crtc, raw(u32::from(self.crtc) as u64));
-        req.add_property(self.plane, pr.src_x, raw(0));
-        req.add_property(self.plane, pr.src_y, raw(0));
-        req.add_property(self.plane, pr.src_w, raw((w as u64) << 16));
-        req.add_property(self.plane, pr.src_h, raw((h as u64) << 16));
         // aspect kept: a frame of another shape (a portrait guest on a landscape monitor) is scaled to fit and
         // centred, the rest black (the CRTC's background)
-        let (dx, dy, dw, dh) = fit(w, h, mw, mh);
-        req.add_property(self.plane, pr.crtc_x, raw(dx as u64));
-        req.add_property(self.plane, pr.crtc_y, raw(dy as u64));
-        req.add_property(self.plane, pr.crtc_w, raw(dw as u64));
-        req.add_property(self.plane, pr.crtc_h, raw(dh as u64));
+        pr.show(&mut req, self.plane, self.crtc, fb, (w, h), fit(w, h, mw, mh));
         if let Err(e) = self.card.atomic_commit(flags, req) {
             // the display was unplugged and plugged in again (or reset): first a full modeset again, then the lease
             // goes back so a fresh one starts from scratch (the launcher offers the display again)
@@ -252,6 +263,10 @@ impl Kms {
     /// Copy a CPU frame (XRGB/ARGB rows) into the next dumb buffer; its framebuffer.
     pub fn copy(&mut self, data: &[u8], w: u32, h: u32, stride: usize) -> Option<framebuffer::Handle> {
         let (mw, mh) = self.size();
+        while self.dumb.len() < NBUF {
+            let b = dumb(&self.card, (mw, mh)).map_err(|e| log(format!("kms: memory for copied frames: {e}"))).ok()?;
+            self.dumb.push(b);
+        }
         let (w, h) = (w.min(mw) as usize, h.min(mh) as usize);
         let i = self.next;
         self.next = (self.next + 1) % NBUF;
@@ -286,24 +301,18 @@ impl Kms {
         self.flip_pending = false;
     }
 
-    /// Before giving the lease back: the pipe off (plane, CRTC with no mode, connector). Left lit, it keeps its
-    /// display resources after the lease ends and the display's next modeset by sway fails. Harmless when the
-    /// compositor has already revoked the lease.
-    pub fn close(self) {
-        let pr = &self.props;
-        let mut req = atomic::AtomicModeReq::new();
-        req.add_property(self.plane, pr.fb, raw(0));
-        req.add_property(self.plane, pr.crtc, raw(0));
-        req.add_property(self.crtc, pr.active, raw(0));
-        req.add_property(self.crtc, pr.mode_id, raw(0));
-        req.add_property(self.conn, pr.conn_crtc, raw(0));
-        if self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req).is_ok() {
-            log("kms: pipe switched off");
-        }
+    /// The lease is over and the display already somebody else's: only what is ours goes.
+    pub fn forget(self) {
         for (db, fb) in self.dumb {
             let _ = self.card.destroy_framebuffer(fb);
             let _ = self.card.destroy_dumb_buffer(db);
         }
+    }
+
+    /// The layouts of this format the plane can scan out; none: it doesn't say.
+    pub fn modifiers(&self, format: DrmFourcc) -> Vec<u64> {
+        let Ok((_, blob)) = prop(&self.card, self.plane, "IN_FORMATS") else { return vec![] };
+        self.card.get_property_blob(blob).map(|b| in_formats(&b, format as u32)).unwrap_or_default()
     }
 
     pub fn rm_fb(&self, fb: framebuffer::Handle) {
@@ -314,6 +323,14 @@ impl Kms {
     pub fn flips(&self) -> usize {
         self.card.receive_events().map(|ev| ev.filter(|e| matches!(e, drm::control::Event::PageFlip(_))).count()).unwrap_or(0)
     }
+}
+
+/// A black picture of our own.
+pub(crate) fn dumb(card: &Card, (w, h): (u32, u32)) -> io::Result<(DumbBuffer, framebuffer::Handle)> {
+    let mut db = card.create_dumb_buffer((w, h), DrmFourcc::Xrgb8888, 32)?;
+    card.map_dumb_buffer(&mut db)?.as_mut().fill(0);
+    let fb = card.add_framebuffer(&db, 24, 32)?;
+    Ok((db, fb))
 }
 
 /// A w x h frame scaled to fit an mw x mh mode with its aspect kept and centred: (x, y, w, h) on the CRTC. Same shape
@@ -328,5 +345,45 @@ fn fit(w: u32, h: u32, mw: u32, mh: u32) -> (u32, u32, u32, u32) {
     } else {
         let dw = (w as u64 * mh as u64 / h as u64) as u32;
         ((mw - dw) / 2, 0, dw, mh)
+    }
+}
+
+/// struct drm_format_modifier_blob: the modifiers that go with `format`.
+fn in_formats(b: &[u8], format: u32) -> Vec<u64> {
+    let u32_at = |o: usize| b.get(o..o + 4).map(|v| u32::from_ne_bytes(v.try_into().unwrap()));
+    let u64_at = |o: usize| b.get(o..o + 8).map(|v| u64::from_ne_bytes(v.try_into().unwrap()));
+    let head = || Some([u32_at(8)?, u32_at(12)?, u32_at(16)?, u32_at(20)?].map(|v| v as usize));
+    let Some([formats, at, mods, mods_at]) = head() else { return vec![] };
+    let Some(i) = (0..formats.min(1024)).find(|i| u32_at(at + i * 4) == Some(format)) else { return vec![] };
+    // struct drm_format_modifier: a mask of 64 formats from `offset` on, and the modifier
+    (0..mods.min(1024)).map(|m| mods_at + m * 24)
+        .filter(|o| u32_at(o + 8).is_some_and(|first| i.checked_sub(first as usize).is_some_and(|n| n < 64 && u64_at(*o).is_some_and(|mask| mask >> n & 1 == 1))))
+        .filter_map(|o| u64_at(o + 16)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_planes_layouts_of_one_format() {
+        let mut b: Vec<u8> = vec![];
+        let mut u32s = |v: &[u32]| v.iter().for_each(|x| b.extend(x.to_ne_bytes()));
+        u32s(&[1, 0, 2, 24, 2, 32, 0x34325258, 0x34325241]);
+        for (mask, offset, modifier) in [(0b11u64, 0u32, 0u64), (0b10, 0, 0x0500000000000001)] {
+            b.extend(mask.to_ne_bytes());
+            b.extend([offset, 0].map(u32::to_ne_bytes).concat());
+            b.extend(modifier.to_ne_bytes());
+        }
+        assert_eq!(in_formats(&b, 0x34325258), [0]);
+        assert_eq!(in_formats(&b, 0x34325241), [0, 0x0500000000000001]);
+        assert!(in_formats(&b, 1).is_empty() && in_formats(&b[..40], 0x34325241).is_empty() && in_formats(&[], 1).is_empty());
+    }
+
+    #[test]
+    fn a_picture_of_another_shape_keeps_it() {
+        assert_eq!(fit(1080, 2160, 1080, 2160), (0, 0, 1080, 2160));
+        assert_eq!(fit(1080, 2160, 1920, 1080), (690, 0, 540, 1080));
+        assert_eq!(fit(1920, 1080, 1080, 2160), (0, 776, 1080, 607));
     }
 }
