@@ -3,7 +3,7 @@
 //! A group of handles belongs to somebody (`assoc`: "host" or a VM) and is held by somebody right now (`holders`). Both pages
 //! move groups with [`Mover`], one after the other: mothershipd does them one by one anyway, and each answer has its group.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use mship_core::api::{GroupInfo, HandoverState, Op};
 use mship_core::handle::{Lend, Progress, can_lend};
@@ -112,57 +112,59 @@ fn cut(vm: &str) -> String {
 
 // ------------------------------------------------ moving
 
+/// The App's list of work for hardware: it goes on when the page is left.
+const LINE: &str = "hardware";
 /// mothershipd's news may come a moment after its answer.
 const LATE_S: f64 = 2.0;
 
-/// The groups on their way to another owner.
+/// What these pages sent, and what came of it.
 #[derive(Default)]
 struct Mover {
-    /// (group, to whom): the first is with mothershipd
-    line: VecDeque<(String, String)>,
-    /// how many there were when the line began
-    all: usize,
+    /// sent: to whom
+    sent: BTreeMap<String, String>,
     /// answered, until `handover` says it too, or that time has come
     late: BTreeMap<String, (String, f64)>,
     /// what was refused, and why: until it is tried again
     refused: BTreeMap<String, String>,
 }
 
+/// The groups on their way: (group, to whom), the first is with mothershipd.
+fn way<'a>(cx: &'a Cx) -> impl Iterator<Item = (&'a str, &'a str)> {
+    cx.model.work.iter().filter(|w| w.line == LINE).filter_map(|w| match &w.op {
+        Op::HandoverAssign { item, owner } => Some((item.as_str(), owner.as_str())),
+        _ => None,
+    })
+}
+
+/// "3 of 14"
+fn count(cx: &Cx) -> String {
+    let (done, all) = cx.model.worked(LINE);
+    format!("{} of {}", (done + 1).min(all), all)
+}
+
 impl Mover {
     fn send(&mut self, group: &str, to: &str, fx: &mut Fx) {
-        if self.moving(group) {
-            return;
-        }
         self.refused.remove(group);
-        self.line.push_back((group.into(), to.into()));
-        self.all += 1;
-        if self.line.len() == 1 {
-            self.all = 1;
-            self.next(fx);
-        }
+        self.late.remove(group);
+        self.sent.insert(group.into(), to.into());
+        fx.work(LINE, group, Op::HandoverAssign { item: group.into(), owner: to.into() });
     }
 
-    fn next(&self, fx: &mut Fx) {
-        if let Some((item, owner)) = self.line.front() {
-            fx.ask(Op::HandoverAssign { item: item.clone(), owner: owner.clone() }, "assign");
+    /// True: it is shown here.
+    fn worked(&mut self, cx: &Cx, line: &str, group: &str, r: &Result<Value, String>) -> bool {
+        if line != LINE {
+            return false;
         }
-    }
-
-    fn answer(&mut self, cx: &Cx, r: Result<Value, String>, fx: &mut Fx) {
-        let Some((group, to)) = self.line.pop_front() else { return };
+        let to = self.sent.remove(group);
         match r {
             Ok(_) => {
-                self.late.insert(group, (to, cx.now + LATE_S));
+                self.late.extend(to.map(|to| (group.to_string(), (to, cx.now + LATE_S))));
             }
             Err(e) => {
-                self.refused.insert(group, e);
-                // nobody is there to take the others either
-                if !cx.model.connected {
-                    self.line.clear();
-                }
+                self.refused.insert(group.into(), e.clone());
             }
         }
-        self.next(fx);
+        true
     }
 
     fn tick(&mut self, cx: &Cx) -> Option<f64> {
@@ -171,20 +173,15 @@ impl Mover {
         self.late.values().map(|l| l.1).reduce(f64::min)
     }
 
-    fn moving(&self, group: &str) -> bool {
-        self.line.iter().any(|(g, _)| g == group)
-    }
-
     /// Whose it is, or will be.
-    fn owner<'a>(&'a self, h: &'a HandoverState, group: &str) -> &'a str {
-        let asked = self.line.iter().find(|(g, _)| g == group).map(|x| &x.1);
-        asked.or(self.late.get(group).map(|l| &l.0)).or(h.assoc.get(group)).map_or("host", String::as_str)
+    fn owner<'a>(&'a self, cx: &'a Cx, h: &'a HandoverState, group: &str) -> &'a str {
+        let asked = way(cx).find(|w| w.0 == group).map(|w| w.1);
+        asked.or(self.late.get(group).map(|l| l.0.as_str())).or(h.assoc.get(group).map(String::as_str)).unwrap_or("host")
     }
+}
 
-    /// "3 of 14"; None: nothing moves.
-    fn way(&self) -> Option<String> {
-        (!self.line.is_empty()).then(|| format!("{} of {}", self.all - self.line.len() + 1, self.all.max(1)))
-    }
+fn moving(cx: &Cx, group: &str) -> bool {
+    cx.model.waits(LINE, group)
 }
 
 // ------------------------------------------------ pieces
@@ -219,18 +216,19 @@ fn rest(cx: &Cx, out: &mut Out, at: Rect, groups: &[GroupInfo], leave: impl Fn(&
     let t = &cx.theme.text;
     let Some(l) = &cx.model.handles else { return 0.0 };
     let mut y = at.y;
+    // no glass below these: in the dim colour they were hard to read where the background is light
     let text = |y: f32| rect(at.x + 6.0, y, at.w - 12.0, 0.0);
     let shared: Vec<&str> = l.handles.iter().map(|i| &i.handle).filter(|h| h.lend == Lend::EveryVm && h.present).map(|h| h.label.as_str()).collect();
     if !shared.is_empty() {
         y += heading(cx, out, Rect { y, ..at }, "Shared by all VMs");
-        y += para(cx, out, text(y), "shared", &format!("{}.", and(&shared)), t.dim, 6) + GAP;
+        y += para(cx, out, text(y), "shared", &format!("{}.", and(&shared)), t.normal, 6) + GAP;
     }
     let gone: Vec<&GroupInfo> = groups.iter().filter(|g| !g.present && !leave(&g.name)).collect();
     if !gone.is_empty() {
         y += heading(cx, out, Rect { y, ..at }, "Not there");
         for g in gone {
             let why = l.handles.iter().map(|i| &i.handle).filter(|h| h.group.as_deref() == Some(&g.name)).find_map(|h| h.why.as_deref());
-            y += para(cx, out, text(y), &format!("gone/{}", g.name), &format!("{}: {}.", short(g), why.unwrap_or("not there now").trim_end_matches('.')), t.dim, 3) + 4.0;
+            y += para(cx, out, text(y), &format!("gone/{}", g.name), &format!("{}: {}.", short(g), why.unwrap_or("not there now").trim_end_matches('.')), t.normal, 3) + 4.0;
         }
         y += GAP - 4.0;
     }
@@ -333,8 +331,9 @@ impl Page for Hardware {
         let acts: Vec<Act> = none.iter().map(|(v, _)| Act::Go(Place::VmHardware(v.id.clone()))).collect();
         let others: Vec<(&str, Row)> = none.iter().zip(&acts).map(|((v, _), a)| (v.id.as_str(), Row { title: &v.name, calm: true, tail: Tail::Go, act: Some(a), ..Row::default() })).collect();
         y += rows(cx, out, Rect { y, ..at }, "Without hardware", &others);
-        if let Some(way) = self.mover.way() {
-            out.line("moving", "", &Line::new(&cx.m, &format!("Taking it back, {way}"), vec2(at.x + 6.0, y + 16.0), Face::Regular, t.text.body_dot), cx.ink(t.text.normal));
+        if let Some(first) = way(cx).next() {
+            let text = format!("{}, {}", if first.1 == "host" { "Taking it back" } else { "Giving it" }, count(cx));
+            out.line("moving", "", &Line::new(&cx.m, &text, vec2(at.x + 6.0, y + 16.0), Face::Regular, t.text.body_dot), cx.ink(t.text.normal));
             busy(cx, out, vec2(at.right() - 20.0, y + 26.0));
             y += 52.0 + GAP;
         } else if !some.is_empty() && cx.model.connected {
@@ -370,10 +369,8 @@ impl Page for Hardware {
         }
     }
 
-    fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
-        if name == "assign" {
-            self.mover.answer(cx, r, fx);
-        }
+    fn worked(&mut self, cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        self.mover.worked(cx, line, key, r)
     }
 
     fn tick(&mut self, cx: &Cx, _fx: &mut Fx) -> Option<f64> {
@@ -404,8 +401,6 @@ struct Look {
 pub struct VmHardware {
     id: String,
     mover: Mover,
-    /// the switch's way: as long as its groups move
-    phone: Option<bool>,
     /// the tile that was touched last, and when
     touched: Option<(String, f64)>,
     moves: Moves,
@@ -428,7 +423,7 @@ impl VmHardware {
             Some((a, b)) => format!("{a}: {}", b.split(", ").map(name).collect::<Vec<_>>().join(", ")),
             None => label,
         };
-        VmHardware { id: id.into(), mover: Mover::default(), phone: None, touched: None, moves: Moves::default(), tested }
+        VmHardware { id: id.into(), mover: Mover::default(), touched: None, moves: Moves::default(), tested }
     }
 
     /// Why this VM can't have it, as far as its vm.json is known.
@@ -445,12 +440,20 @@ impl VmHardware {
         groups.filter(|g| !NOT_PHONE.contains(&g.name.as_str()) && self.no(cx, v, g).is_none()).collect()
     }
 
+    /// Groups are on their way to this VM, or back from it: the switch's way. Also when the page is opened again. `full`: with
+    /// them it has all.
+    fn phone(&self, cx: &Cx, h: &HandoverState, full: bool) -> Option<bool> {
+        let (_, to) = way(cx).next().filter(|_| full || cx.model.worked(LINE).1 > 1)?;
+        let mine = |g: &str| h.assoc.get(g).is_some_and(|o| *o == self.id);
+        if to == self.id { Some(true) } else { way(cx).any(|(g, to)| to == "host" && mine(g)).then_some(false) }
+    }
+
     fn look(&self, cx: &Cx, v: &Vm, g: &GroupInfo, h: &HandoverState) -> Look {
         let t = &cx.theme.text;
-        let owner = self.mover.owner(h, &g.name);
+        let owner = self.mover.owner(cx, h, &g.name);
         let mine = owner == self.id;
         let mut l = Look { lit: if mine { 1.0 } else { 0.0 }, sub: String::new(), color: if mine { t.dim } else { t.off }, note: None, dead: !cx.model.connected };
-        if self.mover.moving(&g.name) {
+        if moving(cx, &g.name) {
             (l.sub, l.lit) = (if mine { "on its way…" } else { "taken back…" }.into(), l.lit * 0.6);
             return l;
         }
@@ -486,11 +489,12 @@ impl VmHardware {
     fn head(&mut self, cx: &Cx, out: &mut Out, at: Rect, v: &Vm, h: &HandoverState) -> f32 {
         let t = cx.theme;
         let all = self.all(cx, v);
-        let has = all.iter().filter(|g| self.mover.owner(h, &g.name) == self.id).count();
-        let on = self.phone.unwrap_or(!all.is_empty() && has == all.len());
+        let has = all.iter().filter(|g| self.mover.owner(cx, h, &g.name) == self.id).count();
+        let phone = self.phone(cx, h, has == all.len());
+        let on = phone.unwrap_or(!all.is_empty() && has == all.len());
         let dead = all.is_empty() || !cx.model.connected;
-        let text = match self.mover.way().filter(|_| self.phone.is_some()) {
-            Some(way) => format!("{} {way}…", if on { "gets it," } else { "gives it back," }),
+        let text = match phone {
+            Some(_) => format!("{} {}…", if on { "gets it," } else { "gives it back," }, count(cx)),
             None if all.is_empty() => "it can't use any of the hardware".into(),
             None if on => "it has all it can use".into(),
             None if has == 0 => "gives it all it can use".into(),
@@ -533,7 +537,7 @@ impl VmHardware {
         out.glass(drop, 24.0, CLEAR, t.glass.off.mix(t.glass.on, lit), cx.press(&act));
         let ink = t.text.off.mix(t.text.bright, lit);
         out.symbol(symbol(&g.name), rect(r.x + 14.0, r.center().y - 12.0, 24.0, 24.0), ink, 1.0);
-        let moves = self.mover.moving(&g.name);
+        let moves = moving(cx, &g.name);
         let (x, wide) = (r.x + 48.0, r.w - 48.0 - if moves { 40.0 } else { 10.0 });
         let name = lines(&cx.m, short(g), vec2(x, 0.0), Face::Bold, t.text.body_dot, wide, 1);
         let sub = if l.sub.is_empty() { vec![] } else { lines(&cx.m, &l.sub, vec2(x, 0.0), Face::Small, t.text.small_dot, wide, 1) };
@@ -568,7 +572,7 @@ impl Page for VmHardware {
             let mut of = of_part(&l.groups, names);
             // what it has all the same can be taken back
             of.retain(|g| match self.no(cx, v, g) {
-                Some(why) if self.mover.owner(h, &g.name) != self.id && !self.mover.refused.contains_key(&g.name) => {
+                Some(why) if self.mover.owner(cx, h, &g.name) != self.id && !self.mover.refused.contains_key(&g.name) => {
                     if g.present {
                         never.push((g, why));
                     }
@@ -611,7 +615,7 @@ impl Page for VmHardware {
             }
             y += GAP - 4.0;
         }
-        y += rest(cx, out, Rect { y, ..at }, &l.groups, |g| self.mover.owner(h, g) == self.id);
+        y += rest(cx, out, Rect { y, ..at }, &l.groups, |g| self.mover.owner(cx, h, g) == self.id);
         let mut how = "A VM has its devices while it runs, and the screen while it is shown.".to_string();
         if let Some(w) = model::way_back() {
             how += &format!(" {w}");
@@ -627,8 +631,8 @@ impl Page for VmHardware {
         let used = |g: &str| holder(h, g).filter(|o| *o != self.id);
         match a {
             Act::Of("tile", g) => {
-                let Some(group) = l.groups.iter().find(|i| i.name == *g).filter(|_| !self.mover.moving(g)) else { return };
-                let mine = self.mover.owner(h, g) == self.id;
+                let Some(group) = l.groups.iter().find(|i| i.name == *g).filter(|_| !moving(cx, g)) else { return };
+                let mine = self.mover.owner(cx, h, g) == self.id;
                 match used(g) {
                     Some(o) if !mine => fx.sheet(Question {
                         symbol: symbol(g),
@@ -667,11 +671,11 @@ impl Page for VmHardware {
             Act::Of("take", g) => self.mover.send(g, &self.id, fx),
             Act::Of("back", g) => self.mover.send(g, "host", fx),
             a if *a == PHONE || *a == Act::Page("phone-yes") || *a == Act::Page("phone-back") => {
-                if self.phone.is_some() {
+                if self.phone(cx, h, false).is_some() {
                     return;
                 }
                 let all = self.all(cx, v);
-                let missing: Vec<&GroupInfo> = all.iter().filter(|g| self.mover.owner(h, &g.name) != self.id).copied().collect();
+                let missing: Vec<&GroupInfo> = all.iter().filter(|g| self.mover.owner(cx, h, &g.name) != self.id).copied().collect();
                 if *a == Act::Page("phone-back") || (*a == PHONE && missing.is_empty()) {
                     // only what the switch gives: the external display and the internet stay
                     let back: Vec<&String> = h.assoc.iter().filter(|(g, o)| **o == self.id && !NOT_PHONE.contains(&g.as_str())).map(|x| x.0).collect();
@@ -685,7 +689,6 @@ impl Page for VmHardware {
                             act: Act::Page("phone-back"),
                         });
                     }
-                    self.phone = (!back.is_empty()).then_some(false);
                     back.into_iter().for_each(|g| self.mover.send(g, "host", fx));
                     return;
                 }
@@ -709,21 +712,14 @@ impl Page for VmHardware {
                         act: Act::Page("phone-yes"),
                     });
                 }
-                // while it was asked it may have got the last of it
-                self.phone = (!missing.is_empty()).then_some(true);
                 missing.into_iter().for_each(|g| self.mover.send(&g.name, &self.id, fx));
             }
             _ => {}
         }
     }
 
-    fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
-        if name == "assign" {
-            self.mover.answer(cx, r, fx);
-            if self.mover.line.is_empty() {
-                self.phone = None;
-            }
-        }
+    fn worked(&mut self, cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        self.mover.worked(cx, line, key, r)
     }
 
     fn tick(&mut self, cx: &Cx, _fx: &mut Fx) -> Option<f64> {
@@ -922,6 +918,43 @@ mod tests {
                 assert!(moved(&r).is_empty(), "{a:?}, every {gap} s");
             }
         }
+    }
+
+    #[test]
+    fn what_was_begun_goes_on_when_the_page_is_left_and_shows_when_it_is_opened_again() {
+        let mut r = overview("slow");
+        r.pass(4.0);
+        let all = of(&r, "pixelos").len();
+        r.tap(EVERYTHING);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(1.0);
+        r.key(crate::input::Key::Back);
+        r.pass(1.0);
+        assert!(r.place().is_none() && moved(&r).len() < all);
+        r.go(Place::Hardware);
+        assert!(r.says("Taking it back"), "{:?}", r.texts());
+        r.key(crate::input::Key::Back);
+        r.pass(60.0);
+        assert!(moved(&r).len() == all && of(&r, "pixelos").is_empty() && r.app.toast.is_none());
+    }
+
+    #[test]
+    fn a_vm_that_was_made_the_phone_gets_all_of_it_also_when_the_page_was_left_at_once() {
+        let given = |leave: bool| {
+            let mut r = vm("3", "sailfish");
+            r.act(Act::Page("phone-yes"));
+            r.frame();
+            if leave {
+                r.key(crate::input::Key::Back);
+            }
+            r.pass(20.0);
+            assert_eq!(r.place().is_none(), leave);
+            (moved(&r), of(&r, "sailfish"))
+        };
+        let (sent, has) = given(true);
+        assert!(sent.len() > 2 && sent.iter().all(|m| has.contains(&m.0)), "{sent:?}, it has {has:?}");
+        assert_eq!((sent, has), given(false));
     }
 
     #[test]

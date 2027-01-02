@@ -4,7 +4,7 @@
 //! pages and the home screen. While something installs, the app itself asks how far it is. The pages keep only their questions:
 //! [`Desk`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use mship_core::api::{Op, StoreJob, StoreList, StoreStatus, StoreVm as Entry};
 use mship_core::vmdata::size_text;
@@ -140,8 +140,6 @@ struct Desk {
     loading: bool,
     /// the list didn't come at all
     failed: Option<String>,
-    /// installs asked for: the first is with mothershipd, the others wait for its answer
-    line: VecDeque<String>,
     /// why an install didn't begin
     refused: BTreeMap<String, String>,
     url: Option<String>,
@@ -160,13 +158,15 @@ impl Desk {
 
     fn install(&mut self, id: &str, fx: &mut Fx) {
         self.refused.remove(id);
-        if self.line.iter().any(|i| i == id) {
-            return;
+        fx.work(LINE, id, Op::StoreInstall { vm: id.into() });
+    }
+
+    /// True: it is shown here.
+    fn worked(&mut self, line: &str, id: &str, r: &Result<Value, String>) -> bool {
+        if let (LINE, Err(e)) = (line, r) {
+            self.refused.insert(id.into(), e.clone());
         }
-        self.line.push_back(id.into());
-        if self.line.len() == 1 {
-            fx.ask(Op::StoreInstall { vm: id.into() }, "install");
-        }
+        line == LINE
     }
 
     /// `always`: also when the list is here already.
@@ -201,23 +201,14 @@ impl Desk {
                 self.failed = r.and_then(|v| serde_json::from_value::<StoreList>(v).map_err(|e| e.to_string())).err();
                 return true;
             }
-            "install" => {
-                let Some(id) = self.line.pop_front() else { return false };
-                if let Err(e) = r {
-                    self.refused.insert(id, e);
-                }
-                if let Some(vm) = self.line.front().cloned() {
-                    fx.ask(Op::StoreInstall { vm }, "install");
-                }
-            }
             "sample" => self.epoch = r.ok().and_then(|v| serde_json::from_value::<Reading>(v).ok()).map(|r| r.unix - cx.now).filter(|t| *t > 0.0),
             _ => {}
         }
         false
     }
 
-    fn what<'a>(&self, st: &'a StoreStatus, v: &Entry) -> What<'a> {
-        if self.line.contains(&v.id) {
+    fn what<'a>(&self, cx: &Cx, st: &'a StoreStatus, v: &Entry) -> What<'a> {
+        if cx.model.waits(LINE, &v.id) {
             return What::Asked;
         }
         let have = st.installed.get(&v.id).map(String::as_str);
@@ -452,6 +443,8 @@ enum Part {
 
 /// how long the self check's notice grows, s
 const GROWS_S: f64 = 0.4;
+/// The App's list of installs to ask for: it goes on when the page is left.
+const LINE: &str = "store";
 /// letters in the search
 const LONG: usize = 60;
 
@@ -500,7 +493,7 @@ impl Store {
             .iter()
             .chain(&shop.vms)
             .map(|v| {
-                let w = desk.what(st, v);
+                let w = desk.what(cx, st, v);
                 let now = match w {
                     _ if w.job() => Part::Work,
                     What::Update(_) => Part::Update,
@@ -641,6 +634,10 @@ impl Page for Store {
         typing
     }
 
+    fn worked(&mut self, _cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        self.desk.worked(line, key, r)
+    }
+
     fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
         if self.check.answer(name, &r) {
             self.told = cx.now;
@@ -751,7 +748,7 @@ impl Page for StoreVm {
             }
             return y - at.y;
         };
-        let w = self.desk.what(st, v);
+        let w = self.desk.what(cx, st, v);
         y += self.head(cx, out, Rect { y, ..at }, v, &w, st);
         let here = cx.model.vm(&self.id);
         let runs = here.is_some_and(|m| m.running);
@@ -812,6 +809,10 @@ impl Page for StoreVm {
             Act::Page("stop-yes") => fx.acts.push(Act::Stop(self.id.clone())),
             _ => {}
         }
+    }
+
+    fn worked(&mut self, _cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        key == self.id && self.desk.worked(line, key, r)
     }
 
     fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
@@ -1145,6 +1146,19 @@ mod tests {
         r.pass(1.0);
         assert_eq!(installs(&r), ["debian"]);
         r.pass(3.0);
+        assert_eq!(installs(&r), ["debian", "alpine"]);
+    }
+
+    #[test]
+    fn an_install_that_waits_its_turn_is_asked_for_also_when_the_page_was_left() {
+        let mut r = open("slow");
+        r.pass(4.0);
+        r.act(install("debian"));
+        r.act(install("alpine"));
+        r.pass(0.5);
+        r.key(Key::Back);
+        r.pass(8.0);
+        assert!(r.place().is_none());
         assert_eq!(installs(&r), ["debian", "alpine"]);
     }
 
