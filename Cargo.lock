@@ -1370,6 +1370,7 @@ dependencies = [
  "libc",
  "mship-core",
  "mship-host",
+ "mship-screen",
  "proc-macro2",
  "serde_json",
  "tempfile",
