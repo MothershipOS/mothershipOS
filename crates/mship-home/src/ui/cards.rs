@@ -268,15 +268,15 @@ pub fn choice(cx: &Cx, out: &mut Out, r: Rect, words: &[(&str, Act)], k: f32) {
     out.glass(r, r.h / 2.0, CLEAR, well, None);
     let w = (r.w - 8.0) / words.len().max(1) as f32;
     let drop = rect(r.x + 4.0 + w * k, r.y + 4.0, w, r.h - 8.0);
-    out.glass(drop, drop.h / 2.0, t.text.normal.alpha(0.35), t.glass.button, None);
+    out.glass(drop, drop.h / 2.0, t.text.normal.alpha(0.16), t.glass.button, None);
     for (i, (word, act)) in words.iter().enumerate() {
         let cell = rect(r.x + 4.0 + w * i as f32, r.y, w, r.h);
         let near = (1.0 - (k - i as f32).abs()).clamp(0.0, 1.0);
         let l = Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot);
         let c = cell.center();
-        out.line("choice", word, &Line { pos: vec2(c.x - l.size.x / 2.0, c.y - l.size.y / 2.0), ..l }, Ink { glow: t.text.glow * near, ..cx.ink(t.text.normal.mix(t.text.bright, near)) });
+        out.line("choice", word, &Line { pos: vec2(c.x - l.size.x / 2.0, c.y - l.size.y / 2.0), ..l }, Ink { glow: t.text.glow * near, ..cx.ink(t.text.normal.mix(t.icon.symbol_on, near)) });
         let tall = r.h.max(t.layout.touch_min);
-        out.hit(rect(cell.x, c.y - tall / 2.0, w, tall), false, act.clone());
+        out.hit(rect(cell.x + 0.25, c.y - tall / 2.0, w - 0.5, tall), false, act.clone());
     }
 }
 
