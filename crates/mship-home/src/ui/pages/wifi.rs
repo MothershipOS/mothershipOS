@@ -611,8 +611,19 @@ impl Wifi {
         let Some(n) = self.nets.iter().flatten().find(|n| n.ssid == ssid) else { return };
         // a saved one that just failed may have an old password
         let failed = self.failed.as_ref().is_some_and(|f| f.0 == ssid);
-        if n.security.is_empty() || (s.saved.iter().any(|x| x == ssid) && !failed) {
+        let (saved, open) = (s.saved.iter().any(|x| x == ssid), n.security.is_empty());
+        if saved && (open || !failed) {
             return self.join(ssid, String::new(), fx);
+        }
+        if open {
+            return fx.sheet(Question {
+                symbol: "wifi-4",
+                title: ssid.into(),
+                text: "Open network: what you send isn't encrypted. Connect?".into(),
+                verb: "Connect",
+                tone: Tone::Main,
+                act: Act::Of("open-yes", ssid.into()),
+            });
         }
         let form = Rc::new(RefCell::new(Form {
             ssid: ssid.into(),
@@ -724,6 +735,10 @@ impl Page for Wifi {
             self.join(&ssid, password, fx);
         } else if let Act::Of("net", ssid) = a {
             self.pick(cx, ssid, fx);
+        } else if let Act::Of("open-yes", ssid) = a {
+            if self.joining.is_none() && self.state(cx).is_some_and(|s| Self::lent(cx, s).is_none()) {
+                self.join(ssid, String::new(), fx);
+            }
         } else if let Act::Of("forget", ssid) = a {
             if self.forgetting.is_none() {
                 fx.sheet(Question {
@@ -870,7 +885,8 @@ pub fn shots() -> Vec<Shot> {
         shot("page-wifi-password").then(5.0, Do::Tap(net("Rooftop"))).then(6.5, Do::Type("secret")),
         shot("page-wifi-wrong").then(5.0, Do::Tap(net("Rooftop")))
             .then(6.5, Do::Type("not this one")).then(8.5, Do::Key(Key::Enter)).end(15.0),
-        shot("page-wifi-connecting").then(5.0, Do::Tap(net("Cafe Aurora"))).end(6.0),
+        shot("page-wifi-open").then(5.0, Do::Tap(net("Cafe Aurora"))),
+        shot("page-wifi-connecting").then(5.0, Do::Tap(net("Cafe Aurora"))).then(6.5, Do::Tap(Act::Page("yes"))).end(7.5),
         shot("page-wifi-forget").then(5.0, up(600.0)).then(6.5, Do::Tap(Act::Of("forget", "Cabin".into()))),
         shot("page-wifi-lent").sim(lent()),
         shot("page-wifi-ask").then(5.0, Do::Tap(RADIO)),
@@ -940,16 +956,42 @@ mod tests {
     }
 
     #[test]
-    fn an_open_network_is_joined_by_a_tap_and_says_it_is_not_encrypted() {
+    fn an_open_network_says_it_is_not_encrypted_and_asks_before_it_is_joined() {
         let mut r = open("3");
         assert!(r.says("not encrypted"));
         r.tap(net("Cafe Aurora"));
+        r.pass(1.0);
+        assert!(r.sheet() && r.says("what you send isn't") && connects(&r).is_empty(), "{:?}", r.texts());
+        r.tap(Act::Page("no"));
+        r.pass(1.0);
+        assert!(!r.sheet() && connects(&r).is_empty());
+        r.tap(net("Cafe Aurora"));
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(0.5);
         assert!(r.says("connecting") && !r.sheet());
         assert_eq!(connects(&r), [("Cafe Aurora".to_string(), 0)]);
         assert!(!r.has(net("Library-Guest")), "one at a time");
         r.pass(6.0);
         assert!(!r.says("connecting") && r.says("192.0.2.172"), "{:?}", r.texts());
         assert_eq!(scans(&r), 2, "looked again");
+    }
+
+    #[test]
+    fn a_saved_open_network_joins_at_once() {
+        let mut r = open("3");
+        r.tap(net("Cafe Aurora"));
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(8.0);
+        // left again, it is a saved one now
+        r.tap(LEAVE);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(2.0);
+        r.tap(net("Cafe Aurora"));
+        assert!(!r.sheet());
+        assert_eq!(connects(&r), vec![("Cafe Aurora".to_string(), 0); 2]);
     }
 
     #[test]
