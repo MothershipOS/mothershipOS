@@ -1,39 +1,116 @@
-//! The whole App against the simulated mothershipd.
+//! The whole App against the simulated mothershipd, and what every page's tests need for that: [`Run`], [`targets`].
 
-use mship_liquid::geom::{Vec2, vec2};
+use std::cell::RefCell;
+use std::os::fd::BorrowedFd;
+use std::rc::Rc;
+
+use mship_core::api::{Op, Topic};
+use mship_liquid::geom::{Rect, Vec2, rect, vec2};
 use mship_liquid::scene::{Item, Next};
 use mship_liquid::theme::Theme;
+use serde_json::Value;
 
-use super::kit::Act;
+use super::kit::{Act, Cx, Fx, Hit, Out};
+use super::page::{Full, Page};
+use super::place::Place;
 use super::{App, Frame, Screen, Wall, Wish};
+use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::input::{Input, Key};
 use crate::sim::{Script, Sim};
 
-const NIO: Screen = Screen { px: (1080, 2520), top_inset_px: 60 };
+pub const NIO: Screen = Screen { px: (1080, 2520), top_inset_px: 60 };
+/// as polaris with the keyboard open
+pub const SHORT: Screen = Screen { px: (1080, 1300), top_inset_px: 60 };
 
-struct Run {
-    app: App,
-    now: f64,
-    screen: Screen,
+/// The simulation, and what was asked of it.
+struct Spy(Sim, Rc<RefCell<Vec<Op>>>);
+
+impl Daemon for Spy {
+    fn request(&mut self, op: Op) -> Ticket {
+        self.1.borrow_mut().push(op.clone());
+        self.0.request(op)
+    }
+    fn poll(&mut self, now: f64) -> Vec<Incoming> {
+        self.0.poll(now)
+    }
+    fn fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
+    fn due(&self) -> Option<f64> {
+        self.0.due()
+    }
+    fn seen(&mut self, seen: bool) {
+        self.0.seen(seen)
+    }
+}
+
+/// The App, its time and its finger.
+pub struct Run {
+    pub app: App,
+    pub now: f64,
+    pub screen: Screen,
+    asked: Rc<RefCell<Vec<Op>>>,
 }
 
 impl Run {
-    fn new(scene: &str) -> Run {
-        Run::with(Sim::new(scene), NIO)
+    /// A scene of the simulation, one second old.
+    pub fn new(scene: &str) -> Run {
+        Run::on(scene, NIO)
     }
 
-    fn with(sim: Sim, screen: Screen) -> Run {
-        let mut r = Run { app: App::new(Box::new(sim), Theme::default()), now: 0.0, screen };
+    pub fn on(scene: &str, screen: Screen) -> Run {
+        Run::with(Sim::new(scene), screen)
+    }
+
+    pub fn with(sim: Sim, screen: Screen) -> Run {
+        let asked = Rc::new(RefCell::new(vec![]));
+        let app = App::new(Box::new(Spy(sim, asked.clone())), Theme::default());
+        let mut r = Run { app, now: 0.0, screen, asked };
         r.pass(1.0);
         r
     }
 
-    fn frame(&mut self) -> Frame {
+    /// The scene "3" with this page open and at rest.
+    pub fn open(place: Place) -> Run {
+        let mut r = Run::new("3");
+        r.go(place);
+        r
+    }
+
+    pub fn go(&mut self, place: Place) {
+        self.act(Act::Go(place));
+        self.pass(1.5);
+    }
+
+    /// A VM's own sheet.
+    pub fn vm(scene: &str, vm: &str) -> Run {
+        let mut r = Run::new(scene);
+        r.edit(vm);
+        r
+    }
+
+    pub fn edit(&mut self, vm: &str) {
+        self.act(Act::Edit(vm.into()));
+        self.pass(1.5);
+    }
+
+    pub fn power(&mut self) {
+        self.act(Act::PowerMenu);
+        self.pass(1.5);
+    }
+
+    /// As if it were touched, wherever it is.
+    pub fn act(&mut self, a: Act) {
+        self.app.act(a, self.now);
+    }
+
+    pub fn frame(&mut self) -> Frame {
         let wall = Wall { hour: 12, minute: (self.now / 60.0) as u8 % 60, left_s: 60.0 - self.now % 60.0 };
         self.app.frame(self.screen, self.now, wall)
     }
 
-    fn pass(&mut self, s: f64) -> Frame {
+    /// `s` seconds, frame by frame; the last frame.
+    pub fn pass(&mut self, s: f64) -> Frame {
         let end = self.now + s;
         while self.now < end {
             self.now += 1.0 / 60.0;
@@ -42,11 +119,21 @@ impl Run {
         self.frame()
     }
 
-    fn at(&self, a: &Act) -> Vec2 {
-        self.app.hits().iter().rev().find(|h| h.act == *a).unwrap_or_else(|| panic!("no {a:?}")).rect.center()
+    pub fn input(&mut self, i: Input) {
+        self.app.input(i, self.now);
+        self.pass(0.3);
     }
 
-    fn touch(&mut self, from: Vec2, by: Vec2) {
+    pub fn key(&mut self, k: Key) {
+        self.input(Input::Key(k));
+    }
+
+    pub fn write(&mut self, s: &str) {
+        self.input(Input::Text(s.into()));
+    }
+
+    /// A finger from here by that much, in 0.1 s.
+    pub fn touch(&mut self, from: Vec2, by: Vec2) {
         self.app.input(Input::Down(from), self.now);
         for i in 1..=6 {
             self.pass(0.015);
@@ -56,13 +143,107 @@ impl Run {
         self.frame();
     }
 
-    fn tap(&mut self, a: Act) {
-        let p = self.at(&a);
-        self.touch(p, Vec2::default());
+    pub fn touch_at(&mut self, p: Vec2) {
+        self.app.input(Input::Down(p), self.now);
+        self.app.input(Input::Up(p), self.now);
+        self.pass(0.5);
     }
 
-    fn says(&mut self, s: &str) -> bool {
-        self.frame().scene.unwrap_or_default().items.iter().any(|i| matches!(i, Item::Text(t) if t.text.contains(s)))
+    pub fn find(&self, a: &Act) -> Option<&Hit> {
+        self.app.hits().iter().rev().find(|h| h.act == *a)
+    }
+
+    pub fn has(&self, a: Act) -> bool {
+        self.find(&a).is_some()
+    }
+
+    /// Where it is, scrolled into view.
+    pub fn at(&mut self, a: &Act) -> Rect {
+        let h = self.find(a).unwrap_or_else(|| panic!("no {a:?}"));
+        let (y, clip) = (h.rect.center().y, h.clip);
+        if let Some(c) = clip
+            && self.app.room().is_none()
+        {
+            let s = self.app.scroll();
+            let want = (y - c.y - c.h / 2.0 + s.pos).clamp(0.0, s.max);
+            s.wheel(want - s.pos);
+            self.pass(0.05);
+        }
+        self.find(a).unwrap_or_else(|| panic!("{a:?} is gone")).rect
+    }
+
+    /// Tap it, scrolled into view first.
+    pub fn tap(&mut self, a: Act) {
+        let p = self.at(&a).center();
+        self.touch_at(p);
+    }
+
+    /// The slider `a` by the finger from where it is now to `k` (0..1).
+    pub fn slide(&mut self, a: Act, from: f32, k: f32) {
+        self.at(&a);
+        let h = self.find(&a).unwrap();
+        let t = h.slide.unwrap_or_else(|| panic!("{a:?} is no slider"));
+        let p = vec2(t.x + t.w * from, h.rect.center().y);
+        self.touch(p, vec2(t.w * (k - from), 0.0));
+        self.pass(0.3);
+    }
+
+    pub fn texts(&mut self) -> Vec<String> {
+        let text = |i: &Item| if let Item::Text(t) = i { Some(t.text.clone()) } else { None };
+        self.frame().scene.unwrap_or_default().items.iter().filter_map(text).collect()
+    }
+
+    /// Anywhere on the screen, also below its edge. A long text is several lines: ask for a word or two.
+    pub fn says(&mut self, s: &str) -> bool {
+        self.texts().iter().any(|t| t.contains(s))
+    }
+
+    /// Every request since the start.
+    pub fn sent(&self) -> Vec<Op> {
+        self.asked.borrow().clone()
+    }
+
+    pub fn asked_for(&self, f: impl Fn(&Op) -> bool) -> usize {
+        self.asked.borrow().iter().filter(|o| f(o)).count()
+    }
+
+    /// The full page that is open.
+    pub fn place(&self) -> Option<Place> {
+        self.app.place().cloned()
+    }
+
+    /// A sheet is open.
+    pub fn sheet(&self) -> bool {
+        self.app.sheet_open()
+    }
+
+    pub fn name_of(&self, id: &str) -> String {
+        self.app.model.vm(id).unwrap().name.clone()
+    }
+
+    pub fn retype(&mut self, text: &str) {
+        self.tap(Act::Page("name"));
+        for _ in 0..50 {
+            self.app.input(Input::Key(Key::Backspace), self.now);
+        }
+        self.write(text);
+    }
+}
+
+/// Everything that can be touched on the open page or sheet is large enough, on the screen and alone.
+pub fn targets(r: &Run, what: &str) {
+    let hits = r.app.hits();
+    let page = hits.iter().rposition(|h| h.act == Act::Nothing).unwrap_or_else(|| panic!("{what}: no page"));
+    let room = hits[page].rect;
+    let own: Vec<&Hit> = hits[page + 1..].iter().filter(|h| !matches!(h.act, Act::Toast | Act::Status)).collect();
+    assert!(!own.is_empty(), "{what}");
+    for (i, a) in own.iter().enumerate() {
+        assert!(a.rect.w >= 47.9 && a.rect.h >= 47.9, "{what}: {a:?}");
+        assert!(a.rect.x >= room.x && a.rect.right() <= room.right(), "{what}: {a:?}");
+        // what scrolls goes below the bar
+        for b in own[i + 1..].iter().filter(|b| b.clip == a.clip) {
+            assert!(!a.rect.overlaps(b.rect), "{what}: {a:?} {b:?}");
+        }
     }
 }
 
@@ -92,7 +273,7 @@ fn launch_starts_a_vm_that_is_off_and_the_pill_says_so_at_once() {
 #[test]
 fn a_tap_that_became_a_scroll_does_nothing() {
     let mut r = Run::new("8");
-    let p = r.at(&Act::Start("sailfish".into()));
+    let p = r.at(&Act::Start("sailfish".into())).center();
     r.touch(p, vec2(0.0, -60.0));
     r.pass(1.0);
     assert!(!r.says("starting"));
@@ -121,11 +302,15 @@ fn a_page_opens_from_the_pill_and_closes_by_back_a_pull_or_beside_it() {
 }
 
 #[test]
-fn settings_opens_the_gtk_page_and_held_the_power_menu() {
+fn settings_opens_its_page_and_held_the_power_menu() {
     let mut r = Run::new("3");
     r.tap(Act::Settings);
-    assert_eq!(r.app.wishes(), [Wish::Page("phone".into())]);
-    let p = r.at(&Act::Settings);
+    r.pass(1.0);
+    assert!(r.place() == Some(Place::Phone) && !r.has(Act::Settings) && r.app.wishes().is_empty());
+    r.key(Key::Back);
+    r.pass(1.0);
+    assert!(r.place().is_none() && r.app.pages.is_empty());
+    let p = r.at(&Act::Settings).center();
     r.app.input(Input::Down(p), r.now);
     r.pass(0.7);
     assert!(r.app.sheet.is_some());
@@ -209,13 +394,15 @@ fn a_page_and_what_is_typed_outlive_mothershipd() {
 }
 
 #[test]
-fn liquid_below_a_sheet_asks_for_no_frames() {
-    let mut r = Run::new("3");
-    r.tap(Act::Start("sailfish".into()));
-    r.pass(0.5);
-    r.tap(Act::Status);
-    let f = r.pass(2.5);
-    assert!(matches!(f.next, Next::At(t) if t - r.now > 1.0), "{:?}", f.next);
+fn liquid_below_a_sheet_or_a_page_asks_for_no_frames() {
+    for a in [Act::Status, Act::Settings] {
+        let mut r = Run::new("3");
+        r.tap(Act::Start("sailfish".into()));
+        r.tap(a.clone());
+        let f = r.pass(1.0);
+        assert!(r.app.model.vm("sailfish").unwrap().state == crate::model::State::Starting, "it still starts");
+        assert!(matches!(f.next, Next::At(t) if t - r.now > 1.0), "{a:?}: {:?}", f.next);
+    }
 }
 
 #[test]
@@ -224,4 +411,294 @@ fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
     r.app.asks.clear();
     r.app.page_closed();
     assert!(r.app.asks.values().any(|a| matches!(a, super::Ask::Region)));
+}
+
+// ------------------------------------------------ full pages
+
+/// A page with one of everything: fields far down, a slider, a question, an answer to wait for.
+#[derive(Default)]
+struct Demo {
+    log: Rc<RefCell<Vec<String>>>,
+    fixed: bool,
+    /// the field has the focus
+    typing: bool,
+    /// it goes back in itself once
+    inner: bool,
+}
+
+struct Ask;
+
+impl Page for Demo {
+    fn draw(&mut self, _cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        let item = |n: f32| rect(at.x, at.y + 100.0 * n, at.w, 60.0);
+        if self.fixed {
+            out.hit(item(1.0), false, Act::Page("own"));
+            return 0.0;
+        }
+        out.slide(item(0.0), rect(at.x + 20.0, at.y, at.w - 40.0, 60.0), Act::Page("level"));
+        out.hit(item(1.0), false, Act::Page("ask"));
+        out.hit(item(12.0), false, Act::Page("field"));
+        if self.typing {
+            out.focus = Some(item(12.0));
+        }
+        1300.0
+    }
+    fn act(&mut self, _cx: &Cx, a: &Act, fx: &mut Fx) {
+        match a {
+            Act::Page("ask") => fx.sheet(Ask),
+            Act::Page("field") => {
+                self.typing = true;
+                fx.wish(Wish::Keyboard(true));
+            }
+            _ => {}
+        }
+        self.log.borrow_mut().push(format!("{a:?}"));
+    }
+    fn slide(&mut self, _cx: &Cx, _a: &Act, k: f32, end: bool, _fx: &mut Fx) {
+        self.log.borrow_mut().push(format!("{k:.1} {end}"));
+    }
+    fn back(&mut self, _cx: &Cx, _fx: &mut Fx) -> bool {
+        std::mem::take(&mut self.inner)
+    }
+    fn answer(&mut self, _cx: &Cx, name: &'static str, _r: Result<Value, String>, _fx: &mut Fx) {
+        self.log.borrow_mut().push(name.into());
+    }
+    fn closed(&mut self, _fx: &mut Fx) {
+        self.log.borrow_mut().push("closed".into());
+    }
+    fn topics(&self) -> &'static [Topic] {
+        &[Topic::Cpu, Topic::Host]
+    }
+    fn fixed(&self) -> bool {
+        self.fixed
+    }
+    fn finger(&mut self, _cx: &Cx, i: &Input, _fx: &mut Fx) {
+        self.log.borrow_mut().push(format!("{i:?}").chars().take_while(|c| c.is_alphabetic()).collect());
+    }
+}
+
+impl Page for Ask {
+    fn draw(&mut self, _cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        out.hit(rect(at.x, at.y, at.w, 60.0), false, Act::Page("yes"));
+        60.0
+    }
+    fn act(&mut self, _cx: &Cx, _a: &Act, fx: &mut Fx) {
+        fx.down(Act::Of("answer", "42".into()));
+        fx.close = true;
+    }
+}
+
+/// Over the home screen, at rest; what the page says it got.
+fn demo(d: Demo) -> (Run, Rc<RefCell<Vec<String>>>) {
+    let (mut r, log) = (Run::new("3"), d.log.clone());
+    r.app.serial += 1;
+    r.app.pages.push(Full::new(Box::new(d), Place::About, r.app.serial, None));
+    r.pass(1.5);
+    (r, log)
+}
+
+#[test]
+fn pages_lie_over_each_other_and_back_goes_one_level_up() {
+    let mut r = Run::open(Place::Phone);
+    r.app.pages[0].scroll.wheel(50.0);
+    r.go(Place::Region);
+    r.go(Place::Zones);
+    assert!(r.says("Time zone") && !r.says("Region & time") && !r.says("PixelOS"), "what is covered isn't drawn: {:?}", r.texts());
+    r.tap(Act::Back);
+    r.pass(1.0);
+    assert!(r.place() == Some(Place::Region) && r.app.pages.len() == 2);
+    r.key(Key::Back);
+    r.pass(1.0);
+    assert!(r.place() == Some(Place::Phone) && r.app.pages[0].scroll.pos == 50.0, "as it was");
+    // the same page again is the one that is there
+    r.go(Place::Region);
+    r.go(Place::Zones);
+    r.go(Place::Phone);
+    assert!(r.app.pages.len() == 1 && r.place() == Some(Place::Phone));
+}
+
+#[test]
+fn back_twice_in_a_hurry_goes_two_levels_up_and_a_page_can_open_while_one_leaves() {
+    let mut r = Run::open(Place::Phone);
+    r.go(Place::Region);
+    r.app.input(Input::Key(Key::Back), r.now);
+    r.pass(0.1);
+    r.app.input(Input::Key(Key::Back), r.now);
+    r.pass(0.05);
+    assert!(r.place().is_none() && r.says("PixelOS") && r.has(Act::Settings));
+    r.act(Act::Go(Place::Store));
+    r.pass(1.5);
+    assert!(r.place() == Some(Place::Store) && r.app.pages.len() == 1);
+}
+
+#[test]
+fn a_swipe_from_the_left_edge_takes_the_page_along() {
+    let mut r = Run::open(Place::Phone);
+    r.touch(vec2(6.0, 400.0), vec2(40.0, 0.0));
+    r.pass(0.3);
+    assert!(r.place().is_some(), "not far enough");
+    r.pass(1.0);
+    assert!(r.app.pages[0].covers());
+    r.app.input(Input::Down(vec2(6.0, 400.0)), r.now);
+    for x in [50.0, 150.0, 250.0] {
+        r.app.input(Input::Move(vec2(x, 410.0)), r.now);
+        r.pass(0.1);
+    }
+    assert!((r.app.pages[0].open.value - (1.0 - 244.0 / 393.0)).abs() < 0.01 && r.says("PixelOS"), "it hangs on the finger");
+    r.app.input(Input::Up(vec2(250.0, 410.0)), r.now);
+    r.pass(1.0);
+    assert!(r.app.pages.is_empty());
+    // the same way elsewhere is no way back
+    let mut r = Run::open(Place::Phone);
+    r.touch(vec2(100.0, 400.0), vec2(250.0, 0.0));
+    r.pass(1.0);
+    assert!(r.place().is_some());
+}
+
+#[test]
+fn a_page_that_goes_back_in_itself_stays() {
+    for swipe in [false, true] {
+        let (mut r, _) = demo(Demo { inner: true, ..Demo::default() });
+        if swipe { r.touch(vec2(6.0, 400.0), vec2(300.0, 0.0)) } else { r.key(Key::Back) }
+        r.pass(1.0);
+        assert!(r.app.pages.len() == 1 && r.app.pages[0].covers());
+        r.key(Key::Back);
+        r.pass(1.0);
+        assert!(r.app.pages.is_empty());
+    }
+}
+
+#[test]
+fn a_slider_follows_the_finger_and_only_level_drags_are_its() {
+    let (mut r, log) = demo(Demo::default());
+    r.slide(Act::Page("level"), 0.2, 0.8);
+    let said = log.take();
+    assert!(said.len() > 3 && said.last().unwrap() == "0.8 true" && said[..said.len() - 1].iter().all(|s| s.ends_with("false")), "{said:?}");
+    assert_eq!(r.app.pages[0].scroll.pos, 0.0);
+    r.tap(Act::Page("level"));
+    assert_eq!(log.take(), ["0.5 true"], "a tap sets it");
+    let p = r.at(&Act::Page("level")).center();
+    r.touch(p, vec2(5.0, -80.0));
+    assert!(log.take().is_empty() && r.app.pages[0].scroll.pos > 30.0, "up and down scrolls");
+}
+
+#[test]
+fn what_a_sheet_decides_gets_to_the_page_below() {
+    let (mut r, log) = demo(Demo::default());
+    r.tap(Act::Page("ask"));
+    r.pass(1.0);
+    assert!(r.sheet() && log.take() == ["Page(\"ask\")"]);
+    targets(&r, "the question");
+    r.tap(Act::Page("yes"));
+    r.pass(1.0);
+    assert!(!r.sheet() && r.app.sheet.is_none() && r.place().is_some());
+    assert_eq!(log.take(), ["Of(\"answer\", \"42\")"]);
+}
+
+#[test]
+fn the_field_stays_in_sight_when_the_keyboard_comes() {
+    let (mut r, _) = demo(Demo::default());
+    r.tap(Act::Page("field"));
+    r.screen = SHORT;
+    r.pass(1.5);
+    let seen = |r: &Run| {
+        let f = r.find(&Act::Page("field")).unwrap().rect;
+        f.y > 90.0 && f.bottom() < r.app.metrics.size.y
+    };
+    assert!(seen(&r), "{:?}", r.find(&Act::Page("field")));
+    // scrolled away by hand it stays away, until something is typed
+    r.touch(vec2(200.0, 200.0), vec2(0.0, 250.0));
+    r.pass(1.0);
+    assert!(!seen(&r));
+    r.write("a");
+    r.pass(1.0);
+    assert!(seen(&r));
+}
+
+#[test]
+fn a_fixed_page_gets_the_finger_but_for_its_own_buttons_and_the_edge() {
+    let (mut r, log) = demo(Demo { fixed: true, ..Demo::default() });
+    r.touch(vec2(200.0, 500.0), vec2(0.0, -100.0));
+    let said = log.take();
+    assert!(said[0] == "Down" && said[1] == "Move" && said.last().unwrap() == "Up", "{said:?}");
+    r.tap(Act::Page("own"));
+    assert_eq!(log.take(), ["Page(\"own\")"]);
+    r.app.input(Input::Down(vec2(200.0, 500.0)), r.now);
+    r.app.input(Input::Cancel, r.now);
+    assert_eq!(log.take(), ["Down", "Cancel"]);
+    r.touch(vec2(5.0, 500.0), vec2(300.0, 0.0));
+    r.pass(1.0);
+    assert_eq!(log.take(), ["Down", "Cancel", "closed"]);
+    assert!(r.app.pages.is_empty());
+}
+
+#[test]
+fn its_own_topics_are_subscribed_only_while_it_is_open_and_seen() {
+    let (mut r, _) = demo(Demo::default());
+    let on = || Op::Subscribe { topics: vec![Topic::Cpu] };
+    let off = || Op::Unsubscribe { topics: vec![Topic::Cpu] };
+    let subs = |r: &Run| r.sent().into_iter().filter(|o| matches!(o, Op::Subscribe { .. } | Op::Unsubscribe { .. })).collect::<Vec<_>>();
+    assert_eq!(subs(&r), [on()]);
+    r.act(Act::Show("pixelos".into()));
+    r.pass(1.0);
+    assert_eq!(subs(&r), [on(), off()], "a VM has the screen");
+    r.pass(4.0);
+    assert_eq!(subs(&r), [on(), off(), on()]);
+    assert!(r.place() == Some(Place::About) && r.app.pages[0].covers(), "and it is there as it was");
+    r.go(Place::Store);
+    assert_eq!(subs(&r).last(), Some(&off()), "another page covers it");
+    r.key(Key::Back);
+    r.pass(1.0);
+    r.key(Key::Back);
+    r.pass(1.0);
+    assert_eq!(subs(&r)[4..], [on(), off()]);
+}
+
+#[test]
+fn an_answer_finds_its_page_below_others_and_none_when_it_is_closed() {
+    let (mut r, log) = demo(Demo::default());
+    let serial = r.app.serial;
+    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi"));
+    r.go(Place::Store);
+    assert_eq!(log.take(), ["wifi"]);
+    r.act(Act::Go(Place::About));
+    r.pass(1.0);
+    r.app.request(Op::WifiStatus, super::Ask::Page(serial, "wifi"));
+    r.app.input(Input::Key(Key::Back), r.now);
+    r.pass(1.0);
+    assert_eq!(log.take(), ["closed"]);
+}
+
+#[test]
+fn the_page_of_a_vm_that_is_removed_goes_too() {
+    let mut r = Run::vm("3", "sailfish");
+    r.tap(Act::Page("hardware"));
+    r.pass(1.0);
+    assert!(r.place().is_some());
+    r.app.request(Op::VmRemove { vm: "sailfish".into() }, super::Ask::Quiet);
+    r.pass(5.0);
+    assert!(r.app.pages.is_empty() && r.app.sheet.is_none());
+}
+
+#[test]
+fn the_phones_sheet_opens_over_a_page_and_leaves_it_there() {
+    let mut r = Run::open(Place::Region);
+    r.tap(Act::Status);
+    r.pass(1.0);
+    assert!(r.sheet() && r.says("Power off"));
+    r.key(Key::Back);
+    r.pass(1.0);
+    assert!(!r.sheet() && r.place() == Some(Place::Region));
+}
+
+#[test]
+fn a_page_at_rest_asks_for_no_frames_and_every_target_is_large() {
+    for place in [Place::Phone, Place::Region, Place::Terminal, Place::VmHardware("pixelos".into())] {
+        for screen in [NIO, Screen { px: (480, 800), top_inset_px: 0 }] {
+            let mut r = Run::on("3", screen);
+            r.go(place.clone());
+            targets(&r, &format!("{place:?}"));
+            assert!(matches!(r.pass(2.0).next, Next::At(_) | Next::Idle), "{place:?}");
+        }
+    }
 }

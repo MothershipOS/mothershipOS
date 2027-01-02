@@ -16,7 +16,8 @@ use super::field::Field;
 use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row, scaled};
 use super::layout::{self, Line};
 use super::pill;
-use super::sheet::Page;
+use super::page::Page;
+use super::place::Place;
 use crate::input::{Input, Key};
 use crate::model::{self, State, Vm};
 
@@ -529,7 +530,7 @@ impl Page for VmPage {
             Act::Page("field") => fx.wish(Wish::Keyboard(true)),
             Act::Page("cancel") => self.stop_editing(fx),
             Act::Page("save") => self.save(cx, fx),
-            Act::Page("hardware") => fx.wish(Wish::Page(format!("vm:{}", self.id))),
+            Act::Page("hardware") => fx.go(Place::VmHardware(self.id.clone())),
             Act::Page("update") => {
                 fx.ask(Op::StoreInstall { vm: vm() }, "update");
                 fx.say(format!("Updating {}…", self.name(v)));
@@ -626,150 +627,12 @@ impl Page for VmPage {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use std::cell::RefCell;
-    use std::os::fd::BorrowedFd;
-    use std::rc::Rc;
-
-    use mship_liquid::geom::Vec2;
-    use mship_liquid::theme::Theme;
+mod tests {
+    use mship_liquid::geom::vec2;
 
     use super::*;
-    use crate::daemon::{Daemon, Incoming, Ticket};
-    use crate::sim::Sim;
-    use crate::ui::kit::Hit;
-    use crate::ui::{App, Screen, Wall};
-
-    pub const NIO: Screen = Screen { px: (1080, 2520), top_inset_px: 60 };
-
-    /// The simulation, and what was asked of it.
-    struct Spy(Sim, Rc<RefCell<Vec<Op>>>);
-
-    impl Daemon for Spy {
-        fn request(&mut self, op: Op) -> Ticket {
-            self.1.borrow_mut().push(op.clone());
-            self.0.request(op)
-        }
-        fn poll(&mut self, now: f64) -> Vec<Incoming> {
-            self.0.poll(now)
-        }
-        fn fd(&self) -> Option<BorrowedFd<'_>> {
-            None
-        }
-        fn due(&self) -> Option<f64> {
-            self.0.due()
-        }
-        fn seen(&mut self, seen: bool) {
-            self.0.seen(seen)
-        }
-    }
-
-    pub struct Run {
-        pub app: App,
-        pub now: f64,
-        screen: Screen,
-        asked: Rc<RefCell<Vec<Op>>>,
-    }
-
-    impl Run {
-        pub fn new(scene: &str, screen: Screen) -> Run {
-            let asked = Rc::new(RefCell::new(vec![]));
-            let app = App::new(Box::new(Spy(Sim::new(scene), asked.clone())), Theme::default());
-            let mut r = Run { app, now: 0.0, screen, asked };
-            r.pass(1.0);
-            r
-        }
-
-        pub fn open(scene: &str, vm: &str) -> Run {
-            let mut r = Run::new(scene, NIO);
-            r.edit(vm);
-            r
-        }
-
-        pub fn edit(&mut self, vm: &str) {
-            self.app.act(Act::Edit(vm.into()), self.now);
-            self.pass(1.5);
-        }
-
-        pub fn power(&mut self) {
-            self.app.act(Act::PowerMenu, self.now);
-            self.pass(1.5);
-        }
-
-        fn frame(&mut self) -> crate::ui::Frame {
-            let wall = Wall { hour: 12, minute: (self.now / 60.0) as u8 % 60, left_s: 60.0 - self.now % 60.0 };
-            self.app.frame(self.screen, self.now, wall)
-        }
-
-        pub fn pass(&mut self, s: f64) {
-            let end = self.now + s;
-            while self.now < end {
-                self.now += 1.0 / 60.0;
-                self.frame();
-            }
-        }
-
-        pub fn input(&mut self, i: Input) {
-            self.app.input(i, self.now);
-            self.pass(0.3);
-        }
-
-        pub fn touch_at(&mut self, p: Vec2) {
-            self.app.input(Input::Down(p), self.now);
-            self.app.input(Input::Up(p), self.now);
-            self.pass(0.5);
-        }
-
-        fn find(&self, a: &Act) -> Option<&Hit> {
-            self.app.hits().iter().rev().find(|h| h.act == *a)
-        }
-
-        pub fn has(&self, a: Act) -> bool {
-            self.find(&a).is_some()
-        }
-
-        /// Tap it, scrolled into view first.
-        pub fn tap(&mut self, a: Act) {
-            let h = self.find(&a).unwrap_or_else(|| panic!("no {a:?}"));
-            let (y, clip) = (h.rect.center().y, h.clip);
-            if let (Some(c), Some(s)) = (clip, &mut self.app.sheet) {
-                let want = (y - c.y - c.h / 2.0 + s.scroll.pos).clamp(0.0, s.scroll.max);
-                s.scroll.wheel(want - s.scroll.pos);
-                self.pass(0.05);
-            }
-            let p = self.find(&a).unwrap().rect.center();
-            self.touch_at(p);
-        }
-
-        pub fn texts(&mut self) -> Vec<String> {
-            let text = |i: &Item| if let Item::Text(t) = i { Some(t.text.clone()) } else { None };
-            self.frame().scene.unwrap_or_default().items.iter().filter_map(text).collect()
-        }
-
-        pub fn says(&mut self, s: &str) -> bool {
-            self.texts().iter().any(|t| t.contains(s))
-        }
-
-        pub fn sent(&self) -> Vec<Op> {
-            self.asked.borrow().clone()
-        }
-
-        fn asked_for(&self, f: impl Fn(&Op) -> bool) -> usize {
-            self.asked.borrow().iter().filter(|o| f(o)).count()
-        }
-
-        fn name_of(&self, id: &str) -> String {
-            self.app.model.vm(id).unwrap().name.clone()
-        }
-
-        fn retype(&mut self, text: &str) {
-            self.tap(Act::Page("name"));
-            for _ in 0..50 {
-                self.app.input(Input::Key(Key::Backspace), self.now);
-            }
-            self.input(Input::Text(text.into()));
-        }
-    }
+    use crate::ui::Screen;
+    use crate::ui::tests::{Run, targets};
 
     fn renames(r: &Run) -> usize {
         r.asked_for(|o| matches!(o, Op::VmRename { .. }))
@@ -778,7 +641,7 @@ pub(super) mod tests {
     #[test]
     fn a_rename_is_saved_by_the_button_or_enter_and_shown_at_once() {
         for enter in [false, true] {
-            let mut r = Run::open("3", "sailfish");
+            let mut r = Run::vm("3", "sailfish");
             r.retype("Old phone");
             assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
             if enter {
@@ -798,7 +661,7 @@ pub(super) mod tests {
     #[test]
     fn back_and_the_cross_leave_the_name_as_it_was() {
         for back in [true, false] {
-            let mut r = Run::open("3", "sailfish");
+            let mut r = Run::vm("3", "sailfish");
             r.retype("Nope");
             r.app.wishes();
             if back {
@@ -814,7 +677,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_emptied_name_is_the_packages_again() {
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.retype("Old phone");
         r.tap(Act::Page("save"));
         r.pass(1.0);
@@ -827,7 +690,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_name_another_vm_has_is_refused_and_can_be_mended() {
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.retype("ubuntu");
         r.tap(Act::Page("save"));
         assert!(r.says("Another VM") && r.has(Act::Page("save")));
@@ -840,7 +703,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_long_name_left_alone_is_not_cut() {
-        let mut r = Run::open("long", "full");
+        let mut r = Run::vm("long", "full");
         r.tap(Act::Page("name"));
         r.tap(Act::Page("save"));
         assert_eq!(renames(&r), 0);
@@ -848,7 +711,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_closed_sheet_takes_the_keyboard_along() {
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.tap(Act::Page("name"));
         r.app.wishes();
         r.touch_at(vec2(200.0, 30.0));
@@ -858,7 +721,7 @@ pub(super) mod tests {
     #[test]
     fn remove_asks_first_and_only_then_sends() {
         let removes = |r: &Run| r.asked_for(|o| matches!(o, Op::VmRemove { .. }));
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.tap(Act::Page("remove"));
         assert!(r.says("Remove Sailfish OS?") && r.says("Frees") && removes(&r) == 0, "{:?}", r.texts());
         r.tap(Act::Page("keep"));
@@ -877,7 +740,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_running_vm_has_no_remove_and_no_repair() {
-        let mut r = Run::open("3", "pixelos");
+        let mut r = Run::vm("3", "pixelos");
         assert!(r.has(Act::Sleep("pixelos".into())) && r.has(Act::Stop("pixelos".into())) && r.has(Act::Show("pixelos".into())));
         assert!(!r.has(Act::Page("remove")) && !r.has(Act::Page("repair")) && !r.says("Repair"));
     }
@@ -885,10 +748,10 @@ pub(super) mod tests {
     #[test]
     fn counters_are_asked_only_while_it_runs_and_is_open() {
         let asks = |r: &Run| r.asked_for(|o| *o == Op::Resources);
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.pass(5.0);
         assert_eq!(asks(&r), 0, "it is off");
-        let mut r = Run::open("3", "pixelos");
+        let mut r = Run::vm("3", "pixelos");
         r.pass(5.0);
         let n = asks(&r);
         assert!((3..=5).contains(&n), "every 2 s: {n}");
@@ -900,7 +763,7 @@ pub(super) mod tests {
 
     #[test]
     fn between_two_readings_nothing_moves() {
-        let mut r = Run::open("3", "pixelos");
+        let mut r = Run::vm("3", "pixelos");
         r.pass(6.0);
         let mut still = 0;
         for _ in 0..120 {
@@ -915,7 +778,7 @@ pub(super) mod tests {
         assert_eq!((stepped(Some(4096), true, 7168), stepped(Some(4096), false, 7168)), (Some(4608), Some(3584)));
         assert_eq!((stepped(Some(GUEST_MIN_MB), false, 7168), stepped(Some(6656), true, 7168)), (Some(GUEST_MIN_MB), None));
         assert_eq!((stepped(None, false, 7168), stepped(None, true, 7168), stepped(Some(3000), true, 7168)), (Some(6656), None, Some(3072)));
-        let mut r = Run::open("3", "sailfish");
+        let mut r = Run::vm("3", "sailfish");
         r.tap(Act::Page("more"));
         r.tap(Act::Page("more"));
         assert_eq!(r.app.model.vm("sailfish").unwrap().memory_mb, Some(5120));
@@ -924,9 +787,13 @@ pub(super) mod tests {
 
     #[test]
     fn repair_update_and_hardware() {
-        let mut r = Run::open("states", "sailfish");
+        let mut r = Run::vm("states", "sailfish");
         r.tap(Act::Page("hardware"));
-        assert_eq!(r.app.wishes(), [Wish::Page("vm:sailfish".into())]);
+        r.pass(1.0);
+        assert!(r.place() == Some(Place::VmHardware("sailfish".into())) && r.app.sheet.is_none());
+        r.input(Input::Key(Key::Back));
+        r.pass(1.0);
+        assert!(r.place().is_none() && r.app.sheet.is_some(), "its sheet is there again");
         r.tap(Act::Page("repair"));
         r.pass(0.5);
         assert!(r.says("repairing") && r.says("One moment") && !r.has(Act::Page("remove")));
@@ -937,51 +804,35 @@ pub(super) mod tests {
         assert!(r.says("Updating") && !r.has(Act::Page("update")), "{:?}", r.texts());
     }
 
-    /// Everything that can be touched on the sheet is large enough and alone.
-    fn check(r: &Run, what: &str) {
-        let hits = r.app.hits();
-        let sheet = hits.iter().position(|h| h.act == Act::Nothing).unwrap_or_else(|| panic!("{what}: no sheet"));
-        let room = hits[sheet].rect;
-        let own: Vec<&Hit> = hits[sheet + 1..].iter().filter(|h| h.act != Act::Toast).collect();
-        assert!(!own.is_empty(), "{what}");
-        for (i, a) in own.iter().enumerate() {
-            assert!(a.rect.w >= 47.9 && a.rect.h >= 47.9, "{what}: {a:?}");
-            assert!(a.rect.x >= room.x && a.rect.right() <= room.right(), "{what}: {a:?}");
-            for b in &own[i + 1..] {
-                assert!(!a.rect.overlaps(b.rect), "{what}: {a:?} {b:?}");
-            }
-        }
-    }
-
     #[test]
     fn every_target_is_large_and_alone_on_every_sheet() {
         let small = Screen { px: (480, 800), top_inset_px: 0 };
         for screen in [Screen { px: (1080, 2160), top_inset_px: 0 }, small] {
-            for scene in ["0", "1", "3", "8", "long", "states", "offline"] {
-                let mut r = Run::new(scene, screen);
+            for scene in ["0", "1", "3", "8", "long", "states", "offline", "down"] {
+                let mut r = Run::on(scene, screen);
                 let ids: Vec<String> = r.app.model.vms.iter().map(|v| v.id.clone()).collect();
                 for id in ids {
                     r.edit(&id);
                     let what = format!("{screen:?} {scene} {id}");
-                    check(&r, &what);
+                    targets(&r, &what);
                     r.tap(Act::Page("name"));
-                    check(&r, &format!("{what} rename"));
+                    targets(&r, &format!("{what} rename"));
                     r.input(Input::Key(Key::Back));
                     if r.has(Act::Page("remove")) {
                         r.tap(Act::Page("remove"));
                         r.pass(1.0);
-                        check(&r, &format!("{what} remove"));
+                        targets(&r, &format!("{what} remove"));
                     }
                     r.app.act(Act::Outside, r.now);
                     r.pass(1.0);
                 }
                 r.app.act(Act::Add, r.now);
                 r.pass(1.5);
-                check(&r, &format!("{scene} add"));
+                targets(&r, &format!("{scene} add"));
                 r.app.act(Act::Outside, r.now);
                 r.pass(1.0);
                 r.power();
-                check(&r, &format!("{scene} power"));
+                targets(&r, &format!("{scene} power"));
             }
         }
     }

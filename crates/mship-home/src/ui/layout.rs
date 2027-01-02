@@ -165,6 +165,41 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     Pill { body, icon, launch, edit, edit_touch: Rect::round(edit.center(), l.touch_min), name: down(name, y), state: down(state, under) }
 }
 
+/// A full page: below the status line a bar with the way back, then its title, then what it shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub back: Rect,
+    /// a round button at the right, if it has one
+    pub action: Rect,
+    /// large, before anything scrolled
+    pub title: Line,
+    /// in the bar: its corner, and how much smaller it is there
+    pub small: Vec2,
+    pub shrink: f32,
+    /// the content's top before anything scrolled
+    pub content: f32,
+}
+
+/// The way back, and a page's own button.
+const BAR: f32 = 48.0;
+
+pub fn page(m: &Metrics, t: &Theme, title: &str, action: bool) -> Page {
+    let (l, x) = (&t.layout, &t.text);
+    let status = m.inset + 6.0 + l.status_height;
+    let back = rect(l.margin - 2.0, status + 4.0, BAR, BAR);
+    let wide = m.size.x - 2.0 * (l.margin + 6.0);
+    let at = vec2(l.margin + 6.0, back.bottom() + 8.0);
+    // a long one is smaller, a very long one cut
+    let fits = |dot: f32| measure(&clean(title), Face::Bold, dot, m.scale).x <= wide;
+    let dot = [x.title_dot, x.title_dot * 0.72].into_iter().find(|d| fits(*d)).unwrap_or(x.name_dot);
+    let title = Line::new(m, &fit(&clean(title), Face::Bold, dot, m.scale, wide), at, Face::Bold, dot);
+    let left = back.right() + 12.0;
+    let room = m.size.x - left - l.margin - if action { BAR + 8.0 } else { 0.0 };
+    let shrink = (x.name_dot * 1.15 / dot).min(room / title.size.x.max(1.0)).min(1.0);
+    let small = vec2(left, back.center().y - title.size.y * shrink / 2.0);
+    Page { back, action: rect(m.size.x - l.margin + 2.0 - BAR, back.y, BAR, BAR), content: title.rect().bottom() + 16.0, title, small, shrink }
+}
+
 /// A sheet of this content height, standing on the screen's lower edge.
 pub fn sheet(m: &Metrics, content: f32) -> Rect {
     let top = m.inset + 44.0;
@@ -254,6 +289,24 @@ mod tests {
         let t = Theme::default();
         for s in &SCREENS[..2] {
             assert_eq!(home(&Metrics::new(*s, &t), &t, 3).scroll, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_pages_title_fits_large_and_in_the_bar() {
+        let t = Theme::default();
+        for s in SCREENS {
+            let m = Metrics::new(s, &t);
+            let all = rect(0.0, m.inset, m.size.x, m.size.y - m.inset);
+            for name in NAMES {
+                for action in [false, true] {
+                    let p = page(&m, &t, name, action);
+                    let small = rect(p.small.x, p.small.y, p.title.size.x * p.shrink, p.title.size.y * p.shrink);
+                    assert!(inside(p.title.rect(), all) && inside(small, all), "{s:?} {name} {p:?}");
+                    assert!(!small.overlaps(p.back) && (!action || !small.overlaps(p.action)), "{s:?} {name} {p:?}");
+                    assert!(p.title.pos.y >= p.back.bottom() && p.content > p.title.rect().bottom() && p.back.w >= t.layout.touch_min);
+                }
+            }
         }
     }
 

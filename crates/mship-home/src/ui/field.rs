@@ -85,6 +85,7 @@ impl Field {
             out.line("field", &format!("{name}/{id}"), &Line::new(&cx.m, &c, vec2(r.x + (x - own) as f32 * px, y), face, dot), cx.ink(t.text.bright));
         }
         if focused {
+            out.focus = Some(r);
             let x = r.x + caret(&shown, face, self.caret - from) as f32 * px;
             out.solid(rect(x - 1.0, r.center().y - 13.0, 2.5, 26.0), 1.25, t.text.bright);
         }

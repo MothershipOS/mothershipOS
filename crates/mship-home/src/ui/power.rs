@@ -5,9 +5,9 @@ use mship_core::api::Op;
 use mship_liquid::geom::{Rect, rect};
 use mship_liquid::scene::Face;
 
-use super::Wish;
 use super::kit::{Act, Cx, Fx, Out, Tone, button, row};
-use super::sheet::Page;
+use super::page::Page;
+use super::place::Place;
 use super::vmpage::{heading, paragraph};
 use crate::model;
 
@@ -34,8 +34,8 @@ impl Page for Power {
         y += heading(cx, out, "power", "Phone", rect(at.x, y, at.w, 0.0)) + 6.0;
         let line = |cx: &Cx, out: &mut Out, who: &str, s: &str, y: f32| paragraph(cx, out, who, s, rect(at.x + 4.0, y, at.w - 8.0, 0.0), Face::Regular, t.text.body_dot, t.text.dim, 5);
         y += line(cx, out, "phone-battery", &battery(&cx.model.status), y) + 18.0;
-        y += row(cx, out, rect(at.x, y, at.w, 0.0), "settings", "Settings", "Wi-Fi, display, battery, performance", t.text.bright, Some(Act::Page("settings"))) + 8.0;
-        y += row(cx, out, rect(at.x, y, at.w, 0.0), "terminal", "Terminal", "mothershipOS's own shell", t.text.bright, Some(Act::Page("terminal"))) + 24.0;
+        y += row(cx, out, rect(at.x, y, at.w, 0.0), "settings", "Settings", "Wi-Fi, display, battery, performance", t.text.bright, Some(Act::Go(Place::Phone))) + 8.0;
+        y += row(cx, out, rect(at.x, y, at.w, 0.0), "terminal", "Terminal", "mothershipOS's own shell", t.text.bright, Some(Act::Go(Place::Terminal))) + 24.0;
         let running = model::running(cx.model);
         let first = match running.len() {
             0 => "No VM is running.".to_string(),
@@ -54,11 +54,6 @@ impl Page for Power {
         let (op, word) = match a {
             Act::Page("reboot") => (Op::Reboot, "Restarting…"),
             Act::Page("off") => (Op::PowerOff, "Powering off…"),
-            Act::Page(p @ ("terminal" | "settings")) => {
-                fx.wish(Wish::Page(if *p == "settings" { "phone" } else { "terminal" }.into()));
-                fx.close = true;
-                return;
-            }
             _ => return,
         };
         fx.ask(op, "");
@@ -70,12 +65,12 @@ impl Page for Power {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::vmpage::tests::{NIO, Run};
+    use crate::ui::tests::Run;
 
     #[test]
     fn a_choice_closes_the_sheet_and_says_what_happens() {
         for (scene, act, says) in [("3", "off", "Shutting down the VMs"), ("0", "off", "Powering off"), ("0", "reboot", "Restarting")] {
-            let mut r = Run::new(scene, NIO);
+            let mut r = Run::new(scene);
             r.power();
             r.tap(Act::Page(act));
             r.pass(1.0);
@@ -86,13 +81,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_terminal_are_pages_of_the_old_shell() {
-        for (row, page) in [("terminal", "terminal"), ("settings", "phone")] {
-            let mut r = Run::new("3", NIO);
+    fn settings_and_terminal_are_pages_and_the_sheet_goes() {
+        for place in [Place::Terminal, Place::Phone] {
+            let mut r = Run::new("3");
             r.tap(Act::Status);
             r.pass(1.0);
-            r.tap(Act::Page(row));
-            assert_eq!(r.app.wishes(), [Wish::Page(page.into())]);
+            r.tap(Act::Go(place.clone()));
+            r.pass(1.0);
+            assert!(r.place() == Some(place) && r.app.sheet.is_none() && r.app.wishes().is_empty());
         }
     }
 
@@ -107,7 +103,7 @@ mod tests {
 
     #[test]
     fn who_is_shut_down_first_is_named() {
-        let mut r = Run::new("8", NIO);
+        let mut r = Run::new("8");
         r.power();
         let all = r.texts().join(" ");
         assert!(all.contains("are shut down first.") && all.contains("PixelOS") && all.contains("Debian") && !all.contains("Sailfish OS."), "{all}");

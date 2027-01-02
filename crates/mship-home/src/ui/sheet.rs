@@ -3,36 +3,11 @@
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::scene::{self, Item, Layer, Material, Next, Text};
-use serde_json::Value;
 
 use super::kit::{Act, CLEAR, Cx, Fx, Out, mix, mix_rect, smooth};
 use super::layout;
+use super::page::{Aim, Page};
 use super::scroll::Scroll;
-use crate::input::Input;
-
-/// What is on a sheet.
-pub trait Page {
-    /// Draw at `at` (x and width; y is its top, already scrolled) and say how high it is. Touches arrive as [`Act`]s:
-    /// its own are [`Act::Page`] and [`Act::Of`].
-    fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32;
-    fn act(&mut self, _cx: &Cx, _a: &Act, _fx: &mut Fx) {}
-    /// Typed text and keys but Back; false: not wanted.
-    fn typed(&mut self, _cx: &Cx, _i: &Input, _fx: &mut Fx) -> bool {
-        false
-    }
-    /// True: it went back by itself (a field, a question); false: the sheet closes.
-    fn back(&mut self, _cx: &Cx, _fx: &mut Fx) -> bool {
-        false
-    }
-    /// The answer to a request it made with a name.
-    fn answer(&mut self, _cx: &Cx, _name: &'static str, _r: Result<Value, String>, _fx: &mut Fx) {}
-    /// Once a frame while it is open and seen: what it has to ask again and again. When it wants the next one.
-    fn tick(&mut self, _cx: &Cx, _fx: &mut Fx) -> Option<f64> {
-        None
-    }
-    /// It closes: the keyboard, for one, goes with it.
-    fn closed(&mut self, _fx: &mut Fx) {}
-}
 
 pub enum Origin {
     /// a VM's pill
@@ -40,6 +15,8 @@ pub enum Origin {
     Settings,
     Status,
     Add,
+    /// what was touched on a page
+    At(Rect),
 }
 
 pub struct Sheet {
@@ -54,6 +31,9 @@ pub struct Sheet {
     pub scroll: Scroll,
     height: Option<Spring>,
     pub closing: bool,
+    /// a full page lies over it: back in its pill until that one goes
+    pub folded: bool,
+    pub aim: Aim,
 }
 
 /// above the content, for the handle; below it
@@ -64,7 +44,7 @@ const SIDE: f32 = 18.0;
 impl Sheet {
     pub fn new(page: Box<dyn Page>, origin: Origin, serial: u64) -> Sheet {
         let open = Spring { value: 0.0, velocity: 0.0, target: 1.0 };
-        Sheet { page, origin, serial, open, pull: Spring::at(0.0), scroll: Scroll::default(), height: None, closing: false }
+        Sheet { page, origin, serial, open, pull: Spring::at(0.0), scroll: Scroll::default(), height: None, closing: false, folded: false, aim: Aim::default() }
     }
 
     pub fn close(&mut self, fx: &mut Fx) {
@@ -74,13 +54,30 @@ impl Sheet {
         }
     }
 
+    pub fn fold(&mut self) {
+        (self.folded, self.open.target) = (true, 0.0);
+    }
+
+    pub fn unfold(&mut self) {
+        (self.folded, self.open.target) = (false, 1.0);
+    }
+
+    fn leaves(&self) -> bool {
+        self.closing || self.folded
+    }
+
+    /// Nothing of it is seen.
+    pub fn hidden(&self) -> bool {
+        self.leaves() && self.open.value < 0.01
+    }
+
     pub fn gone(&self) -> bool {
-        self.closing && self.open.value < 0.01
+        self.closing && self.hidden()
     }
 
     /// It is all there: what is below it is blurred, and may rest.
     pub fn covers(&self) -> bool {
-        !self.closing && self.open.resting()
+        !self.leaves() && self.open.resting()
     }
 
     /// How much of its pill is taken by the sheet.
@@ -91,8 +88,8 @@ impl Sheet {
     /// `from`: where it grows from, and that thing's glass; `pill`: its parts, if it is one: what the page shows too travels.
     pub fn draw(&mut self, cx: &Cx, out: &mut Out, from: Rect, glass: Material, pill: Option<layout::Pill>) {
         let t = cx.theme;
-        let response = t.motion.spring_time * if self.closing { 0.8 } else { 1.0 };
-        let k = out.spring(cx, &mut self.open, response, if self.closing { 1.0 } else { t.motion.spring_damping });
+        let (quick, damping) = if self.leaves() { (0.8, 1.0) } else { (1.0, t.motion.spring_damping) };
+        let k = out.spring(cx, &mut self.open, t.motion.spring_time * quick, damping);
         let pull = out.spring(cx, &mut self.pull, 0.35, 1.0);
         self.scroll.step(cx.dt, t.motion.scroll_friction);
         if self.scroll.moving() {
@@ -112,7 +109,7 @@ impl Sheet {
         let seen = k.clamp(0.0, 1.0);
         let r = mix_rect(from, full, k).moved(vec2(0.0, pull));
         out.items.push(Item::Backdrop { blur: seen, dim: Color::hex(0x010302ff).alpha(0.5 * seen * (1.0 - pull / (2.0 * full.h)).clamp(0.3, 1.0)) });
-        if !self.closing {
+        if !self.leaves() {
             out.hit(rect(0.0, 0.0, cx.m.size.x, cx.m.size.y), false, Act::Outside);
             out.hit(r, false, Act::Nothing);
         }
@@ -125,14 +122,18 @@ impl Sheet {
             let at = rect(r.x + (r.w - wide) / 2.0, r.y + HEAD - self.scroll.pos, wide, 0.0);
             let (hits, items) = (out.hits.len(), out.items.len());
             let h = self.page.draw(cx, out, at);
-            if self.closing {
+            if self.open.resting() {
+                self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
+            }
+            out.focus = None;
+            if self.leaves() {
                 out.hits.truncate(hits);
             }
             let travels = match (&self.origin, pill) {
                 (Origin::Pill(id), Some(p)) if k != 1.0 => {
                     // `at` moves with the sheet: from where it will be, they are as far on their way as the glass
                     let rest = vec2(full.x + (full.w - wide) / 2.0 - at.x, full.y + pull - r.y);
-                    travel(&mut out.items, items, id, &p, k, rest, self.closing)
+                    travel(&mut out.items, items, id, &p, k, rest, self.leaves())
                 }
                 _ => vec![],
             };

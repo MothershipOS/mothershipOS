@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use mship_core::api::{HandleList, HandoverState, PowerState, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
-use mship_core::status::{HostStatus, WifiStatus};
+use mship_core::status::{CpuStatus, HostStatus, WifiStatus};
 use mship_liquid::scene::Image;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -29,6 +29,14 @@ pub struct Model {
     pub updates: usize,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
+
+    // the topics as mothershipd sends them, None: not yet
+    pub host: Option<HostStatus>,
+    pub power: Option<PowerState>,
+    pub handles: Option<HandleList>,
+    pub handover: Option<HandoverState>,
+    /// only kept up while a page is open that has [`Topic::Cpu`] among its topics
+    pub cpu: Option<CpuStatus>,
 }
 
 impl Model {
@@ -115,11 +123,12 @@ pub struct Feed {
     connected: bool,
     /// the first list was here
     known: bool,
-    power: PowerState,
+    power: Option<PowerState>,
     vms: Vec<VmInfo>,
-    handover: HandoverState,
-    handles: HandleList,
+    handover: Option<HandoverState>,
+    handles: Option<HandleList>,
     host: Option<HostStatus>,
+    cpu: Option<CpuStatus>,
     store: StoreStatus,
     /// the store's list, as it was last read
     shop: Vec<StoreVm>,
@@ -155,9 +164,9 @@ impl Feed {
     /// True: the power key was held.
     pub fn topic(&mut self, t: Topic, v: Value) -> bool {
         match t {
-            Topic::Power => self.power = parse(v).unwrap_or_default(),
-            Topic::Handover => self.handover = parse(v).unwrap_or_default(),
-            Topic::Handles => self.handles = parse(v).unwrap_or_default(),
+            Topic::Power => self.power = parse(v),
+            Topic::Handover => self.handover = parse(v),
+            Topic::Handles => self.handles = parse(v),
             Topic::Host => self.host = parse(v).or(self.host.take()),
             Topic::Vms => {
                 if let Some(l) = parse::<VmList>(v) {
@@ -168,7 +177,7 @@ impl Feed {
                 let Some(n) = v["power_menu"].as_u64() else { return false };
                 return self.menus.replace(n).is_some_and(|l| n > l);
             }
-            Topic::Cpu => {}
+            Topic::Cpu => self.cpu = parse(v).or(self.cpu.take()),
         }
         false
     }
@@ -234,7 +243,7 @@ impl Feed {
         if let Some(s) = self.asked.get(&v.vm) {
             return s.clone();
         }
-        let asleep = self.power.participants.get(&v.vm).is_some_and(|e| e.state == VoteState::Suspended);
+        let asleep = self.power.as_ref().and_then(|p| p.participants.get(&v.vm)).is_some_and(|e| e.state == VoteState::Suspended);
         match (v.running, self.failed.get(&v.vm), v.last_stop.as_deref()) {
             (_, None, Some("failed")) => State::Failed("it didn't stop".into()),
             (true, ..) if asleep => State::Asleep,
@@ -246,8 +255,8 @@ impl Feed {
     }
 
     pub fn model(&self) -> Model {
-        let has = |h: &str, id: &str| self.handover.holders.get(h).is_some_and(|o| o.rsplit('/').next() == Some(id));
-        let label = |g: &str| self.handles.groups.iter().find(|i| i.name == g).map_or(g, |i| i.label.as_str()).to_string();
+        let has = |h: &str, id: &str| self.handover.as_ref().and_then(|o| o.holders.get(h)).is_some_and(|o| o.rsplit('/').next() == Some(id));
+        let label = |g: &str| self.handles.as_ref().and_then(|l| l.groups.iter().find(|i| i.name == g)).map_or(g, |i| i.label.as_str()).to_string();
         let shop = |id: &str| self.shop.iter().find(|s| s.id == id);
         let vms = self.vms.iter().map(|v| {
             let id = v.vm.as_str();
@@ -260,7 +269,7 @@ impl Feed {
                 running: v.running,
                 shown: v.running && (has("display", id) || has("display-ext", id)),
                 image: Some(crate::icons::vm(id, None, icon, Some(&std::path::Path::new(VMS).join(id)))),
-                troubles: if v.running { self.handover.troubles(id).iter().map(|(g, why)| (label(g), why.to_string())).collect() } else { vec![] },
+                troubles: if v.running { self.handover.iter().flat_map(|o| o.troubles(id)).map(|(g, why)| (label(g), why.to_string())).collect() } else { vec![] },
                 update: self.store.updates.iter().any(|u| u == id).then(|| self.store.available.get(id).cloned().unwrap_or_default()),
                 intact: v.manifest,
                 memory_mb: v.memory_mb,
@@ -279,7 +288,7 @@ impl Feed {
         });
         let host = self.host.as_ref();
         let battery = host.map(|h| &h.battery).filter(|b| b.present);
-        let screen_off = self.power.participants.get("mothershipOS").is_some_and(|v| v.state == VoteState::ScreenOff);
+        let screen_off = self.power.as_ref().and_then(|p| p.participants.get("mothershipOS")).is_some_and(|v| v.state == VoteState::ScreenOff);
         Model {
             connected: self.connected,
             known: self.known,
@@ -295,7 +304,12 @@ impl Feed {
             installs: installs.collect(),
             offers: self.shop.iter().filter(|s| self.known && !self.vms.iter().any(|v| v.vm == s.id)).map(offer).collect(),
             updates: self.store.updates.len(),
-            seen: !screen_off && self.handover.holders.get("display").is_none_or(|h| h == "host"),
+            seen: !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
+            host: self.host.clone(),
+            power: self.power.clone(),
+            handles: self.handles.clone(),
+            handover: self.handover.clone(),
+            cpu: self.cpu.clone(),
         }
     }
 }

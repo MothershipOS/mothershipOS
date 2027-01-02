@@ -9,6 +9,8 @@ use mship_liquid::theme::Theme;
 
 use super::Wish;
 use super::layout::{Line, Metrics, height};
+use super::page::Page;
+use super::place::Place;
 use crate::icons;
 use crate::model::Model;
 
@@ -27,13 +29,17 @@ pub enum Act {
     /// the VM's page
     Edit(String),
     Settings,
+    /// a full page; one that is open already is gone back to
+    Go(Place),
+    /// one level up: a full page's own button
+    Back,
     /// the phone's sheet: the power key held, a long press on the settings button
     PowerMenu,
     /// ... from the status line
     Status,
     Add,
     Toast,
-    /// something only the open sheet knows
+    /// something only the open page knows
     Page(&'static str),
     /// ... and for which of several
     Of(&'static str, String),
@@ -97,6 +103,8 @@ pub struct Out {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
     clips: Vec<Option<Rect>>,
+    /// where something is typed: it is scrolled into sight
+    pub focus: Option<Rect>,
     pub next: Option<Next>,
 }
 
@@ -136,6 +144,11 @@ impl Out {
 
     pub fn slide(&mut self, rect: Rect, track: Rect, act: Act) {
         self.hits.push(Hit { rect, round: false, clip: self.clips.last().copied().flatten(), slide: Some(track), act });
+    }
+
+    /// Whether anything of it can be seen: a long list draws only that.
+    pub fn sees(&self, r: Rect) -> bool {
+        self.clips.last().copied().flatten().is_none_or(|c| c.overlaps(r))
     }
 
     /// `role` and `who` name the line: the same names, another text: the letters flow.
@@ -263,7 +276,7 @@ pub fn row(cx: &Cx, out: &mut Out, at: Rect, symbol: &str, title: &str, sub: &st
 /// What is to be done after a touch or an answer.
 #[derive(Default)]
 pub struct Fx {
-    /// a request, and the name its answer comes back to the sheet with ("" : only an error is shown)
+    /// a request, and the name its answer comes back to the page with ("" : only an error is shown)
     pub asks: Vec<(Op, &'static str)>,
     /// a request, and what is said when it is done (it may take minutes: also when the sheet is long gone)
     pub tells: Vec<(Op, String)>,
@@ -271,12 +284,33 @@ pub struct Fx {
     pub toast: Option<(String, bool)>,
     /// done as if it were touched
     pub acts: Vec<Act>,
+    /// this page (or sheet) closes, whatever lies over it
     pub close: bool,
+    /// a question or a form over this page; it grows out of what was touched
+    pub sheet: Option<Box<dyn Page>>,
+    /// a page puts the sheet over it away: what it was for is done
+    pub unsheet: bool,
+    /// what a sheet's page decided: the page below it gets this as if it were touched there
+    pub down: Vec<Act>,
+    /// the clock's form (12 or 24 h) was changed
+    pub clock: bool,
 }
 
 impl Fx {
     pub fn ask(&mut self, op: Op, name: &'static str) {
         self.asks.push((op, name));
+    }
+
+    pub fn sheet(&mut self, page: impl Page + 'static) {
+        self.sheet = Some(Box::new(page));
+    }
+
+    pub fn down(&mut self, a: Act) {
+        self.down.push(a);
+    }
+
+    pub fn go(&mut self, p: Place) {
+        self.acts.push(Act::Go(p));
     }
 
     pub fn wish(&mut self, w: Wish) {

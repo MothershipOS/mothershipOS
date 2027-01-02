@@ -9,6 +9,8 @@ pub struct Scroll {
     pub max: f32,
     vel: f32,
     held: bool,
+    /// on its way there by itself
+    to: Option<f32>,
 }
 
 /// how much of the finger's way is left beyond the end
@@ -18,7 +20,7 @@ impl Scroll {
     /// The finger takes hold; true: it caught a flying list, which is all this touch does.
     pub fn hold(&mut self) -> bool {
         let flies = self.vel.abs() > 60.0;
-        (self.held, self.vel) = (true, 0.0);
+        (self.held, self.vel, self.to) = (true, 0.0, None);
         flies
     }
 
@@ -37,24 +39,33 @@ impl Scroll {
 
     pub fn wheel(&mut self, d: f32) {
         self.pos = (self.pos + d).clamp(0.0, self.max);
-        self.vel = 0.0;
+        (self.vel, self.to) = (0.0, None);
+    }
+
+    /// Flow there.
+    pub fn glide(&mut self, to: f32) {
+        self.to = Some(to);
     }
 
     pub fn moving(&self) -> bool {
-        !self.held && (self.vel != 0.0 || self.pos < 0.0 || self.pos > self.max)
+        !self.held && (self.to.is_some() || self.vel != 0.0 || self.pos < 0.0 || self.pos > self.max)
     }
 
     pub fn step(&mut self, dt: f32, friction: f32) {
         if self.held || dt <= 0.0 {
             return;
         }
-        let end = self.pos.clamp(0.0, self.max);
+        let end = self.to.unwrap_or(self.pos).clamp(0.0, self.max);
+        if self.pos == end {
+            self.to = None;
+        }
         if self.pos != end {
             let mut s = Spring { value: self.pos, velocity: self.vel, target: end };
             s.step(dt, 0.4, 1.0);
             // half a pixel more or less is nothing to see
             if (s.value - end).abs() < 0.2 && s.velocity.abs() < 4.0 {
                 s = Spring::at(end);
+                self.to = None;
             }
             (self.pos, self.vel) = (s.value, s.velocity);
         } else if self.vel != 0.0 {
@@ -87,6 +98,24 @@ mod tests {
             }
             assert!((0.0..=500.0).contains(&s.pos) && s.pos != 250.0, "{s:?}");
         }
+    }
+
+    #[test]
+    fn it_glides_to_a_place_and_rests_there_unless_a_finger_takes_it() {
+        let mut s = Scroll { max: 500.0, ..Default::default() };
+        s.glide(300.0);
+        (0..10).for_each(|_| s.step(1.0 / 60.0, 2.2));
+        assert!(s.pos > 0.0 && s.pos < 300.0 && s.moving());
+        (0..120).for_each(|_| s.step(1.0 / 60.0, 2.2));
+        assert!(s.pos == 300.0 && !s.moving(), "{s:?}");
+        s.glide(900.0);
+        (0..120).for_each(|_| s.step(1.0 / 60.0, 2.2));
+        assert!(s.pos == 500.0 && !s.moving(), "{s:?}");
+        s.glide(0.0);
+        s.step(1.0 / 60.0, 2.2);
+        s.hold();
+        s.fling(0.0);
+        assert!(!s.moving());
     }
 
     #[test]

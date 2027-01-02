@@ -13,7 +13,8 @@ use super::Wish;
 use super::field::Field;
 use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row};
 use super::layout::Line;
-use super::sheet::Page;
+use super::page::Page;
+use super::place::Place;
 use super::vmpage::{heading, level, paragraph};
 use crate::input::{Input, Key};
 use crate::model::{Install, Offer};
@@ -41,8 +42,7 @@ impl Add {
     fn store(&mut self, fx: &mut Fx) {
         let text = self.search.text().trim().to_string();
         self.unfocus(fx);
-        fx.wish(Wish::Page(if text.is_empty() { "store".into() } else { format!("store:{text}") }));
-        fx.close = true;
+        fx.go(if text.is_empty() { Place::Store } else { Place::StoreSearch(text) });
     }
 
     /// A VM of the store: what it is, and its install.
@@ -192,8 +192,7 @@ impl Page for Add {
             Act::Page("search") => self.store(fx),
             Act::Page("store") => {
                 self.unfocus(fx);
-                fx.wish(Wish::Page("store".into()));
-                fx.close = true;
+                fx.go(Place::Store);
             }
             _ => {}
         }
@@ -225,10 +224,10 @@ impl Page for Add {
 mod tests {
     use super::*;
     use crate::ui::Ask;
-    use crate::ui::vmpage::tests::{NIO, Run};
+    use crate::ui::tests::Run;
 
     fn open() -> Run {
-        let mut r = Run::new("states", NIO);
+        let mut r = Run::new("states");
         r.tap(Act::Add);
         r.pass(1.5);
         r
@@ -241,9 +240,9 @@ mod tests {
         assert_eq!(r.app.wishes(), [Wish::Keyboard(true)]);
         r.input(Input::Text("deb".into()));
         r.input(Input::Key(Key::Enter));
-        assert_eq!(r.app.wishes(), [Wish::Keyboard(false), Wish::Page("store:deb".into())]);
+        assert_eq!(r.app.wishes(), [Wish::Keyboard(false)]);
         r.pass(1.5);
-        assert!(r.app.sheet.is_none());
+        assert!(r.app.sheet.is_none() && r.place() == Some(Place::StoreSearch("deb".into())));
     }
 
     #[test]
@@ -251,7 +250,8 @@ mod tests {
         for a in ["store", "search"] {
             let mut r = open();
             r.tap(Act::Page(a));
-            assert_eq!(r.app.wishes(), [Wish::Page("store".into())]);
+            r.pass(1.0);
+            assert!(r.app.sheet.is_none() && r.place() == Some(Place::Store), "{a}");
         }
     }
 
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn what_the_store_has_can_be_installed_from_the_sheet() {
-        let mut r = Run::new("3", NIO);
+        let mut r = Run::new("3");
         r.tap(Act::Add);
         r.pass(1.5);
         assert!(r.says("Debian") && !r.says("PixelOS 2"), "{:?}", r.texts());
@@ -301,10 +301,12 @@ mod tests {
 
     #[test]
     fn without_a_store_the_sheet_is_still_there() {
-        let mut r = Run::new("offline", NIO);
-        r.app.act(Act::Add, r.now);
-        r.pass(1.5);
-        assert!(r.has(Act::Page("store")) && r.has(Act::Page("field")));
+        for scene in ["offline", "down"] {
+            let mut r = Run::new(scene);
+            r.app.act(Act::Add, r.now);
+            r.pass(1.5);
+            assert!(r.has(Act::Page("store")) && r.has(Act::Page("field")), "{scene}");
+        }
     }
 
     #[test]

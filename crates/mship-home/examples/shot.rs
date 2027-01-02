@@ -13,23 +13,17 @@ use std::path::Path;
 use mship_home::input::{Input, Key};
 use mship_home::sim::Sim;
 use mship_home::ui::kit::Act;
+use mship_home::ui::pages;
+use mship_home::ui::place::Place;
+use mship_home::ui::shots::{Do, Shot};
 use mship_home::ui::{App, Screen, Wall};
 use mship_liquid::font::measure;
-use mship_liquid::geom::{Rect, Vec2, vec2};
+use mship_liquid::geom::{Rect, vec2};
 use mship_liquid::offscreen::Offscreen;
 use mship_liquid::scene::{Item, Layer, Scene};
 use mship_liquid::theme::Theme;
 
 const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "failed", "battery-charging", "battery-low", "battery-full"];
-
-/// What the finger and the keyboard do, and when (s).
-enum Do {
-    Tap(Act),
-    /// from, by, how long
-    Swipe(Vec2, Vec2, f64),
-    Key(Key),
-    Type(&'static str),
-}
 
 struct Hand {
     plan: Vec<(f64, Do)>,
@@ -54,6 +48,16 @@ impl Hand {
                     }
                     None => eprintln!("{now:.2} s: nothing to tap for {a:?}"),
                 },
+                Do::Act(a) => app.act(a, now),
+                Do::Slide(a, k) => match app.hits().iter().rev().find(|h| h.act == a).and_then(|h| Some((h.rect, h.slide?))) {
+                    Some((r, t)) => {
+                        let (from, to) = (r.center(), vec2(t.x + t.w * k, r.center().y));
+                        self.soon.push((now, Input::Down(from)));
+                        self.soon.extend((1..=24).map(|i| (now + i as f64 / 60.0, Input::Move(from + (to - from) * (i as f32 / 24.0)))));
+                        self.soon.push((now + 0.5, Input::Up(to)));
+                    }
+                    None => eprintln!("{now:.2} s: no slider {a:?}"),
+                },
                 Do::Swipe(from, by, s) => {
                     self.soon.push((now, Input::Down(from)));
                     let n = (s * 120.0) as i32;
@@ -72,8 +76,23 @@ impl Hand {
     }
 }
 
+/// A scene of the home screen and the sheets, or a page's own (each page's file has its scenes: `shots()`).
+fn scene(name: &str) -> Option<Shot> {
+    if let Some(s) = pages::shots().into_iter().find(|s| s.name == name) {
+        return Some(s);
+    }
+    let (sim, plan, end) = home(name)?;
+    let sim = match name {
+        "battery-charging" => Sim::new(sim).battery(48, true),
+        "battery-low" => Sim::new(sim).battery(12, false),
+        "battery-full" => Sim::new(sim).battery(100, true),
+        _ => Sim::new(sim),
+    };
+    Some(Shot { name: "", sim, plan, end })
+}
+
 /// The simulation's scene, what is done in it, and when the picture is taken.
-fn scene(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
+fn home(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
     let edit = || (0.8, Do::Tap(Act::Edit("pixelos".into())));
     Some(match name {
         "home-0" => ("0", vec![], 2.0),
@@ -119,8 +138,23 @@ fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "scroll" => ("8", vec![(0.6, up(-170.0)), (2.2, up(-220.0)), (4.0, Do::Swipe(vec2(150.0, 300.0), vec2(0.0, 300.0), 0.14))], 6.5),
         "start" => ("3", vec![(0.6, Do::Tap(Act::Start("sailfish".into())))], 7.0),
         "page" => ("3", vec![(0.5, Do::Tap(Act::Edit("ubuntu".into()))), (2.2, Do::Key(Key::Back))], 3.5),
+        "pages" => (
+            "3",
+            vec![
+                (0.5, Do::Tap(Act::Settings)),
+                (1.6, Do::Swipe(vec2(150.0, 620.0), vec2(0.0, -150.0), 0.2)),
+                (2.6, Do::Tap(Act::Go(Place::Performance))),
+                (3.8, Do::Tap(Act::Back)),
+                (5.0, Do::Swipe(vec2(6.0, 400.0), vec2(300.0, 20.0), 0.5)),
+            ],
+            6.5,
+        ),
         _ => return None,
     })
+}
+
+fn names() -> Vec<&'static str> {
+    SCENES.iter().copied().chain(pages::shots().iter().map(|s| s.name)).collect()
 }
 
 struct Args {
@@ -172,15 +206,9 @@ fn run(a: &Args, sim: Sim, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(
 
 /// `clock`: the renderer's time goes on from scene to scene.
 fn shot(a: &Args, name: &str, out: &Path, gpu: &mut Offscreen, clock: &mut f64) -> Result<(), String> {
-    let (sim, plan, end) = scene(name).ok_or(format!("no scene {name}: {}", SCENES.join(" ")))?;
+    let Shot { sim, plan, end, .. } = scene(name).ok_or(format!("no scene {name}: {}", names().join(" ")))?;
     let begin = *clock;
     let mut last = Scene::default();
-    let sim = match name {
-        "battery-charging" => Sim::new(sim).battery(48, true),
-        "battery-low" => Sim::new(sim).battery(12, false),
-        "battery-full" => Sim::new(sim).battery(100, true),
-        _ => Sim::new(sim),
-    };
     run(a, sim, plan, end, |s, now| {
         last = s.clone();
         *clock = begin + now;
@@ -265,7 +293,7 @@ fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, now: &mut f64) 
 }
 
 fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
-    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start page"))?;
+    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start page pages"))?;
     let mut n = 0;
     let mut pipe = std::io::stdout().lock();
     if a.out != "-" {
@@ -287,7 +315,7 @@ fn main() -> Result<(), String> {
     match a.scene.as_deref() {
         Some("all") => {
             std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
-            let bad: Vec<String> = SCENES.iter().filter_map(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png")), &mut gpu, &mut clock).err()).collect();
+            let bad: Vec<String> = names().iter().filter_map(|n| shot(&a, n, &Path::new(&a.out).join(format!("{n}.png")), &mut gpu, &mut clock).err()).collect();
             if bad.is_empty() { Ok(()) } else { Err(bad.join("\n")) }
         }
         Some(s) => shot(&a, s, Path::new(&a.out), &mut gpu, &mut clock),
