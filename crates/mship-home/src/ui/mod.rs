@@ -47,7 +47,7 @@ use crate::term;
 use home::Home;
 pub use keyboard::Kind;
 use keyboard::{Keyboard, Lang};
-use kit::{Act, Cx, Fx, Hit, Out, Press};
+use kit::{Act, Cx, Fx, Hit, Out, Press, Touch};
 use layout::Metrics;
 use page::{Full, Page};
 use place::Place;
@@ -127,6 +127,8 @@ const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Hos
 enum Mode {
     /// may still become a tap
     Tap,
+    /// has to stay where it is, on a button that fills
+    Hold,
     Scroll,
     /// came down on the sheet while that moves: takes it when it moves itself
     Catch,
@@ -156,6 +158,8 @@ struct Finger {
 const SLOP: f32 = 9.0;
 /// what confirms something stood still, and no finger was down, for this long (s) before a touch counts
 const SURE_S: f64 = 0.5;
+/// what is gone for good is held for this long (s)
+const HOLD_S: f64 = 1.5;
 /// this far (dp), and a sheet on its way is the finger's
 const CATCH: f32 = 3.0;
 /// a swipe to the right from here (dp from the left edge) goes back
@@ -221,8 +225,11 @@ pub struct App {
     toast: Option<Toast>,
     /// what confirms something, where it is, and since when it stands there
     sures: Vec<(Act, Rect, f64)>,
+    /// of those, what has to be held
+    holds: Vec<Act>,
     /// when the last finger went up
     lifted: f64,
+    touch: Touch,
     hits: Vec<Hit>,
     finger: Option<Finger>,
     presses: Vec<Press>,
@@ -259,7 +266,7 @@ fn live<'a>(sheet: &'a mut Option<Sheet>, pages: &'a mut [Full]) -> Option<(&'a 
 /// The pieces of `App` a screen sees; a macro, so that the rest stays free to change.
 macro_rules! cx {
     ($a:ident, $now:expr, $dt:expr) => {
-        Cx { model: &$a.model, theme: &$a.theme, m: $a.metrics, now: $now, dt: $dt, presses: &$a.presses }
+        Cx { model: &$a.model, theme: &$a.theme, m: $a.metrics, now: $now, dt: $dt, presses: &$a.presses, touch: $a.touch }
     };
 }
 
@@ -290,7 +297,9 @@ impl App {
             below: None,
             toast: None,
             sures: vec![],
+            holds: vec![],
             lifted: f64::MIN,
+            touch: Touch::default(),
             hits: vec![],
             finger: None,
             presses: vec![],
@@ -481,6 +490,7 @@ impl App {
     }
 
     fn down(&mut self, p: Vec2, now: f64) {
+        self.touch.at = p;
         if self.sheet.as_ref().is_some_and(|s| s.flies(p)) {
             self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Catch, track: [(now, p)].into() });
             return;
@@ -500,9 +510,10 @@ impl App {
         let mode = match self.room() {
             Some(r) if bare && r.contains(p) => Mode::Raw,
             _ if caught => Mode::Scroll,
+            _ if hit.as_ref().is_some_and(|h| self.holds.contains(&h.act)) => Mode::Hold,
             _ => Mode::Tap,
         };
-        if let (Some(h), Mode::Tap) = (&hit, mode)
+        if let (Some(h), Mode::Tap | Mode::Hold) = (&hit, mode)
             && !matches!(h.act, Act::Nothing | Act::Outside)
         {
             self.presses.retain(|x| x.act != h.act);
@@ -525,6 +536,10 @@ impl App {
         let Some(mut f) = self.finger.take() else { return };
         let d = p.y - f.last.y;
         let way = p - f.start;
+        if f.mode == Mode::Hold && !f.hit.as_ref().is_some_and(|h| h.at(p)) {
+            self.release(false);
+            f.mode = Mode::Done;
+        }
         if matches!(f.mode, Mode::Tap | Mode::Raw) && way.len() > SLOP {
             let level = way.x.abs() > way.y.abs();
             let page = self.top().filter(|_| !self.sheet_open());
@@ -809,7 +824,9 @@ impl App {
             Act::Settings => self.go(Place::Phone),
             Act::Go(p) => self.go(p),
             Act::Back => self.back(now),
-            Act::PowerMenu | Act::Status => self.open(Box::new(power::Power), Of::Power),
+            // the power key held is meant; a touch may be a slip
+            Act::PowerMenu => self.open(Box::new(power::Power::new(false)), Of::Power),
+            Act::Status => self.open(Box::new(power::Power::new(true)), Of::Power),
             Act::Add => {
                 self.request(Op::StoreStatus, Ask::Store);
                 self.request(Op::StoreList, Ask::Shop);
@@ -1059,6 +1076,7 @@ impl App {
         out.due(Next::At(now + wall.left_s.clamp(0.05, CLOCK_S)));
         self.ask_store(now, wall, &mut out);
         self.long_press(now, &mut out);
+        self.held(now, dt, &mut out);
         self.tick(now, &mut out);
         if !self.inside() {
             self.hush();
@@ -1192,6 +1210,7 @@ impl App {
         self.hits = out.hits;
         // since when each stands where it is
         let old = std::mem::take(&mut self.sures);
+        self.holds = out.holds;
         for a in out.sures {
             let Some(r) = self.hits.iter().rev().find(|h| h.act == a).map(|h| h.rect) else { continue };
             let since = old.iter().find(|o| o.0 == a && o.1 == r).map_or(now, |o| o.2);
@@ -1218,6 +1237,27 @@ impl App {
         }
     }
 
+    /// A button that has to be held: full, it does it; let go, it runs out again.
+    fn held(&mut self, now: f64, dt: f32, out: &mut Out) {
+        let on = self.finger.as_ref().filter(|f| f.mode == Mode::Hold).and_then(|f| Some((f.since, f.hit.as_ref()?.act.clone())));
+        // it is still there
+        match on.filter(|(_, a)| self.hits.iter().any(|h| h.act == *a)) {
+            Some((since, act)) => {
+                self.touch.held = ((now - since) / HOLD_S).clamp(0.0, 1.0) as f32;
+                if self.touch.held >= 1.0 {
+                    if let Some(f) = &mut self.finger {
+                        f.mode = Mode::Done;
+                    }
+                    self.release(false);
+                    self.act(act, now);
+                }
+            }
+            None if self.touch.held > 0.0 => self.touch.held = (self.touch.held - dt * 4.0).max(0.0),
+            None => return,
+        }
+        out.due(Next::Now);
+    }
+
     fn long_press(&mut self, now: f64, out: &mut Out) {
         let Some(f) = self.finger.as_mut().filter(|f| f.mode == Mode::Tap && f.hit.as_ref().is_some_and(|h| h.act == Act::Settings)) else { return };
         if now < f.since + LONG_PRESS_S {
@@ -1226,7 +1266,7 @@ impl App {
         }
         f.mode = Mode::Done;
         self.release(false);
-        self.act(Act::PowerMenu, now);
+        self.act(Act::Status, now);
     }
 
     fn tick(&mut self, now: f64, out: &mut Out) {

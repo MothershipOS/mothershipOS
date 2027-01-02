@@ -15,7 +15,7 @@ const SCREENS: [Screen; 2] = [Screen { px: (1080, 2160), top_inset_px: 0 }, Scre
 
 fn frame(k: &mut Keyboard, s: Screen, now: f64, dt: f32) -> (Out, f32) {
     let (theme, model) = (Theme::default(), Model::default());
-    let cx = Cx { model: &model, theme: &theme, m: Metrics::new(s, &theme), now, dt, presses: &[] };
+    let cx = Cx { model: &model, theme: &theme, m: Metrics::new(s, &theme), now, dt, presses: &[], touch: Default::default() };
     let mut out = Out::default();
     let h = k.draw(&cx, &mut out);
     (out, h)
@@ -414,7 +414,7 @@ fn keyboard_pictures() {
             let (mut out, h) = frame(&mut k, s, 20.0, 0.0);
             // a line typed in above it, to judge it beside the rest of a page
             let model = Model::default();
-            let cx = Cx { model: &model, theme: &theme, m: Metrics::new(s, &theme), now: 20.0, dt: 0.0, presses: &[] };
+            let cx = Cx { model: &model, theme: &theme, m: Metrics::new(s, &theme), now: 20.0, dt: 0.0, presses: &[], touch: Default::default() };
             let field = crate::ui::field::Field::new(name, 40);
             let mut page = Out::default();
             let at = rect(16.0, cx.m.size.y - h - 130.0, cx.m.size.x - 32.0, 0.0);

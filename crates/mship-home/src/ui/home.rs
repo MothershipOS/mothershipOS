@@ -131,7 +131,7 @@ impl Home {
                 out.pop();
                 out.push(layer(-fade, low, fade));
             }
-            let asked = self.asking.as_ref().filter(|(id, _)| *id == p.id).map(|a| a.1);
+            let asked = self.asking.as_ref().is_some_and(|(id, _)| *id == p.id);
             p.draw(cx, out, v, r, asked);
         }
         if cx.model.vms.is_empty() && cx.model.connected && cx.model.known {

@@ -189,6 +189,13 @@ impl Run {
         if self.app.sures.iter().any(|s| s.0 == a) {
             self.pass(0.6);
         }
+        if self.app.holds.contains(&a) {
+            self.app.input(Input::Down(p), self.now);
+            self.pass(1.6);
+            self.app.input(Input::Up(p), self.now);
+            self.pass(0.5);
+            return;
+        }
         self.touch_at(p);
     }
 
@@ -834,7 +841,7 @@ fn a_double_tap_stops_nothing() {
         r.app.input(Input::Up(p), r.now);
         r.pass(0.05);
     }
-    r.pass(0.3);
+    r.pass(0.5);
     assert!(stops(&r) == 0 && r.says("Stop?"), "it still asks");
     r.touch_at(p);
     assert_eq!(stops(&r), 1, "the same place, a moment later");
@@ -1207,4 +1214,99 @@ fn a_page_at_rest_asks_for_no_frames_and_every_target_is_large() {
             assert!(matches!(r.pass(2.0).next, Next::At(_) | Next::Idle), "{place:?}");
         }
     }
+}
+
+// ------------------------------------------------ what confirms something
+
+/// Three taps at one point, `gap` s from one to the next.
+fn hammer(r: &mut Run, p: Vec2, gap: f64) {
+    for _ in 0..3 {
+        r.app.input(Input::Down(p), r.now);
+        r.pass(0.03);
+        r.app.input(Input::Up(p), r.now);
+        r.pass(gap - 0.03);
+    }
+    r.pass(2.5);
+}
+
+/// Whatever opens a question: taps at the same place never answer it, at no size of the interface.
+fn no_taps_confirm(what: &str, open: impl Fn(&mut Run), ask: Act, sends: impl Fn(&Op) -> bool) {
+    use crate::keep::{Keep, Size};
+    for size in [Size::Small, Size::Normal, Size::Large] {
+        for (gap, across) in [(0.05, 0.5), (0.1, 0.1), (0.2, 0.9), (0.3, 0.5), (0.3, 0.9), (0.5, 0.1), (0.5, 0.9)] {
+            let mut r = Run::new("3");
+            let mut keep = Keep::default();
+            keep.set_size(size);
+            r.app.set_keep(keep);
+            r.pass(0.1);
+            open(&mut r);
+            r.pass(1.0);
+            let b = r.at(&ask);
+            r.pass(0.6);
+            hammer(&mut r, vec2(b.x + b.w * across, b.center().y), gap);
+            assert_eq!(r.sent().iter().filter(|o| sends(o)).count(), 0, "{what}, {size:?}: three taps every {gap} s");
+        }
+    }
+}
+
+#[test]
+fn no_taps_confirm_remove_or_repair() {
+    let open = |r: &mut Run| r.edit("sailfish");
+    no_taps_confirm("remove", open, Act::Page("remove"), |o| matches!(o, Op::VmRemove { .. }));
+    no_taps_confirm("repair", open, Act::Page("repair"), |o| matches!(o, Op::VmRepair { .. }));
+}
+
+#[test]
+fn no_taps_confirm_restart_or_power_off() {
+    for act in ["reboot", "off"] {
+        no_taps_confirm(act, |r| { r.tap(Act::Status); }, Act::Page(act), |o| matches!(o, Op::Reboot | Op::PowerOff));
+    }
+}
+
+#[test]
+fn no_taps_stop_a_vm() {
+    no_taps_confirm("the pill", |_| {}, ask("pixelos"), |o| matches!(o, Op::VmStop { .. }));
+    no_taps_confirm("its sheet", |_| {}, Act::Edit("pixelos".into()), |o| matches!(o, Op::VmStop { .. }));
+}
+
+#[test]
+fn what_is_gone_for_good_is_held_and_taken_back_by_letting_go() {
+    let begin = || {
+        let mut r = Run::vm("3", "sailfish");
+        r.pass(2.0);
+        r.tap(Act::Page("remove"));
+        r.pass(1.0);
+        assert!(r.says("Hold to remove"));
+        let b = r.find(&Act::Page("remove-yes")).unwrap().rect;
+        r.app.input(Input::Down(b.center()), r.now);
+        (r, b)
+    };
+    let gone = |r: &Run| r.sent().iter().filter(|o| matches!(o, Op::VmRemove { .. })).count();
+    let (mut r, b) = begin();
+    r.pass(1.4);
+    assert!(r.app.touch.held > 0.9 && gone(&r) == 0);
+    r.app.input(Input::Up(b.center()), r.now);
+    r.pass(3.0);
+    assert!(gone(&r) == 0 && r.app.touch.held == 0.0 && r.has(Act::Page("remove-yes")), "let go too soon");
+    // off it, and back on it: that is another touch
+    let (mut r, b) = begin();
+    r.pass(0.8);
+    r.app.input(Input::Move(b.center() - vec2(0.0, 80.0)), r.now);
+    r.pass(0.1);
+    r.app.input(Input::Move(b.center()), r.now);
+    r.pass(3.0);
+    assert_eq!(gone(&r), 0);
+    // a finger that isn't quite still is one
+    let (mut r, b) = begin();
+    for i in 0..100 {
+        r.app.input(Input::Move(b.center() + vec2((i % 15) as f32, 0.0)), r.now);
+        r.pass(1.0 / 60.0);
+    }
+    assert_eq!(gone(&r), 1);
+    // no key does it
+    let (mut r, b) = begin();
+    r.app.input(Input::Up(b.center()), r.now);
+    r.key(Key::Enter);
+    r.pass(2.0);
+    assert_eq!(gone(&r), 0);
 }

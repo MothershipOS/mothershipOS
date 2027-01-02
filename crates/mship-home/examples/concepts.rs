@@ -299,7 +299,7 @@ fn main() -> Result<(), String> {
     let model = Model { connected: true, known: true, seen: true, status: Status { battery: Some(76), wifi: Some(4), clock24: true, ..Status::default() }, ..Model::default() };
     let (mut gpu, mut now) = (Offscreen::new(px)?, 1.0);
     for (name, draw) in BOARDS.iter().filter(|b| only.as_ref().is_none_or(|o| b.0.contains(o.as_str()))) {
-        let cx = Cx { model: &model, theme: &theme, m: Metrics::new(Screen { px, top_inset_px: 0 }, &theme), now, dt: 0.0, presses: &[] };
+        let cx = Cx { model: &model, theme: &theme, m: Metrics::new(Screen { px, top_inset_px: 0 }, &theme), now, dt: 0.0, presses: &[], touch: Default::default() };
         let mut out = Out::default();
         draw(&cx, &mut out);
         Home::default().status(&cx, &mut out, Wall { hour: 9, minute: 41, left_s: 30.0 }, false);

@@ -76,6 +76,7 @@ impl Add {
             out.items.insert(place, card);
         }
         if can {
+            out.sure(&Act::Of("install", o.id.clone()));
             button(cx, out, rect(at.right() - 12.0 - wide, mid - 22.0, wide, 44.0), "", if job.is_some() { "Retry" } else { "Install" }, Tone::Main, Act::Of("install", o.id.clone()));
         }
         h

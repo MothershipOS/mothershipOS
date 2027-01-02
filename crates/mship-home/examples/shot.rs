@@ -46,7 +46,8 @@ impl Hand {
                 Do::Tap(a) => match app.hits().iter().rev().find(|h| h.act == a) {
                     Some(h) => {
                         let p = h.rect.center();
-                        self.soon.extend([(now, Input::Down(p)), (now + 0.09, Input::Up(p))]);
+                        let held = a == Act::Page("remove-yes");
+                        self.soon.extend([(now, Input::Down(p)), (now + if held { 1.6 } else { 0.09 }, Input::Up(p))]);
                     }
                     None => eprintln!("{now:.2} s: nothing to tap for {a:?}"),
                 },

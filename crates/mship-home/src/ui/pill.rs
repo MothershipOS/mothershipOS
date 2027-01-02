@@ -140,9 +140,6 @@ pub fn stops(v: &Vm) -> bool {
     v.intact && v.running && matches!(v.state, State::Running | State::Asleep | State::Failed(_))
 }
 
-/// a second tap sooner than this (s) is a double tap by accident
-const SURE_S: f64 = 0.3;
-
 /// the liquid's waves are slow: half the frames do
 const WAVES_S: f64 = 1.0 / 30.0;
 
@@ -277,8 +274,8 @@ impl Pill {
         layout::pill(&cx.m, cx.theme, r, &v.name, (&words(v), mark), (smooth(self.drop.value / 0.35), self.split.value))
     }
 
-    /// `asked`: it asks "Stop?", since when.
-    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, asked: Option<f64>) {
+    /// `asked`: it asks "Stop?".
+    pub fn draw(&mut self, cx: &Cx, out: &mut Out, v: &Vm, r: Rect, asked: bool) {
         let t = cx.theme;
         if self.t < 1.0 {
             self.t = (self.t + cx.dt / t.motion.state_time.max(0.01)).min(1.0);
@@ -291,7 +288,7 @@ impl Pill {
         let k = self.now();
         let drop = out.spring(cx, &mut self.drop, t.motion.spring_time, t.motion.spring_damping * 0.8);
         out.spring(cx, &mut self.split, t.motion.spring_time, t.motion.spring_damping);
-        self.ask.target = if asked.is_some() { 1.0 } else { 0.0 };
+        self.ask.target = if asked { 1.0 } else { 0.0 };
         let ask = out.spring(cx, &mut self.ask, t.motion.spring_time * 0.8, t.motion.spring_damping);
         let there = out.spring(cx, &mut self.there, t.motion.spring_time, t.motion.spring_damping);
         if hidden {
@@ -400,19 +397,17 @@ impl Pill {
         }
 
         // while it asks, a touch beside the question only takes it back
-        out.hit(r, false, if asked.is_some() { Act::Nothing } else { open.clone() });
+        out.hit(r, false, if asked { Act::Nothing } else { open.clone() });
         out.hit(p.edit_touch, true, open);
         match asked {
             _ if !stops(v) => {}
-            None => out.hit(p.stop_touch, true, asks),
-            Some(since) => {
-                let sure = cx.now >= since + SURE_S;
-                if !sure {
-                    out.due(Next::At(since + SURE_S));
-                }
+            false => out.hit(p.stop_touch, true, asks),
+            true => {
                 let c = p.ask.center();
                 let h = p.ask.h.max(t.layout.touch_min);
-                out.hit(Rect { y: c.y - h / 2.0, h, ..p.ask }, false, if sure { stop } else { asks });
+                // it stands where the first tap was
+                out.sure(&stop);
+                out.hit(Rect { y: c.y - h / 2.0, h, ..p.ask }, false, stop);
             }
         }
         if let Some(a) = act {

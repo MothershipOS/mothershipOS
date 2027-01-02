@@ -12,6 +12,7 @@ use mship_liquid::scene::{Face, Ink, Item, Picture};
 use serde_json::Value;
 
 use super::{Kind, Wish};
+use super::cards::{Asked, question};
 use super::field::Field;
 use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row, scaled};
 use super::layout::{self, Line};
@@ -310,6 +311,9 @@ impl VmPage {
         let gap = 8.0;
         let w = (at.w - gap * (all.len() - 1) as f32) / all.len() as f32;
         for (i, (symbol, word, tone, act)) in all.into_iter().enumerate() {
+            if tone == Tone::Danger {
+                out.sure(&act);
+            }
             button(cx, out, rect(at.x + i as f32 * (w + gap), at.y, w, 56.0), symbol, word, tone, act);
         }
         let mut h = 56.0;
@@ -420,43 +424,34 @@ impl VmPage {
     }
 
     fn question(&self, cx: &Cx, out: &mut Out, v: &Vm, asks: Asks, at: Rect) -> f32 {
-        let t = cx.theme;
-        let (symbol, word, yes, color, tone) = match asks {
-            Asks::Remove => ("remove", "Remove", "remove-yes", t.text.error, Tone::Danger),
-            Asks::Repair => ("repair", "Repair", "repair-yes", t.text.warn, Tone::Main),
-        };
-        let mut y = at.y + 4.0;
-        card(cx, out, rect(at.center().x - 32.0, y, 64.0, 64.0), Some(color.alpha(0.16)));
-        out.symbol(symbol, rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), color, 1.0);
-        y += 64.0 + 16.0;
-        let title = format!("{word} {}?", self.name(v));
-        let inner = |y: f32| rect(at.x + 8.0, y, at.w - 16.0, 0.0);
-        y += centred(cx, out, "remove-title", &title, inner(y), Face::Bold, t.text.name_dot, t.text.bright, 6) + 12.0;
-        let what = match asks {
-            Asks::Remove => "It is deleted for good, with its apps, files and accounts. This can't be undone.",
-            Asks::Repair => "Its disk and its own files are made again as its package says. Your data stays. It can take minutes.",
-        };
-        y += centred(cx, out, "remove-what", what, inner(y), Face::Regular, t.text.body_dot, t.text.dim, 5) + 16.0;
-        match self.size {
-            _ if asks == Asks::Repair => {}
-            Some(b) => y += centred(cx, out, "remove-free", &format!("Frees {}", size_text(b)), inner(y), Face::Bold, t.text.body_dot, t.text.normal, 1) + 16.0,
-            // nobody knows: the room is kept while it is asked only
-            None if self.sizing => y += layout::height(&cx.m, Face::Bold, t.text.body_dot) + 16.0,
-            None => {}
-        }
-        y += 8.0;
-        out.sure(&Act::Page(yes));
-        // not where the row was that asked: that one is the sheet's last, there Cancel is now
-        if asks == Asks::Remove {
-            button(cx, out, rect(at.x, y, at.w, 56.0), symbol, word, tone, Act::Page(yes));
-            y += 56.0 + 24.0;
-            button(cx, out, rect(at.x, y, at.w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
-        } else {
-            let w = (at.w - 12.0) / 2.0;
-            button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
-            button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), symbol, word, tone, Act::Page(yes));
-        }
-        y + 56.0 + 4.0 - at.y
+        let name = self.name(v);
+        let frees = self.size.map(|b| format!("Frees {}", size_text(b)));
+        let title = format!("{asks:?} {name}?");
+        question(cx, out, at, &match asks {
+            Asks::Remove => Asked {
+                symbol: "remove",
+                title: &title,
+                text: "It is deleted for good, with its apps, files and accounts. This can't be undone.",
+                // the room is kept while it is measured; when nobody knows, there is no line
+                more: frees.as_deref().or(self.sizing.then_some("")),
+                verb: "Remove",
+                tone: Tone::Danger,
+                hold: true,
+                yes: Act::Page("remove-yes"),
+                no: Act::Page("keep"),
+            },
+            Asks::Repair => Asked {
+                symbol: "repair",
+                title: &title,
+                text: "Its disk and its own files are made again as its package says. Your data stays. It can take minutes.",
+                more: None,
+                verb: "Repair",
+                tone: Tone::Main,
+                hold: false,
+                yes: Act::Page("repair-yes"),
+                no: Act::Page("keep"),
+            },
+        })
     }
 
     fn remove_row(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
@@ -534,6 +529,7 @@ impl Page for VmPage {
             let (sub, act) = if is_off(v) { (version, Some(Act::Page("update"))) } else { (format!("{version}: stop it first"), None) };
             y += row(cx, out, r(y), "update", "Update", &sub, t.text.bright, act) + 8.0;
         }
+        out.sure(&Act::Page("update"));
         y += row(cx, out, r(y), "hardware", "Hardware", "what of the phone it may use", t.text.normal, Some(Act::Page("hardware"))) + 8.0;
         y += self.memory_card(cx, out, v, r(y));
         if is_off(v) {

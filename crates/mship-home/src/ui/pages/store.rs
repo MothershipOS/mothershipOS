@@ -1075,7 +1075,7 @@ mod tests {
         assert_eq!(lists(&r), 0);
         let mut desk = Desk::default();
         let r = open("3");
-        let cx = Cx { model: &r.app.model, theme: &r.app.theme, m: r.app.metrics, now: 1.0, dt: 0.0, presses: &[] };
+        let cx = Cx { model: &r.app.model, theme: &r.app.theme, m: r.app.metrics, now: 1.0, dt: 0.0, presses: &[], touch: Default::default() };
         desk.answer(&cx, "list", Err("mothershipd restarted".into()), &mut Fx::default());
         let mut out = Out::default();
         trouble(&cx, &mut out, rect(0.0, 0.0, 360.0, 0.0), &desk);
@@ -1134,7 +1134,7 @@ mod tests {
     fn a_size_nobody_knows_is_not_said() {
         let v = Entry { name: "X".into(), summary: "A thing.".into(), ..Entry::default() };
         let mut r = open("many");
-        let cx = Cx { model: &r.app.model, theme: &r.app.theme, m: r.app.metrics, now: 1.0, dt: 0.0, presses: &[] };
+        let cx = Cx { model: &r.app.model, theme: &r.app.theme, m: r.app.metrics, now: 1.0, dt: 0.0, presses: &[], touch: Default::default() };
         assert_eq!(Desk::default().words(&cx, &v, &What::New).0, "A thing");
         assert!(!r.says("1 MB"));
         assert_eq!((amount(430 << 20, 700 << 20), amount(1 << 30, 3 << 30)), ("430 of 700 MB".into(), "1.0 of 3.0 GB".into()));

@@ -114,7 +114,7 @@ mod tests {
         f.masked = true;
         let (m, t) = (Default::default(), mship_liquid::theme::Theme::default());
         let screen = crate::ui::Screen { px: (1080, 2160), top_inset_px: 0 };
-        let cx = Cx { model: &m, theme: &t, m: super::super::layout::Metrics::new(screen, &t), now: 0.0, dt: 0.0, presses: &[] };
+        let cx = Cx { model: &m, theme: &t, m: super::super::layout::Metrics::new(screen, &t), now: 0.0, dt: 0.0, presses: &[], touch: Default::default() };
         let mut out = Out::default();
         f.draw(&cx, &mut out, rect(0.0, 0.0, 300.0, 50.0), "pw", "", true, Act::Nothing);
         let all: String = out.items.iter().filter_map(|i| if let mship_liquid::scene::Item::Text(t) = i { Some(t.text.clone()) } else { None }).collect();

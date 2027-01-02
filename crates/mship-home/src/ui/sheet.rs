@@ -5,7 +5,7 @@ use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
 use mship_liquid::scene::{Item, Layer, Next};
 
 use super::glide::Glide;
-use super::kit::{Act, CLEAR, Cx, Fx, Out};
+use super::kit::{Act, CLEAR, Cx, Fx, Out, Touch};
 use super::layout;
 use super::page::{Aim, Page};
 use super::scroll::Scroll;
@@ -31,6 +31,8 @@ pub struct Sheet {
     pub scroll: Scroll,
     /// the page's height
     height: Option<Glide>,
+    /// where the finger was that asked for what it shows
+    from: Vec2,
     pub closing: bool,
     /// a finger has it
     held: bool,
@@ -65,6 +67,7 @@ impl Sheet {
             down: None,
             scroll: Scroll::default(),
             height: None,
+            from: Vec2::default(),
             closing: false,
             held: false,
             last: (vec![], 0),
@@ -156,6 +159,10 @@ impl Sheet {
         }
         let wide = wide(cx);
         let view = self.page.view();
+        if self.height.is_none() || self.last.1 != view {
+            self.from = cx.touch.at;
+        }
+        let cx = &Cx { touch: Touch { at: self.from, ..cx.touch }, ..*cx };
         if self.height.is_none() || self.last.1 != view {
             // drawn once for nobody, to know how high it is: its height and the keyboard below it move from the same frame on
             let h = self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut Out::default(), rect(SIDE, 0.0, wide, 0.0));

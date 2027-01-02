@@ -378,6 +378,89 @@ pub fn entry(cx: &Cx, out: &mut Out, at: Rect, symbol: &str, f: &Field, name: &s
     r.h
 }
 
+/// What a question shows, wherever it is asked.
+pub struct Asked<'a> {
+    pub symbol: &'a str,
+    pub title: &'a str,
+    pub text: &'a str,
+    /// one more line; "": room for it
+    pub more: Option<&'a str>,
+    pub verb: &'a str,
+    /// Danger: it takes something away for good
+    pub tone: Tone,
+    /// it has to be held
+    pub hold: bool,
+    pub yes: Act,
+    pub no: Act,
+}
+
+/// Draws it; returns its height. The button that means it is never under the finger that asked: of the two it is the one on
+/// the other side, and one to hold stands higher, Cancel below it.
+pub fn question(cx: &Cx, out: &mut Out, at: Rect, q: &Asked) -> f32 {
+    let t = cx.theme;
+    let mid = |ls: Vec<Line>| ls.into_iter().map(|l| Line { pos: vec2(at.center().x - l.size.x / 2.0, l.pos.y), ..l }).collect::<Vec<_>>();
+    let tall = |ls: &[Line]| ls.iter().map(|l| l.size.y).sum::<f32>();
+    let color = if q.tone == Tone::Danger { t.text.error } else { t.text.bright };
+    let mut y = at.y + 4.0;
+    out.solid(rect(at.center().x - 32.0, y, 64.0, 64.0), 20.0, color.alpha(0.12));
+    out.symbol(q.symbol, rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), color, 1.0);
+    y += 64.0 + 16.0;
+    let title = mid(lines(&cx.m, q.title, vec2(0.0, y), Face::Bold, t.text.name_dot, at.w - 16.0, 6));
+    y += tall(&title) + 12.0;
+    out.lines("question", "title", &title, cx.ink(t.text.bright));
+    let text = mid(lines(&cx.m, q.text, vec2(0.0, y), Face::Regular, t.text.body_dot, at.w - 16.0, 8));
+    y += tall(&text) + if text.is_empty() { 12.0 } else { 24.0 };
+    out.lines("question", "text", &text, calm(t.text.dim));
+    if let Some(more) = q.more {
+        let ls = mid(lines(&cx.m, more, vec2(0.0, y - 8.0), Face::Bold, t.text.body_dot, at.w - 16.0, 2));
+        y += if more.is_empty() { height(&cx.m, Face::Bold, t.text.body_dot) } else { tall(&ls) } + 16.0;
+        out.lines("question", "more", &ls, cx.ink(t.text.normal));
+    }
+    let h = 56.0;
+    if q.hold {
+        let word = mid(lines(&cx.m, &format!("Hold to {}", q.verb.to_lowercase()), vec2(0.0, y), Face::Regular, t.text.body_dot, at.w - 16.0, 1));
+        y += tall(&word) + 8.0;
+        out.lines("question", "hold", &word, calm(t.text.bright));
+        held_button(cx, out, rect(at.x, y, at.w, h), q.symbol, q.verb, &q.yes);
+        y += h + 24.0;
+        button(cx, out, rect(at.x, y, at.w, h), "", "Cancel", Tone::Plain, q.no.clone());
+        return y + h + 4.0 - at.y;
+    }
+    let w = (at.w - 12.0) / 2.0;
+    let (left, right) = (rect(at.x, y, w, h), rect(at.x + w + 12.0, y, w, h));
+    let (no, yes) = if cx.touch.at.x > at.center().x { (right, left) } else { (left, right) };
+    button(cx, out, no, "", "Cancel", Tone::Plain, q.no.clone());
+    out.sure(&q.yes);
+    button(cx, out, yes, "", q.verb, q.tone, q.yes.clone());
+    y + h + 4.0 - at.y
+}
+
+/// It fills while the finger stays on it.
+fn held_button(cx: &Cx, out: &mut Out, r: Rect, symbol: &str, word: &str, act: &Act) {
+    let t = cx.theme;
+    let level = cx.touch.held;
+    let full = (level > 0.0).then(|| Fill {
+        level: level * 1.1,
+        color: t.text.error.alpha(0.75),
+        phase: (cx.now * t.motion.wave_speed as f64 % std::f64::consts::TAU) as f32,
+        wave: t.motion.wave_height,
+    });
+    out.items.push(Item::Glass(Glass {
+        shapes: vec![Shape { rect: r, radius: r.h / 2.0, tint: CLEAR }],
+        melt: 0.0,
+        material: t.glass.danger,
+        press: cx.press(act),
+        fill: full,
+    }));
+    let l = Line::new(&cx.m, word, vec2(0.0, 0.0), Face::Bold, t.text.body_dot);
+    let x = r.center().x - (l.size.x + 28.0) / 2.0;
+    out.symbol(symbol, rect(x, r.center().y - 10.0, 20.0, 20.0), t.text.danger, 1.0);
+    let l = Line { pos: vec2(x + 28.0, r.center().y - l.size.y / 2.0), ..l };
+    out.line("button", &format!("{act:?}"), &l, cx.ink(t.text.danger));
+    out.hold(act);
+    out.hit(r, false, act.clone());
+}
+
 /// A question over a page: what it is about, what happens, and a button that says it ("Forget", never "OK"). Agreed to, the
 /// page below gets `act` as if it were touched there. `fx.sheet(Question { .. })`.
 pub struct Question {
@@ -392,23 +475,18 @@ pub struct Question {
 
 impl Page for Question {
     fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
-        let t = cx.theme;
-        let mid = |ls: Vec<Line>| ls.into_iter().map(|l| Line { pos: vec2(at.center().x - l.size.x / 2.0, l.pos.y), ..l }).collect::<Vec<_>>();
-        let color = if self.tone == Tone::Danger { t.text.error } else { t.text.bright };
-        let mut y = at.y + 4.0;
-        out.solid(rect(at.center().x - 32.0, y, 64.0, 64.0), 20.0, color.alpha(0.12));
-        out.symbol(self.symbol, rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), color, 1.0);
-        y += 64.0 + 16.0;
-        let title = mid(lines(&cx.m, &self.title, vec2(0.0, y), Face::Bold, t.text.name_dot, at.w - 16.0, 4));
-        y += title.iter().map(|l| l.size.y).sum::<f32>() + 12.0;
-        out.lines("question", "title", &title, cx.ink(t.text.bright));
-        let text = mid(lines(&cx.m, &self.text, vec2(0.0, y), Face::Regular, t.text.body_dot, at.w - 16.0, 8));
-        y += text.iter().map(|l| l.size.y).sum::<f32>() + if text.is_empty() { 12.0 } else { 24.0 };
-        out.lines("question", "text", &text, calm(t.text.dim));
-        let w = (at.w - 12.0) / 2.0;
-        button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("no"));
-        button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), "", self.verb, self.tone, Act::Page("yes"));
-        y + 56.0 + 4.0 - at.y
+        let q = Asked {
+            symbol: self.symbol,
+            title: &self.title,
+            text: &self.text,
+            more: None,
+            verb: self.verb,
+            tone: self.tone,
+            hold: false,
+            yes: Act::Page("yes"),
+            no: Act::Page("no"),
+        };
+        question(cx, out, at, &q)
     }
 
     fn act(&mut self, _cx: &Cx, a: &Act, fx: &mut Fx) {
