@@ -24,6 +24,8 @@ const EVERY: f64 = 4.0;
 /// ... and after this long when no answer came
 const GIVE_UP: f64 = 20.0;
 const WORLD: &str = "World (most restrictive)";
+/// the line of work for a country and a time zone: set also when the page is left before mothershipd answers
+const LINE_OF_WORK: &str = "region";
 
 fn read<T: DeserializeOwned>(r: Result<Value, String>) -> Result<T, String> {
     r.and_then(|v| serde_json::from_value(v).map_err(|e| format!("the answer makes no sense ({e})")))
@@ -69,9 +71,10 @@ pub struct Region {
     /// why the settings can't be read
     lost: Option<String>,
     next: f64,
-    /// what was chosen, while that is asked
+    /// what this page asked for, to see that it was done
     country: Option<String>,
     zone: Option<String>,
+    /// what was chosen, while that is asked
     clock24: Option<bool>,
     /// why something went back
     refused: Option<(What, String)>,
@@ -86,7 +89,20 @@ impl Region {
 
     fn set_zone(&mut self, zone: &str, fx: &mut Fx) {
         self.zone = Some(zone.into());
-        fx.ask(Op::RegionTimezone { tz: zone.into() }, "zone");
+        fx.work(LINE_OF_WORK, "zone", Op::RegionTimezone { tz: zone.into() });
+    }
+
+    /// The country and the time zone on their way to mothershipd, whichever page chose them.
+    fn on_the_way<'a>(cx: &'a Cx) -> (Option<&'a str>, Option<&'a str>) {
+        let mut way = (None, None);
+        for w in cx.model.work.iter().filter(|w| w.line == LINE_OF_WORK) {
+            match &w.op {
+                Op::RegionCountry { code } => way.0 = Some(code.as_str()),
+                Op::RegionTimezone { tz } => way.1 = Some(tz.as_str()),
+                _ => {}
+            }
+        }
+        way
     }
 
     fn refusal(&self, cx: &Cx, out: &mut Out, at: Rect, what: &[What]) -> f32 {
@@ -100,13 +116,14 @@ impl Region {
         let mut y = at.y;
         y += card(cx, out, rect(at.x, y, at.w, 0.0), |out, at| hero(cx, out, rect(at.x + 4.0, at.y + 10.0, at.w - 8.0, 0.0), "now", &shown, &date) + 20.0) + GAP;
         let k = self.moves.flag(cx, out, "clock24", clock24);
-        let zone = zone_name(self.zone.as_deref().unwrap_or(&st.timezone));
-        let changing = self.country.is_some() || self.zone.is_some();
+        let (country, zone_asked) = Self::on_the_way(cx);
+        let zone = zone_name(zone_asked.unwrap_or(&st.timezone));
+        let changing = country.is_some() || zone_asked.is_some();
         let pick = Act::Go(Place::Zones);
         let toggle = Act::Page("clock24");
         y += card(cx, out, rect(at.x, y, at.w, 0.0), |out, at| {
             let mut y = at.y;
-            let tail = if self.zone.is_some() { Tail::Busy } else { Tail::Go };
+            let tail = if zone_asked.is_some() { Tail::Busy } else { Tail::Go };
             let r = Row { symbol: "globe", title: "Time zone", sub: &zone, tail, act: (!changing).then_some(&pick), ..Row::default() };
             y += row(cx, out, Rect { y, ..at }, "zone", &r);
             hair(cx, out, rect(at.x + 38.0, y, at.w - 38.0, 0.0));
@@ -120,16 +137,17 @@ impl Region {
     }
 
     fn place(&self, cx: &Cx, out: &mut Out, at: Rect, st: &RegionStatus) -> f32 {
-        let code = self.country.as_deref().unwrap_or(&st.conf.country);
+        let (country, zone) = Self::on_the_way(cx);
+        let code = country.unwrap_or(&st.conf.country);
         let name = country_name(&self.countries, code);
         let rules = st.wifi_regdom.as_deref().map_or("unknown", |c| country_name(&self.countries, c));
-        let changing = self.country.is_some() || self.zone.is_some();
+        let changing = country.is_some() || zone.is_some();
         let pick = Act::Go(Place::Countries);
         let mut y = at.y;
         y += heading(cx, out, at, "Country");
         y += card(cx, out, rect(at.x, y, at.w, 0.0), |out, at| {
             let mut y = at.y;
-            let tail = if self.country.is_some() { Tail::Busy } else { Tail::Go };
+            let tail = if country.is_some() { Tail::Busy } else { Tail::Go };
             let r = Row { symbol: "pin", title: "Country or region", sub: name, tail, act: (!changing).then_some(&pick), ..Row::default() };
             y += row(cx, out, Rect { y, ..at }, "country", &r);
             hair(cx, out, rect(at.x + 38.0, y, at.w - 38.0, 0.0));
@@ -170,8 +188,9 @@ impl Page for Region {
         y - at.y
     }
 
-    fn act(&mut self, _cx: &Cx, a: &Act, fx: &mut Fx) {
+    fn act(&mut self, cx: &Cx, a: &Act, fx: &mut Fx) {
         let Some(st) = &self.st else { return };
+        let busy = cx.model.work.iter().any(|w| w.line == LINE_OF_WORK);
         match a {
             Act::Page("clock24") if self.clock24.is_none() => {
                 let on = !st.conf.clock24;
@@ -179,11 +198,18 @@ impl Page for Region {
                 fx.ask(Op::RegionClock24 { on }, "clock24");
             }
             // from the pickers
-            Act::Of("country", code) => {
-                (self.refused, self.country) = (None, Some(code.clone()));
-                fx.ask(Op::RegionCountry { code: code.clone() }, "country");
+            Act::Of("country", code) if !busy => {
+                // a new country brings its first time zone, unless the one that is set is one of its own. Decided now and
+                // handed over with the country, so that it is set also when nobody waits for the answer here
+                let zones = self.countries.iter().find(|c| c.code == *code).map(|c| &c.zones[..]).unwrap_or_default();
+                let zone = zones.first().filter(|_| !zones.contains(&st.timezone)).cloned();
+                (self.refused, self.country, self.zone) = (None, Some(code.clone()), None);
+                fx.work(LINE_OF_WORK, "country", Op::RegionCountry { code: code.clone() });
+                if let Some(z) = zone {
+                    self.set_zone(&z, fx);
+                }
             }
-            Act::Of("zone", zone) => {
+            Act::Of("zone", zone) if !busy => {
                 self.refused = None;
                 self.set_zone(zone, fx);
             }
@@ -207,36 +233,6 @@ impl Page for Region {
                     Err(e) => self.lost = Some(e),
                 }
             }
-            "country" => {
-                let Some(code) = self.country.take() else { return };
-                match r {
-                    Ok(st) if st.conf.country == code => {
-                        // a new country: its first time zone, unless the one that is set is one of its own
-                        let zones = self.countries.iter().find(|c| c.code == code).map(|c| &c.zones[..]).unwrap_or_default();
-                        if let Some(z) = zones.first().filter(|_| !zones.contains(&st.timezone)).cloned() {
-                            self.set_zone(&z, fx);
-                        }
-                        self.st = Some(st);
-                    }
-                    Ok(st) => {
-                        self.refused = Some((What::Country, "The country didn't change.".into()));
-                        self.st = Some(st);
-                    }
-                    Err(e) => self.refused = Some((What::Country, format!("Couldn't change the country. {}", sentence(&e)))),
-                }
-            }
-            "zone" => {
-                let Some(zone) = self.zone.take() else { return };
-                match r {
-                    Ok(st) => {
-                        if st.timezone != zone {
-                            self.refused = Some((What::Zone, "The time zone didn't change.".into()));
-                        }
-                        self.st = Some(st);
-                    }
-                    Err(e) => self.refused = Some((What::Zone, format!("Couldn't change the time zone. {}", sentence(&e)))),
-                }
-            }
             "clock24" => {
                 let Some(on) = self.clock24.take() else { return };
                 match r {
@@ -253,6 +249,31 @@ impl Page for Region {
             }
             _ => {}
         }
+    }
+
+    fn worked(&mut self, _cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        if line != LINE_OF_WORK {
+            return false;
+        }
+        let r = read::<RegionStatus>(r.clone());
+        let (what, asked, name) = match key {
+            "country" => (What::Country, self.country.take(), "country"),
+            _ => (What::Zone, self.zone.take(), "time zone"),
+        };
+        // the country's refusal stays when its time zone is refused too
+        match r {
+            Ok(st) => {
+                let is = if what == What::Country { &st.conf.country } else { &st.timezone };
+                if asked.is_some_and(|a| a != *is) {
+                    self.refused.get_or_insert((what, format!("The {name} didn't change.")));
+                }
+                self.st = Some(st);
+            }
+            Err(e) => {
+                self.refused.get_or_insert((what, format!("Couldn't change the {name}. {}", sentence(&e))));
+            }
+        }
+        true
     }
 
     fn tick(&mut self, cx: &Cx, fx: &mut Fx) -> Option<f64> {
@@ -708,6 +729,38 @@ mod tests {
         choose(&mut r, Place::Countries, "00");
         assert_eq!(r.asked_for(|o| matches!(o, Op::RegionTimezone { .. })), n);
         assert_eq!(r.place(), Some(Place::Region));
+    }
+
+    #[test]
+    fn a_country_brings_its_time_zone_also_when_the_page_is_left_before_the_answer() {
+        let mut r = Run::new("slow");
+        r.go(Place::Region);
+        r.pass(8.0);
+        r.act(Act::Of("country", "AL".into()));
+        r.pass(0.1);
+        r.key(Key::Back);
+        r.pass(12.0);
+        assert!(r.place() != Some(Place::Region));
+        assert!(r.sent().contains(&Op::RegionTimezone { tz: "Europe/Tirane".into() }), "{:?}", r.sent());
+        r.go(Place::Region);
+        r.pass(8.0);
+        assert!(r.says("Albania") && r.says("Europe/Tirane"), "{:?}", r.texts());
+    }
+
+    #[test]
+    fn a_page_opened_again_shows_what_is_still_on_its_way_and_asks_nothing_over_it() {
+        let mut r = Run::new("slow");
+        r.go(Place::Region);
+        r.pass(8.0);
+        r.act(Act::Of("country", "AL".into()));
+        r.pass(0.1);
+        r.key(Key::Back);
+        r.pass(0.3);
+        r.go(Place::Region);
+        r.pass(3.2);
+        assert!(!r.has(Act::Go(Place::Countries)) && !r.has(Act::Go(Place::Zones)) && r.says("Albania"), "{:?}", r.texts());
+        r.pass(12.0);
+        assert!(r.has(Act::Go(Place::Countries)) && r.has(Act::Go(Place::Zones)));
     }
 
     #[test]
