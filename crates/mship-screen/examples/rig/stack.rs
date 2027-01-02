@@ -105,7 +105,12 @@ fn mothershipd(sd: &mut Systemd) {
 
 fn home(sd: &mut Systemd) {
     let mut c = Command::new("/usr/local/bin/mship-home");
-    c.uid(1000).gid(1000).env("XDG_RUNTIME_DIR", "/run/mship-session").env("MSHIP_PANEL", PANEL).env("HOME", "/tmp/home").arg("--panel");
+    // in the group "input", as on a phone: udev gives it the touchscreen, and may do so after us. Not in the render node's
+    let groups = std::fs::read_to_string("/etc/group").unwrap();
+    let input: libc::gid_t = groups.lines().find_map(|l| l.strip_prefix("input:")?.split(':').nth(1)?.parse().ok()).expect("a group input");
+    let user = move || unsafe { libc::setgroups(1, &input) == 0 && libc::setgid(1000) == 0 && libc::setuid(1000) == 0 };
+    unsafe { c.pre_exec(move || if user() { Ok(()) } else { Err(std::io::Error::last_os_error()) }) };
+    c.env("XDG_RUNTIME_DIR", "/run/mship-session").env("MSHIP_PANEL", PANEL).env("HOME", "/tmp/home").arg("--panel");
     sd.start("ui", &mut c);
 }
 
@@ -284,7 +289,7 @@ pub fn run(built: &Path) {
     until("dark by itself", 12.0, || eye.now().is_none());
     let after = t.elapsed().as_secs_f64();
     say(format!("dark {after:.1} s after the last touch (set: 6)"));
-    assert!(after > 5.0);
+    assert!(after > 5.9);
     assert_eq!(client::call(Op::ScreenStatus).unwrap(), json!(false));
     assert_eq!(lent(PANEL).as_deref(), Some(UI));
 }

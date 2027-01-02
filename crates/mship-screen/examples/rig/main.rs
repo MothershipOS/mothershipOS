@@ -129,9 +129,9 @@ impl Eye {
         Eye(seen)
     }
 
-    /// The picture now; None: dark.
+    /// The picture now; None: dark. (A busy computer leaves out refreshes for longer than a blink.)
     fn now(&self) -> Option<String> {
-        self.0.lock().unwrap().last().filter(|(t, _)| t.elapsed() < Duration::from_millis(150)).map(|(_, c)| c.clone())
+        self.0.lock().unwrap().last().filter(|(t, _)| t.elapsed() < Duration::from_millis(600)).map(|(_, c)| c.clone())
     }
 
     /// Since then: the different pictures in their order, and the longest time without any (ms).
