@@ -6,6 +6,8 @@ use std::os::fd::BorrowedFd;
 use mship_core::api::{Op, Topic};
 use serde_json::Value;
 
+use crate::sample::{Reading, Want};
+
 /// Which request an answer belongs to.
 pub type Ticket = u64;
 
@@ -40,5 +42,10 @@ pub trait Daemon {
     fn manifest(&self, vm: &str) -> Value {
         let text = std::fs::read_to_string(std::path::Path::new(crate::model::VMS).join(vm).join("vm.json"));
         text.ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// What the phone itself says, beside mothershipd ([`crate::sample`]). None: there is no phone to read.
+    fn sample(&mut self, _want: Want) -> Option<Reading> {
+        None
     }
 }

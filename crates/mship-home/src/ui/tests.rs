@@ -42,6 +42,9 @@ impl Daemon for Spy {
     fn seen(&mut self, seen: bool) {
         self.0.seen(seen)
     }
+    fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
+        self.0.sample(want)
+    }
 }
 
 /// The App, its time and its finger.

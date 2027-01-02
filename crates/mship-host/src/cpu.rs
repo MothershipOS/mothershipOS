@@ -129,6 +129,7 @@ pub fn status(guard: Option<&GuardState>) -> CpuStatus {
                 governors: split(&rd(b.join("scaling_available_governors"), "")),
                 cur: rd_u64(b.join("scaling_cur_freq")),
                 max: rd_u64(b.join("scaling_max_freq")),
+                set_max: c.max.get(&p).copied(),
                 hw_min: rd_u64(b.join("cpuinfo_min_freq")),
                 hw_max: rd_u64(b.join("cpuinfo_max_freq")),
                 freqs: split(&rd(b.join("scaling_available_frequencies"), "")).iter().filter_map(|f| f.parse().ok()).collect(),

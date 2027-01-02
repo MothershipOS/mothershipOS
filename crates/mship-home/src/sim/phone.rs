@@ -195,10 +195,16 @@ impl Phone {
         let mut temps: BTreeMap<String, f64> = (0..8).map(|i| (format!("cpu{i}-thermal"), (base + 7.0 * swing(i) + i as f64 / 4.0).round())).collect();
         temps.extend([("gpu-top-thermal", 8), ("gpu-bottom-thermal", 9)].map(|(z, i)| (z.to_string(), (base - 2.0 + 5.0 * swing(i)).round())));
         let hottest = temps.values().copied().reduce(f64::max);
+        let throttled = self.hot && self.limit.is_some();
         let policies = CLUSTERS.iter().zip(&self.policies).enumerate().map(|(i, (&(policy, cpus, f), p))| {
-            let reached: Vec<u64> = f.iter().copied().filter(|f| *f <= p.max).collect();
+            // the guard holds the big cores two steps down
+            let mut reached: Vec<u64> = f.iter().copied().filter(|f| *f <= p.max).collect();
+            if throttled && i > 0 {
+                reached.truncate(reached.len().saturating_sub(2).max(1));
+            }
+            let max = reached.last().copied().unwrap_or(f[0]);
             let cur = match p.governor.as_str() {
-                "performance" => p.max,
+                "performance" => max,
                 "powersave" => f[0],
                 _ => reached.get((swing(i) * (reached.len() as f64 - 1.0)).round() as usize).copied().unwrap_or(f[0]),
             };
@@ -208,13 +214,13 @@ impl Phone {
                 governor: p.governor.clone(),
                 governors: GOVERNORS.iter().map(|g| g.to_string()).collect(),
                 cur,
-                max: p.max,
+                max,
+                set_max: Some(p.max),
                 hw_min: f[0],
                 hw_max: f[f.len() - 1],
                 freqs: f.to_vec(),
             }
         });
-        let throttled = self.hot && self.limit.is_some();
         CpuStatus { profile: Some(self.profile.clone()), policies: policies.collect(), temps, hottest, limit: self.limit, throttled }
     }
 }

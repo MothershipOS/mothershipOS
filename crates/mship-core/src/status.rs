@@ -78,6 +78,9 @@ pub struct CpuPolicy {
     /// kHz
     pub cur: u64,
     pub max: u64,
+    /// the cap the mode or the user set, while the CPU guard may hold `max` below it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_max: Option<u64>,
     pub hw_min: u64,
     pub hw_max: u64,
     pub freqs: Vec<u64>,

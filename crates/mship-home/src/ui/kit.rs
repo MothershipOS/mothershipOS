@@ -13,6 +13,7 @@ use super::page::Page;
 use super::place::Place;
 use crate::icons;
 use crate::model::Model;
+use crate::sample::Want;
 
 /// What a touch means.
 #[derive(Debug, Clone, PartialEq)]
@@ -296,6 +297,9 @@ pub struct Fx {
     pub down: Vec<Act>,
     /// the clock's form (12 or 24 h) was changed
     pub clock: bool,
+    /// read the phone ([`crate::sample`]); the answer is named "sample". Only from a page's `tick`: asked again from the answer, it
+    /// would never end.
+    pub sample: Option<Want>,
 }
 
 impl Fx {

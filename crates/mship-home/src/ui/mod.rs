@@ -703,6 +703,10 @@ impl App {
         if fx.clock {
             self.request(Op::RegionStatus, Ask::Region);
         }
+        if let Some(r) = fx.sample.and_then(|want| self.daemon.sample(want)) {
+            let r = serde_json::to_value(r).map_err(|e| e.to_string());
+            self.answer(Ask::Page(serial, "sample"), r, now);
+        }
         if fx.unsheet && self.sheet.as_ref().is_some_and(|s| s.serial != serial) {
             self.close_sheet();
         }

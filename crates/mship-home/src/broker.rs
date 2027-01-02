@@ -169,6 +169,10 @@ fn line(line: &[u8], open: &mut BTreeSet<Ticket>) -> Option<Incoming> {
 }
 
 impl Daemon for Broker {
+    fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
+        Some(crate::sample::read(want))
+    }
+
     fn request(&mut self, op: Op) -> Ticket {
         self.next += 1;
         let id = self.next;
