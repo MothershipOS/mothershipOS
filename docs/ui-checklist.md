@@ -337,36 +337,36 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 Ops (`crates/mship-core/src/api.rs`):
 
-- [ ] `hello` → `{daemon, release, topics}`
-- [ ] `vm.list` (the shell takes topic `vms`)
-- [ ] `vm.rename vm name` (empty name: the package's again; 40 characters at most, not another VM's name)
-- [ ] `vm.display vm on` (the presenter's)
-- [ ] `handles.list` (topic `handles` is used)
-- [ ] `handover.status`, `handover.states`, `handover.assoc` (topic `handover` is used)
-- [ ] `handover.give vm items when`, `handover.release vm`, `handover.toggle`, `handover.screen on`
-- [ ] `owner.set device="wifi" owner="host"/"vm:<dir>"`
-- [ ] `screen.toggle`, `screen.status`
-- [ ] `cpu.guard`
-- [ ] `power.set_vote` (root only)
+- `hello` → `{daemon, release, topics}`
+- `vm.list` (the shell takes topic `vms`)
+- `vm.rename vm name` (empty name: the package's again; 40 characters at most, not another VM's name)
+- `vm.display vm on` (the presenter's)
+- `handles.list` (topic `handles` is used)
+- `handover.status`, `handover.states`, `handover.assoc` (topic `handover` is used)
+- `handover.give vm items when`, `handover.release vm`, `handover.toggle`, `handover.screen on`
+- `owner.set device="wifi" owner="host"/"vm:<dir>"`
+- `screen.toggle`, `screen.status`
+- `cpu.guard`
+- `power.set_vote` (root only)
 
 Fields and values never sent:
 
-- [ ] `power.set key="sleep_delay"` (s with the screen off before suspending, default 10)
-- [ ] `ssh.passwd user="root"`, `ssh.addkey user="root"`
-- [ ] `vm.wake reason` other than `user`; `vm.sleep by_guest=true`, `alarm_ms`
-- [ ] `battery.set end_threshold` between 50 and 59, or any value off the list
+- `power.set key="sleep_delay"` (s with the screen off before suspending, default 10)
+- `ssh.passwd user="root"`, `ssh.addkey user="root"`
+- `vm.wake reason` other than `user`; `vm.sleep by_guest=true`, `alarm_ms`
+- `battery.set end_threshold` between 50 and 59, or any value off the list
 
 Data sent to the shell and never shown:
 
-- [ ] `VmInfo.last_stop` (`clean` / `unplugged` / `killed` / `failed`: data may have been lost, or it still runs)
-- [ ] `VmInfo.package_name, display_mode, output, workspace, memory_mb` (`memory_mb` counts the package's cap too)
-- [ ] `GroupInfo.summary` (how it is shared, and why it can't wake the sleeping phone); `HandleInfo.service, caps, sharing, direction, wake`
-- [ ] `PowerState.contract, version`; `SleepStats.last_wake, alarm_ms, irq`
-- [ ] `WifiStatus.present`; `SshStatus.active` (socket really listening), `keys.root`
-- [ ] `BtStatus.name, pairable`; `BtDevice.icon, trusted, bonded, rssi`
-- [ ] `CpuStatus.limit`, `CpuPolicy.cpus, max` (max only as the drop-down's choice)
-- [ ] `PowerStatus.screen, conf.sleep_delay`; `BatteryStatus.behaviour, end_threshold` (the driver's, not `conf`)
-- [ ] `HostStatus.owners, ssh`
-- [ ] `StoreVm.sha256`; `Report.took_ms`, `Item.id`, `Area.icon`
+- `VmInfo.last_stop` (`clean` / `unplugged` / `killed` / `failed`: data may have been lost, or it still runs)
+- `VmInfo.package_name, display_mode, output, workspace, memory_mb` (`memory_mb` counts the package's cap too)
+- `GroupInfo.summary` (how it is shared, and why it can't wake the sleeping phone); `HandleInfo.service, caps, sharing, direction, wake`
+- `PowerState.contract, version`; `SleepStats.last_wake, alarm_ms, irq`
+- `WifiStatus.present`; `SshStatus.active` (socket really listening), `keys.root`
+- `BtStatus.name, pairable`; `BtDevice.icon, trusted, bonded, rssi`
+- `CpuStatus.limit`, `CpuPolicy.cpus, max` (max only as the drop-down's choice)
+- `PowerStatus.screen, conf.sleep_delay`; `BatteryStatus.behaviour, end_threshold` (the driver's, not `conf`)
+- `HostStatus.owners, ssh`
+- `StoreVm.sha256`; `Report.took_ms`, `Item.id`, `Area.icon`
 
 Dead code: `batt_text` (main.rs:497) is called nowhere.
