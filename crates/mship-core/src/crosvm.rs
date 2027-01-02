@@ -92,7 +92,8 @@ pub fn balloon(socket: &Path, bytes: u64) -> Result<()> {
 /// `{"stats": {"available_memory", "swap_in", ...}, "balloon_actual"}` in bytes; the guest answers.
 pub fn balloon_stats(socket: &Path) -> Result<Value> {
     let mut v = request(socket, &json!({"BalloonCommand": "Stats"}), Duration::from_secs(3))?;
-    match v["BalloonStats"].take() {
+    // (not by index: that panics where the answer is a plain word)
+    match v.get_mut("BalloonStats").map(Value::take).unwrap_or_default() {
         Value::Null => Err(Error::other(format!("crosvm: {v}"))),
         s => Ok(s),
     }
@@ -132,6 +133,9 @@ mod tests {
         let (p, t) = crosvm("stats", r#"{"BalloonStats":{"stats":{"available_memory":5,"swap_in":null},"balloon_actual":7}}"#);
         assert_eq!(balloon_stats(&p).unwrap()["balloon_actual"], 7);
         assert_eq!(t.join().unwrap(), r#"{"BalloonCommand":"Stats"}"#);
+        let (p, t) = crosvm("word", r#""Ok""#);
+        assert!(balloon_stats(&p).is_err());
+        t.join().unwrap();
         let (p, t) = crosvm("adjust", r#""Ok""#);
         balloon(&p, 1 << 20).unwrap();
         assert_eq!(t.join().unwrap(), r#"{"BalloonCommand":{"Adjust":{"num_bytes":1048576,"wait_for_success":false}}}"#);
