@@ -45,6 +45,41 @@ mship-dev install --back          # the images and the boot image from before th
 - **Fresh install:** stop the VMs, then remove `mship-images/state` and `mothership` on the data partition from the RAM host,
   but nothing that `device.json` `data` names: that exists only on this phone.
 
+## polaris: back from these images to the ones with sway
+
+The ones with sway are the build `polaris-7.3.11-20270101-modem6`. **Not tried on a phone.** After one `mship-dev install`
+over it:
+
+| Where | Holds |
+|---|---|
+| boot partition | the new boot image (`mship-images/boot.old`: the one with sway's) |
+| `mship-images/current/` | the new `system.erofs`, `port.erofs` |
+| `mship-images/previous/` | the ones with sway |
+| `mship-images/state/`, `mothership/`, `bluetooth/` | settings and VMs: one copy, used by both, never swapped |
+
+```
+export MSHIP_PORT=polaris
+mship-dev install --back                       # stop the VMs first; restarts. Again: forth
+```
+
+It needs the dev link, not the screen, and `previous/` still to be the set with sway: a second install of newer images
+replaces it. Otherwise, or when the new images don't come up, from the build's folder (`boot.img`, `system.erofs`,
+`port.erofs`, `flash.json`):
+
+```
+fastboot boot <folder>/boot.img                # phone in fastboot (volume down + power); writes nothing
+MSHIP_PORT=polaris mship-dev install <folder>  # images and boot partition, once it runs
+```
+
+After 3 unfinished starts mship-init takes `previous/` by itself, but the boot partition stays the new one: use the second
+way (`--back` then finds nothing from before). A start counts as finished when systemd is up, whether or not the screen is.
+
+**Data and settings** stay, in both directions: VMs and their disks, which VM has what hardware, memory limits, Wi-Fi,
+SSH, Bluetooth, battery, screen, region and time zone, CPU mode, the store's address. The images with sway show the VMs
+under their packages' names and leave the user's names (`config/vm-names.json`), the size of text and keyboard language
+(`/home/mship/.config/mothership/ui.json`) and `config/theme.toml` as they are. A VM removed under them leaves its name
+behind: installed again under the same id, it has it again.
+
 ## Kernel, device tree, initramfs
 
 One build makes them too, so what is tried is what ships. The loop:
