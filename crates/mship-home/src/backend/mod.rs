@@ -324,7 +324,11 @@ mod tests {
         stage.app.act(Act::Go(Place::Terminal), stage.now());
         stage.pace.wake();
         // a busy machine takes longer for everything: the shell waits some time, and then so do we, but for the clock
-        let rests = (0..20).any(|_| !run(&mut stage, true, 1.0, |c| c.turns > 20 || c.drawn > 5));
+        let end = Instant::now() + std::time::Duration::from_secs(30);
+        let mut rests = false;
+        while !rests && Instant::now() < end {
+            rests = !run(&mut stage, true, 1.0, |c| c.turns > 20 || c.drawn > 5);
+        }
         assert!(rests, "{:?}", stage.count);
         // it writes without end and the screen takes no picture: read, but the UI isn't asked
         stage.input(Input::Key(crate::input::Key::Enter), stage.now());

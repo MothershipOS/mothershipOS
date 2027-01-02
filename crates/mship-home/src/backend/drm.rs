@@ -15,7 +15,7 @@ use drm::buffer::{DrmFourcc, DrmModifier};
 use drm::control::framebuffer;
 use gbm::{AsRaw, BufferObject, BufferObjectFlags};
 use mship_core::api::Op;
-use mship_screen::client::{Borrower, Event};
+use mship_screen::client::{Borrower, Client, Event};
 use mship_screen::kms::{Commit, Kms, Planes};
 
 use super::egl::{Gpu, Losses, Lost};
@@ -157,6 +157,11 @@ impl Panel {
             }
             match self.stage.turn(self.can()) {
                 Do::Draw => {
+                    // making ready may have taken seconds: switched off meanwhile, a picture would light the panel again
+                    self.news()?;
+                    if !self.can() {
+                        continue;
+                    }
                     let mut lost = self.picture().err();
                     while let Some(l) = lost.take() {
                         std::thread::sleep(Duration::from_secs_f64(self.losses.again(l, self.stage.now())?));
@@ -179,25 +184,30 @@ impl Panel {
 
     /// What mship-screen says.
     fn news(&mut self) -> Result<(), String> {
-        for e in self.screen.events() {
-            match e {
-                Event::Lease { fd, on } => {
-                    self.lent(fd, on)?;
-                    self.inside = None;
-                }
-                Event::Kept { on } => {
-                    self.power(on);
-                    self.inside = None;
-                }
-                Event::Gone => self.gone(),
-                Event::Power(on) => self.power(on),
-                Event::Shot => {
-                    let p = self.shot();
-                    self.screen.picture(p);
+        loop {
+            let all = self.screen.events();
+            if all.is_empty() {
+                return Ok(());
+            }
+            for e in all {
+                match e {
+                    Event::Lease { fd, on } => {
+                        self.lent(fd, on)?;
+                        self.inside = None;
+                    }
+                    Event::Kept { on } => {
+                        self.power(on);
+                        self.inside = None;
+                    }
+                    Event::Gone => self.gone(),
+                    Event::Power(on) => self.power(on),
+                    Event::Shot => {
+                        let p = self.shot();
+                        self.screen.picture(p);
+                    }
                 }
             }
         }
-        Ok(())
     }
 
     fn lent(&mut self, fd: OwnedFd, on: bool) -> Result<(), String> {
@@ -303,11 +313,13 @@ impl Panel {
             Commit::Failed(e) => {
                 log::debug!("a picture was refused: {e}");
                 self.wait = Some(self.stage.now() + RETRY);
+                self.stage.app.owe();
                 self.stage.pace.spoil();
             }
             Commit::Drop => {
                 log::warn!("the panel goes back: it refuses every picture");
                 self.wait = Some(self.stage.now() + 1.0);
+                self.stage.app.owe();
                 self.stage.pace.spoil();
                 self.screen.anew();
             }
@@ -326,8 +338,12 @@ impl Panel {
         if self.on && self.idle.as_mut().is_some_and(|i| i.over(now)) {
             // it answers when the panel is dark, after its fade
             std::thread::spawn(|| {
-                if let Err(e) = mship_core::client::call(Op::ScreenSet { on: false }) {
-                    log::warn!("the screen timeout: mothershipd: {e}");
+                let Err(e) = mship_core::client::call(Op::ScreenSet { on: false }) else { return };
+                log::warn!("the screen timeout: mothershipd: {e}");
+                // without it mship-screen does it
+                let dark = |mut c: Client| c.power(&mship_core::device::panel_output(), false);
+                if let Err(e) = Client::connect().map_err(|e| e.to_string()).and_then(dark) {
+                    log::warn!("the screen timeout: {e}");
                 }
             });
         }

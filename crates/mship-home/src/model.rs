@@ -338,7 +338,8 @@ impl Feed {
             updates: store.updates.len(),
             store: self.store.clone(),
             shop: self.shop.clone(),
-            seen: !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
+            // (without mothershipd what it said last is old; whether anything is drawn is the lease's and the panel's business)
+            seen: !self.connected || !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
             host: self.host.clone(),
             power: self.power.clone(),
             handles: self.handles.clone(),
@@ -481,10 +482,15 @@ mod tests {
     #[test]
     fn seen_unless_a_vm_has_the_display_or_the_screen_is_off() {
         let mut f = Feed::default();
+        f.connected(true);
         assert!(f.model().seen);
         f.topic(Topic::Vms, json!({"vms": [vm("a", true, None, None)]}));
         f.topic(Topic::Handover, json!({"holders": {"display": "/var/lib/mothership/vms/a"}, "assoc": {}}));
         assert!(!f.model().seen && f.model().vms[0].shown);
+        f.connected(false);
+        assert!(f.model().seen, "mothershipd died meanwhile: the panel may be the home screen's again");
+        f.connected(true);
+        assert!(!f.model().seen);
         f.topic(Topic::Handover, json!({"holders": {"display": "host"}, "assoc": {}}));
         assert!(f.model().seen);
     }
