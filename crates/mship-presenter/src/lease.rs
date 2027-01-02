@@ -12,11 +12,13 @@ pub struct Lease {
     pub screen: Borrower,
     /// the connection the loop listens to
     heard: Option<u32>,
+    /// it came dark, so we switched the VM's screen off; not for longer than that lease (mothershipd's SIGUSR1 stays its own)
+    dark: bool,
 }
 
 impl Lease {
     pub fn new(vm: &str) -> Lease {
-        Lease { screen: Borrower::new(vm), heard: None }
+        Lease { screen: Borrower::new(vm), heard: None, dark: false }
     }
 }
 
@@ -25,15 +27,18 @@ pub fn follow(st: &mut State) {
     for e in st.lease.screen.events() {
         match e {
             Event::Lease { fd, on } => {
-                if !on {
-                    // the power key came before us: nothing is lit until it is pressed again
-                    st.host_off(true);
+                // the power key came before us: nothing is lit until it is pressed again, or the VM's turn comes anew
+                if std::mem::replace(&mut st.lease.dark, !on) || !on {
+                    st.host_off(!on);
                 }
                 st.lease_granted(fd);
             }
             Event::Gone => st.lease_finished(),
             Event::Shot => st.lease.screen.picture(Err("a VM's screen is the VM's".into())),
-            Event::Power(on) => st.host_off(!on),
+            Event::Power(on) => {
+                st.lease.dark = !on;
+                st.host_off(!on);
+            }
             // a VM's panel is switched by its own power key and its guest
             Event::Kept { .. } => {}
         }
