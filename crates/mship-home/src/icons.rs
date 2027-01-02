@@ -499,6 +499,9 @@ mod tests {
     #[test]
     fn the_child_holds_nothing_of_ours_and_has_little_memory() {
         let (ours, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        // above 3, which is the pipe in the child
+        // SAFETY: a copy of a valid fd, closed by its owner
+        let ours = unsafe { std::os::fd::OwnedFd::from_raw_fd(libc::fcntl(ours.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10)) };
         let fd = ours.as_raw_fd();
         // SAFETY: only asks whether the fd is open
         let held = isolated(LIMIT, || Some(vec![(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0) as u8]));

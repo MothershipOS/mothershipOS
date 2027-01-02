@@ -322,7 +322,16 @@ mod tests {
         b.seen(false);
         let open = b.request(Op::StoreList);
         drop(c);
-        assert_eq!(b.poll(10.0), [Incoming::Answer(open, Err("mothershipd restarted".into())), Incoming::Lost]);
+        // another test's child may hold a copy of the socket for a moment
+        let mut lost = vec![];
+        for _ in 0..200 {
+            lost = b.poll(10.0);
+            if !lost.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(lost, [Incoming::Answer(open, Err("mothershipd restarted".into())), Incoming::Lost]);
         assert!(b.fd().is_none());
         assert_eq!(b.due(), Some(12.0));
 
