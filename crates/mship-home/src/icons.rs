@@ -34,15 +34,25 @@ macro_rules! svgs {
 }
 
 static SYMBOL_DATA: &[(&str, &[u8])] = &svgs!(
-    "symbols", "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware",
+    "symbols",
+    "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware",
     "repair", "remove", "update", "power", "restart", "terminal", "warning", "memory", "wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4",
-    "bolt", "dot",
+    "bolt", "bluetooth", "server", "battery", "display", "brightness", "globe", "clock", "performance", "check-up", "info", "lock", "eye",
+    "eye-off", "key", "copy", "paste", "refresh", "download", "pin", "camera", "speaker", "earpiece", "headset", "mic", "cellular", "nfc",
+    "usb", "internet", "buttons", "monitor", "touch", "fingerprint", "temperature", "cpu", "gpu", "video", "disk", "network", "phone",
+    "computer", "keyboard", "hidden", "calendar", "charger", "fan-cool", "balanced", "fast", "undo", "chevron-down", "chevron-up", "minus",
+    "scan", "link", "unlink", "user", "dot",
 );
 
 /// Every name [`symbol`] knows ("dot" is what an unknown one gets).
 pub const SYMBOLS: &[&str] = &[
-    "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware", "repair",
-    "remove", "update", "power", "restart", "terminal", "warning", "memory", "wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4", "bolt",
+    "settings", "plus", "edit", "play", "show", "wake", "sleep", "stop", "check", "close", "back", "go", "store", "search", "hardware",
+    "repair", "remove", "update", "power", "restart", "terminal", "warning", "memory", "wifi-0", "wifi-1", "wifi-2", "wifi-3", "wifi-4",
+    "bolt", "bluetooth", "server", "battery", "display", "brightness", "globe", "clock", "performance", "check-up", "info", "lock", "eye",
+    "eye-off", "key", "copy", "paste", "refresh", "download", "pin", "camera", "speaker", "earpiece", "headset", "mic", "cellular", "nfc",
+    "usb", "internet", "buttons", "monitor", "touch", "fingerprint", "temperature", "cpu", "gpu", "video", "disk", "network", "phone",
+    "computer", "keyboard", "hidden", "calendar", "charger", "fan-cool", "balanced", "fast", "undo", "chevron-down", "chevron-up", "minus",
+    "scan", "link", "unlink", "user",
 ];
 
 static SYMBOL_IMAGES: LazyLock<HashMap<&'static str, Image>> =
@@ -500,7 +510,7 @@ mod tests {
     #[test]
     #[ignore]
     fn sheet() {
-        let mut out = tiny_skia::Pixmap::new(1680, 960).unwrap();
+        let mut out = tiny_skia::Pixmap::new(1680, 590 + SYMBOL_DATA.len().div_ceil(11) as u32 * 130).unwrap();
         out.fill(tiny_skia::Color::from_rgba8(14, 20, 24, 255));
         let mut put = |data: &[u8], x: u32, y: u32, px: u32, grey: bool| {
             let t = usvg::Tree::from_data(data, &Default::default(), &Default::default()).unwrap();
@@ -525,7 +535,8 @@ mod tests {
         for (i, (_, d)) in SYMBOL_DATA.iter().enumerate() {
             let (col, row) = (i as u32 % 11, i as u32 / 11);
             put(d, 30 + col * 150, 590 + row * 130, 96, false);
-            put(d, 30 + col * 150 + 104, 590 + row * 130 + 36, 24, false);
+            put(d, 30 + col * 150 + 96, 590 + row * 130 + 8, 48, false);
+            put(d, 30 + col * 150 + 108, 590 + row * 130 + 68, 24, false);
         }
         out.save_png(std::env::var("SHEET").expect("SHEET=<file.png>")).unwrap();
     }
