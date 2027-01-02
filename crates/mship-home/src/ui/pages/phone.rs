@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ui::cards::{GAP, Moves, Row, Tail, Tile, card, para, rows, slider, tile};
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button};
 use crate::ui::page::Page;
+use crate::ui::pages::wifi::Wifi;
 use crate::ui::place::Place;
 use crate::ui::shots::{Do, Shot};
 
@@ -17,6 +18,8 @@ const ASK_S: f64 = 8.0;
 const SEND_S: f64 = 0.1;
 
 const RADIO: Act = Act::Page("radio");
+/// agreed to, on the question
+const RADIO_OFF: Act = Act::Page("radio-off");
 const BT: Act = Act::Page("bt");
 const LIGHT: Act = Act::Page("light");
 
@@ -289,15 +292,18 @@ impl Page for Phone {
         ]);
         at.y += rows(cx, out, at, "", &[row("store", "VM store", &store, &b[0]), row("check-up", "Self check", "", &b[1]), row("info", "About", "", &b[2])]);
         button(cx, out, rect(at.x, at.y, w, 52.0), "terminal", "Terminal", Tone::Plain, Act::Go(Place::Terminal));
-        button(cx, out, rect(at.x + w + APART, at.y, w, 52.0), "power", "Power", Tone::Plain, Act::PowerMenu);
+        button(cx, out, rect(at.x + w + APART, at.y, w, 52.0), "power", "Power", Tone::Plain, Act::Status);
         at.y + 52.0 - top
     }
 
     fn act(&mut self, cx: &Cx, a: &Act, fx: &mut Fx) {
         match a {
-            a if *a == RADIO && self.radio.is_none() => {
+            a if (*a == RADIO || *a == RADIO_OFF) && self.radio.is_none() => {
                 let Some(h) = &cx.model.host else { return };
-                let on = !h.wifi.radio;
+                let on = *a == RADIO && !h.wifi.radio;
+                if *a == RADIO && !on && let Some(q) = Wifi::off_question(cx, &h.wifi) {
+                    return fx.sheet(q);
+                }
                 (self.radio, self.radio_why) = (Some(on), None);
                 fx.ask(Op::WifiRadio { on }, "radio");
             }
@@ -418,6 +424,8 @@ mod tests {
         r.go(Place::Phone);
         r.pass(8.0);
         r.tap(RADIO);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
         r.pass(0.1);
         assert!(r.sent().contains(&Op::WifiRadio { on: false }) && r.says("turning off"), "{:?}", r.texts());
         // a second tap meanwhile is none
@@ -437,6 +445,8 @@ mod tests {
         r.pass(2.0);
         let was = r.texts();
         r.tap(RADIO);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
         r.pass(4.0);
         let now = r.texts();
         assert!(r.sent().contains(&Op::WifiRadio { on: false }) && !r.says("turning"), "{now:?}");

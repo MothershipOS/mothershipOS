@@ -118,6 +118,7 @@ impl Add {
             y += self.bar(cx, out, &i.id, i.progress, rect(x, y, w, 8.0));
         }
         if i.failed {
+            out.sure(&Act::Of("install", i.id.clone()));
             button(cx, out, rect(at.right() - 12.0 - 84.0, at.y + 12.0, 84.0, 44.0), "", "Retry", Tone::Main, Act::Of("install", i.id.clone()));
         }
         (y + 14.0 - at.y).max(if i.failed { 68.0 } else { 56.0 })

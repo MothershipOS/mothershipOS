@@ -352,6 +352,18 @@ impl Wifi {
         Self::connected(s).is_some() && cx.model.host.as_ref().is_none_or(|h| h.ssh.enabled && h.ssh.listen == "all")
     }
 
+    /// Asked before Wi-Fi goes off, wherever it is switched, if that cuts the phone's own way in.
+    pub fn off_question(cx: &Cx, s: &WifiStatus) -> Option<Question> {
+        Self::way_in(cx, s).then(|| Question {
+            symbol: "wifi-4",
+            title: "Switch Wi-Fi off?".into(),
+            text: CUTS.into(),
+            verb: "Switch off",
+            tone: Tone::Main,
+            act: RADIO_OFF,
+        })
+    }
+
     fn switch(&mut self, on: bool, fx: &mut Fx) {
         if self.radio.is_none() {
             (self.radio, self.radio_why) = (Some(on), None);
@@ -678,18 +690,9 @@ impl Page for Wifi {
             self.scan(fx);
         } else if *a == RADIO && self.radio.is_none() {
             let Some(s) = self.state(cx) else { return };
-            let (on, way_in) = (!s.radio, Self::way_in(cx, s));
-            if !on && way_in {
-                fx.sheet(Question {
-                    symbol: "wifi-4",
-                    title: "Switch Wi-Fi off?".into(),
-                    text: CUTS.into(),
-                    verb: "Switch off",
-                    tone: Tone::Main,
-                    act: RADIO_OFF,
-                });
-            } else {
-                self.switch(on, fx);
+            match Self::off_question(cx, s).filter(|_| s.radio) {
+                Some(q) => fx.sheet(q),
+                None => self.switch(!s.radio, fx),
             }
         } else if *a == RADIO_OFF {
             self.switch(false, fx);

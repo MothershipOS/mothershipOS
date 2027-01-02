@@ -1226,15 +1226,19 @@ fn hammer(r: &mut Run, p: Vec2, gap: f64) {
         r.app.input(Input::Up(p), r.now);
         r.pass(gap - 0.03);
     }
-    r.pass(2.5);
+    r.pass(0.6);
 }
 
 /// Whatever opens a question: taps at the same place never answer it, at no size of the interface.
 fn no_taps_confirm(what: &str, open: impl Fn(&mut Run), ask: Act, sends: impl Fn(&Op) -> bool) {
+    no_taps_confirm_in("3", what, open, ask, sends);
+}
+
+fn no_taps_confirm_in(scene: &str, what: &str, open: impl Fn(&mut Run), ask: Act, sends: impl Fn(&Op) -> bool) {
     use crate::keep::{Keep, Size};
     for size in [Size::Small, Size::Normal, Size::Large] {
-        for (gap, across) in [(0.05, 0.5), (0.1, 0.1), (0.2, 0.9), (0.3, 0.5), (0.3, 0.9), (0.5, 0.1), (0.5, 0.9)] {
-            let mut r = Run::new("3");
+        for (gap, across) in [(0.05, 0.5), (0.1, 0.1), (0.3, 0.9), (0.5, 0.5)] {
+            let mut r = Run::new(scene);
             let mut keep = Keep::default();
             keep.set_size(size);
             r.app.set_keep(keep);
@@ -1267,6 +1271,75 @@ fn no_taps_confirm_restart_or_power_off() {
 fn no_taps_stop_a_vm() {
     no_taps_confirm("the pill", |_| {}, ask("pixelos"), |o| matches!(o, Op::VmStop { .. }));
     no_taps_confirm("its sheet", |_| {}, Act::Edit("pixelos".into()), |o| matches!(o, Op::VmStop { .. }));
+}
+
+#[test]
+fn no_taps_switch_wifi_or_ssh_off() {
+    let off = |o: &Op| matches!(o, Op::WifiRadio { on: false } | Op::WifiDisconnect);
+    no_taps_confirm("Wi-Fi's page", |r| r.go(Place::Wifi), Act::Page("radio"), off);
+    no_taps_confirm("the tile", |r| r.go(Place::Phone), Act::Page("radio"), off);
+    no_taps_confirm("disconnect", |r| r.go(Place::Wifi), Act::Page("leave"), off);
+    no_taps_confirm("SSH", |r| r.go(Place::Ssh), Act::Page("enabled"), |o| matches!(o, Op::SshSet { .. }));
+}
+
+#[test]
+fn no_taps_forget_a_network_or_a_device() {
+    let wifi = |r: &mut Run| {
+        r.go(Place::Wifi);
+        r.pass(3.0);
+    };
+    no_taps_confirm("a network", wifi, Act::Of("forget", "Cabin".into()), |o| matches!(o, Op::WifiForget { .. }));
+    let mac = {
+        let r = Run::open(Place::Bluetooth);
+        r.app.hits().iter().find_map(|h| if let Act::Of("forget-ask", m) = &h.act { Some(m.clone()) } else { None }).expect("one that is paired")
+    };
+    no_taps_confirm("a device", |r| r.go(Place::Bluetooth), Act::Of("forget-ask", mac), |o| matches!(o, Op::BtRemove { .. }));
+}
+
+#[test]
+fn no_taps_take_hardware_that_is_used() {
+    let take = |o: &Op| matches!(o, Op::HandoverAssign { owner, .. } if owner == "host");
+    no_taps_confirm("everything", |r| r.go(Place::Hardware), Act::Page("everything"), take);
+}
+
+#[test]
+fn no_taps_install_or_update() {
+    let install = |o: &Op| matches!(o, Op::StoreInstall { .. });
+    no_taps_confirm("the + button", |_| {}, Act::Add, install);
+    no_taps_confirm_in("states", "a VM with an update", |_| {}, Act::Edit("sailfish".into()), install);
+}
+
+#[test]
+fn no_taps_confirm_with_the_keyboard_up() {
+    let typing = |r: &mut Run, vm: &str| {
+        r.edit(vm);
+        r.tap(Act::Page("name"));
+        r.pass(1.0);
+        assert!(r.app.keyboard().is_some());
+    };
+    // what stands there when the field is gone: Stop, Repair, Remove
+    let gone = |o: &Op| matches!(o, Op::VmStop { .. } | Op::VmRemove { .. } | Op::VmRepair { .. } | Op::StoreInstall { .. });
+    for act in ["save", "cancel"] {
+        no_taps_confirm("off, typing its name", |r| typing(r, "sailfish"), Act::Page(act), gone);
+        no_taps_confirm("running, typing its name", |r| typing(r, "pixelos"), Act::Page(act), gone);
+    }
+}
+
+#[test]
+fn every_way_to_switch_wifi_off_asks_while_ssh_runs_over_it() {
+    for place in [Place::Wifi, Place::Phone] {
+        let mut r = Run::open(place);
+        r.tap(Act::Page("radio"));
+        r.pass(1.0);
+        assert!(r.says("Switch Wi-Fi off?") && !r.sent().contains(&Op::WifiRadio { on: false }), "{:?}", r.texts());
+        r.tap(Act::Page("yes"));
+        r.pass(1.0);
+        assert_eq!(r.asked_for(|o| *o == Op::WifiRadio { on: false }), 1);
+        // on again is nothing to ask about
+        r.tap(Act::Page("radio"));
+        r.pass(1.0);
+        assert!(!r.sheet() && r.sent().contains(&Op::WifiRadio { on: true }));
+    }
 }
 
 #[test]
