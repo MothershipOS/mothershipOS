@@ -2,7 +2,6 @@
 //!
 //! - `shot --scene home-3 --size 1080x2160 [--inset 60] --out x.png`; `--scene all --out folder`: every scene
 //!   It measures the texts' contrast too, and fails when one is hard to read.
-//!   `--text small|large`: any of them at another size of text and buttons
 //! - `shot --record tour --fps 60 --size .. --out folder`: numbered PNGs; `--out -`: raw RGBA for
 //!   `ffmpeg -f rawvideo -pix_fmt rgba -s 1080x2160 -r 60 -i - tour.mp4`
 //!
@@ -196,13 +195,12 @@ struct Args {
     record: Option<String>,
     px: (u32, u32),
     inset: u32,
-    text: Size,
     fps: u32,
     out: String,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { scene: None, record: None, px: (1080, 2160), inset: 0, text: Size::Normal, fps: 60, out: "shot.png".into() };
+    let mut a = Args { scene: None, record: None, px: (1080, 2160), inset: 0, fps: 60, out: "shot.png".into() };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let v = it.next().ok_or(format!("{k}: a value is missing"))?;
@@ -215,7 +213,6 @@ fn args() -> Result<Args, String> {
                 a.px = (n(w)?, n(h)?);
             }
             "--inset" => a.inset = n(&v)?,
-            "--text" => a.text = Size::named(&v).ok_or(format!("--text {v}: small, normal or large"))?,
             "--fps" => a.fps = n(&v)?.max(1),
             "--out" => a.out = v,
             _ => return Err(format!("{k}: unknown")),

@@ -45,7 +45,7 @@ use crate::model::{Feed, Model, State, blocked, way_back};
 use crate::term;
 use home::Home;
 pub use keyboard::Kind;
-use keyboard::{Keyboard, Lang};
+use keyboard::Keyboard;
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
 use page::{Full, Page};
@@ -252,7 +252,6 @@ macro_rules! cx {
 impl App {
     pub fn new(daemon: Box<dyn Daemon>, theme: Theme) -> App {
         let metrics = Metrics::new(Screen { px: (1080, 2160), top_inset_px: 0 }, &theme);
-        let keyboard = Keyboard::new();
         App {
             daemon,
             theme,
@@ -267,7 +266,7 @@ impl App {
             sheet: None,
             serial: 0,
             topics: vec![],
-            keyboard,
+            keyboard: Keyboard::new(),
             fresh: false,
             secret: false,
             below: None,
@@ -784,11 +783,6 @@ impl App {
         if fx.clock {
             self.request(Op::RegionStatus, Ask::Region);
         }
-        if let Some(size) = fx.size {
-            self.keep.set_size(size);
-            self.model.size = size;
-            self.resize();
-        }
         if let Some(r) = fx.sample.and_then(|want| self.daemon.sample(want)) {
             let r = serde_json::to_value(r).map_err(|e| e.to_string());
             self.answer(Ask::Page(serial, "sample"), r, now);
@@ -957,7 +951,6 @@ impl App {
         if std::mem::take(&mut self.dirty) {
             let seen = self.model.seen;
             self.model = self.feed.model();
-            self.model.size = self.keep.size();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;
