@@ -438,7 +438,7 @@ impl Sim {
 mod tests {
     use super::*;
     use crate::daemon::{Daemon, Incoming};
-    use crate::sim::tests::{ask, of};
+    use crate::sim::answers::{ask, of};
 
     fn battery(s: &mut Sim, now: f64) -> BatteryStatus {
         of(ask(s, now, Op::BatteryStatus).unwrap())
