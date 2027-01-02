@@ -53,7 +53,7 @@ enum Cmd {
     Guard,
     /// per-VM CPU, memory and GPU use
     Resources,
-    /// print events as they happen (all topics if none given)
+    /// print events as they happen (all topics if none given; `meter` only when named)
     Watch { topics: Vec<String> },
     /// any API request: `mship call wifi.connect '{"ssid": "x", "password": "y"}'`
     Call { op: String, args: Option<String> },
@@ -118,6 +118,14 @@ fn topic(s: &str) -> Result<Topic, String> {
     serde_json::from_value(Value::String(s.into())).map_err(|_| format!("unknown topic {s}"))
 }
 
+/// What `watch` subscribes to. Not `meter` unasked: mothershipd counts for it up to 30 times a second.
+fn watched(topics: &[String]) -> Result<Vec<Topic>, String> {
+    if topics.is_empty() {
+        return Ok(TOPICS.iter().filter(|t| **t != Topic::Meter).cloned().collect());
+    }
+    topics.iter().map(|t| topic(t)).collect()
+}
+
 /// From the home screen itself, through mship-screen. For nobody else to read.
 fn screenshot(file: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -135,7 +143,7 @@ fn run(cmd: Cmd) -> Result<Value, String> {
     let op = match cmd {
         Cmd::Screenshot { file } => return screenshot(&file).map(|_| Value::Null),
         Cmd::Watch { topics } => {
-            let topics = if topics.is_empty() { Ok(TOPICS.to_vec()) } else { topics.iter().map(|t| topic(t)).collect() }?;
+            let topics = watched(&topics)?;
             let err = |e: ClientError| e.to_string();
             let mut c = Client::connect().map_err(err)?;
             c.subscribe(&topics).map_err(err)?;
@@ -294,5 +302,19 @@ fn main() -> ExitCode {
             eprintln!("mship: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_counts_the_meter_only_when_it_is_named() {
+        let all = watched(&[]).unwrap();
+        assert!(!all.contains(&Topic::Meter));
+        assert_eq!(all.len(), TOPICS.len() - 1);
+        assert_eq!(watched(&["meter".into(), "vms".into()]).unwrap(), [Topic::Meter, Topic::Vms]);
+        assert!(watched(&["nothing".into()]).is_err());
     }
 }
