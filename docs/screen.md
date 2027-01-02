@@ -73,6 +73,9 @@ render node, with llvmpipe (`MSHIP_SOFTWARE_GL=1`).
 ## Needs work
 - Not finished on a phone yet. Only a phone can answer: the DPU's planes and layouts, the order of the DSI panel's commands at off and on, 60 and
   90 Hz, the touch firmware after a switch-off, suspend, a USB-C display.
+- The power key to a picture: about 0.7 s on polaris, 0.65 s of it the panel's own start.
+- A VM whose own display was off: the panel goes off and on once (0.7 s) when it is shown.
+- A VM whose presenter died can't be shown until the VM is restarted.
 - A USB mouse has no pointer on the home screen. A USB keyboard works; its layout is `XKB_DEFAULT_LAYOUT` in `session.env` (US without).
 - VMs are always fullscreen; `display_mode: "window"` is ignored.
 - Overlay planes aren't lent. No VM used one.
