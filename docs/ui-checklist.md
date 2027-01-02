@@ -9,38 +9,38 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Home (the shell's first page)
 
-- [ ] Large clock | `region.status` `clock24`: true `%H:%M`, false `%-I:%M %p` | main.rs:360 | redrawn at each new minute and at least every 10 s (main.rs:332); not while unseen. BUG: `clock24` is read once at start and on the Region page
-- [ ] Date, then battery `87%`, with ` ⚡` while charging | topic `host` `battery.present/capacity/status="Charging"` | main.rs:362,374 | `%A %-d %B`; no battery: date alone
-- [ ] "Phone" row with one line of state, opens the Phone page | topic `host` | main.rs:218,397 | parts joined ` · `: battery %, Wi-Fi, CPU mode; `…` until known
-- [ ] Wi-Fi in that line: `Wi-Fi lent to <name>` / SSID / `Wi-Fi <state>` / `Wi-Fi off` | `host.wifi.owner!="host"`, `.owner_name`, `.state="connected"`, `.ssid`, `.radio` | main.rs:382 | connected without SSID: `Wi-Fi`
-- [ ] CPU mode in that line: Cool / Balanced / Performance / Custom, plus ` (throttling)` | `host.cpu.profile`, `.throttled` | main.rs:390 | no profile: Custom
-- [ ] Every VM's folder is listed with its name, broken ones too | topic `vms` | main.rs:413 | order: running first, then those with vm.json, then by id
-- [ ] VM icon: phone or computer | `VmInfo.manifest` | main.rs:430 | BUG: the VM's page decides by other rules (vm.json `kind="android"` or id `pixelos`, vm.rs:302)
-- [ ] VM state `starting…` / `stopping…` / `repairing…` / `removing…` | `VmInfo.busy` + `…` | main.rs:420 | wins over every other state
-- [ ] VM state `asleep · a key or the mouse wakes it` | topic `power` `participants[vm].state="suspended"` and running | main.rs:418,422 |
-- [ ] VM state `running · has the screen` / `running` / `stopped` | topic `handover` `holders.display` = `/var/lib/mothership/vms/<id>` | main.rs:424 |
-- [ ] ` · something stopped working: tap for more` on a running VM | `handover.states[group]` with `trouble` and `vm` = it | main.rs:429 |
-- [ ] Tap a VM: its page (broken ones too, to remove them) | - | main.rs:431 |
-- [ ] Start a stopped VM from the list | `vm.start vm=<id>` | main.rs:454,460 | toast `Starting <name>…`; hidden while busy; VMs run side by side
-- [ ] Show a running VM from the list | `vm.show vm=<id>`, answer `message?` | main.rs:451,465 | a message becomes a toast
-- [ ] Stop a running or sleeping VM from the list | `vm.stop vm=<id>` | main.rs:449,452,474 | toast `Stopping <name>…`, no question asked. BUG: Show and Stop stay while the VM is `stopping`
-- [ ] Wake a sleeping VM from the list | `vm.wake vm=<id> reason="user"` | main.rs:448,479 | toast `Waking <name>…`
-- [ ] Hint: tap a VM for its page; `Holding the <key> for N s returns here.` | - (`mship_core::device::home_key_name`, `home_hold_s`) | main.rs:228 | key: `assist key` N=3, or `volume up and down keys` N=1, or `key <n>`; no sentence without a key
-- [ ] Without mothershipd: `mothershipd is not running` / `VMs cannot be started or shown` | - | main.rs:409 | only when no `vms` was ever received and not connected
-- [ ] Field `Find VMs to install`: Enter opens the store searched for it, field cleared | - | main.rs:230 | not focused when the page appears (keyboard would cover it)
-- [ ] "VM store" row: `find, install and update VMs` / `1 update available` / `N updates available` | `store.status` `updates.len()` | main.rs:241,347; store.rs:31 | asked every 60 s and on becoming seen; errors silent
-- [ ] Power key held: dialog "Power" with Cancel, Restart, Power off | topic `keys` `power_menu` (a counter; a rise opens it) | main.rs:291,590 | body `These VMs are shut down first: a, b.` or empty; one at a time; only the whole shell, not `--page`
+- [x] Large clock | `region.status` `clock24`: true `%H:%M`, false `%-I:%M %p` | main.rs:360 | redrawn at each new minute and at least every 10 s (main.rs:332); not while unseen. BUG: `clock24` is read once at start and on the Region page; new: ui/home.rs status line: small, top right of every screen, not large; 12 h without AM/PM; `region.status` asked on connecting, on becoming seen and after a change
+- [ ] Date, then battery `87%`, with ` ⚡` while charging | topic `host` `battery.present/capacity/status="Charging"` | main.rs:362,374 | `%A %-d %B`; no battery: date alone; missing: the date is nowhere (battery and bolt are in the status line, ui/home.rs)
+- [x] "Phone" row with one line of state, opens the Phone page | topic `host` | main.rs:218,397 | parts joined ` · `: battery %, Wi-Fi, CPU mode; `…` until known; new: ui/home.rs: the status line and the settings button instead of a row; the line under the title says how many VMs run
+- [x] Wi-Fi in that line: `Wi-Fi lent to <name>` / SSID / `Wi-Fi <state>` / `Wi-Fi off` | `host.wifi.owner!="host"`, `.owner_name`, `.state="connected"`, `.ssid`, `.radio` | main.rs:382 | connected without SSID: `Wi-Fi`; new: ui/pages/phone.rs Wi-Fi tile (`<name> has it`, SSID, `not connected`, `off`); bars in the status line (ui/home.rs)
+- [x] CPU mode in that line: Cool / Balanced / Performance / Custom, plus ` (throttling)` | `host.cpu.profile`, `.throttled` | main.rs:390 | no profile: Custom; new: ui/pages/phone.rs Performance tile: `Fast` for performance, `slowed down` when throttling
+- [x] Every VM's folder is listed with its name, broken ones too | topic `vms` | main.rs:413 | order: running first, then those with vm.json, then by id; new: ui/home.rs, model.rs; on purpose ordered by folder, broken ones last, so that a pill stays where it is
+- [x] VM icon: phone or computer | `VmInfo.manifest` | main.rs:430 | BUG: the VM's page decides by other rules (vm.json `kind="android"` or id `pixelos`, vm.rs:302); new: icons.rs: the VM's own picture (user's, store's, folder's), else a drawn one; the same on its page
+- [x] VM state `starting…` / `stopping…` / `repairing…` / `removing…` | `VmInfo.busy` + `…` | main.rs:420 | wins over every other state; new: ui/pill.rs
+- [x] VM state `asleep · a key or the mouse wakes it` | topic `power` `participants[vm].state="suspended"` and running | main.rs:418,422 | new: ui/pill.rs: `asleep` with a moon; what wakes it isn't said
+- [x] VM state `running · has the screen` / `running` / `stopped` | topic `handover` `holders.display` = `/var/lib/mothership/vms/<id>` | main.rs:424 | new: ui/pill.rs: `on the screen` / `running` / `off`
+- [x] ` · something stopped working: tap for more` on a running VM | `handover.states[group]` with `trouble` and `vm` = it | main.rs:429 | new: ui/pill.rs: `<label> trouble`; why is on its page
+- [x] Tap a VM: its page (broken ones too, to remove them) | - | main.rs:431 | new: ui/pill.rs: the pill or its edit drop opens its sheet (ui/vmpage.rs)
+- [x] Start a stopped VM from the list | `vm.start vm=<id>` | main.rs:454,460 | toast `Starting <name>…`; hidden while busy; VMs run side by side; new: ui/pill.rs play drop; no toast, the pill says `starting…`
+- [x] Show a running VM from the list | `vm.show vm=<id>`, answer `message?` | main.rs:451,465 | a message becomes a toast; new: ui/pill.rs show drop, ui/mod.rs
+- [x] Stop a running or sleeping VM from the list | `vm.stop vm=<id>` | main.rs:449,452,474 | toast `Stopping <name>…`, no question asked. BUG: Show and Stop stay while the VM is `stopping`; new: ui/pill.rs stop drop; on purpose asks `Stop?` first; no toast, the pill says `stopping…`
+- [ ] Wake a sleeping VM from the list | `vm.wake vm=<id> reason="user"` | main.rs:448,479 | toast `Waking <name>…`; missing: a sleeping pill has show and stop, no wake (its sheet has Wake)
+- [x] Hint: tap a VM for its page; `Holding the <key> for N s returns here.` | - (`mship_core::device::home_key_name`, `home_hold_s`) | main.rs:228 | key: `assist key` N=3, or `volume up and down keys` N=1, or `key <n>`; no sentence without a key; new: ui/mod.rs says how to come back at the first Show, ui/vmpage.rs on a running VM's sheet; no hint about tapping, the pill has an edit drop
+- [x] Without mothershipd: `mothershipd is not running` / `VMs cannot be started or shown` | - | main.rs:409 | only when no `vms` was ever received and not connected; new: ui/home.rs: `mothershipd isn't running`
+- [x] Field `Find VMs to install`: Enter opens the store searched for it, field cleared | - | main.rs:230 | not focused when the page appears (keyboard would cover it); new: ui/add.rs: `search the store` in the + sheet
+- [x] "VM store" row: `find, install and update VMs` / `1 update available` / `N updates available` | `store.status` `updates.len()` | main.rs:241,347; store.rs:31 | asked every 60 s and on becoming seen; errors silent; new: ui/add.rs `VM store` row; the count also under the title and on the Phone page; asked on connecting, each minute and on opening +
+- [x] Power key held: dialog "Power" with Cancel, Restart, Power off | topic `keys` `power_menu` (a counter; a rise opens it) | main.rs:291,590 | body `These VMs are shut down first: a, b.` or empty; one at a time; only the whole shell, not `--page`; new: ui/power.rs, the Phone sheet; no Cancel button: a tap beside it, a pull down or Back
 
 ## Phone page
 
-- [ ] "Performance": `CPU, memory, GPU, power, temperatures; CPU mode` | - | settings.rs:38 |
-- [ ] Connections: "Wi-Fi" `networks`, "Bluetooth" `devices, pairing`, "SSH" `remote login` | - | settings.rs:40 |
-- [ ] Device: "Battery" `charging, charge limit`, "Display" `brightness, scale, screen & sleep`, "Region & time" `country (Wi-Fi rules), time zone, clock` | - | settings.rs:46 | shown also without that hardware
-- [ ] "Self check": `is everything there to install and run VMs` | - | settings.rs:52 |
-- [ ] "Hardware" overview (own section below) | topics `handover`, `handles`, `vms` | settings.rs:54,75 |
-- [ ] "Terminal": `host shell` | - | settings.rs:56 |
-- [ ] "About": `system information` | - | settings.rs:59 |
-- [ ] "Power" row `running VMs are shut down first` with Restart and Power off (own section below) | - | settings.rs:61 |
+- [x] "Performance": `CPU, memory, GPU, power, temperatures; CPU mode` | - | settings.rs:38 | new: ui/pages/phone.rs, a tile with mode and temperature
+- [x] Connections: "Wi-Fi" `networks`, "Bluetooth" `devices, pairing`, "SSH" `remote login` | - | settings.rs:40 | new: ui/pages/phone.rs: Wi-Fi and Bluetooth tiles, SSH row
+- [x] Device: "Battery" `charging, charge limit`, "Display" `brightness, scale, screen & sleep`, "Region & time" `country (Wi-Fi rules), time zone, clock` | - | settings.rs:46 | shown also without that hardware; new: ui/pages/phone.rs: Battery tile, Display and Region & time rows; without a battery no tile
+- [x] "Self check": `is everything there to install and run VMs` | - | settings.rs:52 | new: ui/pages/phone.rs
+- [x] "Hardware" overview (own section below) | topics `handover`, `handles`, `vms` | settings.rs:54,75 | new: ui/pages/phone.rs
+- [x] "Terminal": `host shell` | - | settings.rs:56 | new: ui/pages/phone.rs
+- [x] "About": `system information` | - | settings.rs:59 | new: ui/pages/phone.rs
+- [x] "Power" row `running VMs are shut down first` with Restart and Power off (own section below) | - | settings.rs:61 | new: ui/pages/phone.rs: a Power button that opens the Phone sheet (ui/power.rs)
 
 ## Performance
 
@@ -217,10 +217,10 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Power (off and restart)
 
-- [ ] Restart, with a question `Restart the phone?` Cancel / Restart | `system.reboot` | main.rs:265; settings.rs:62 | body `These VMs are shut down first: a, b.` or `No VM is running.`
-- [ ] Power off, with a question `Power off the phone?` | `system.poweroff` | main.rs:265; settings.rs:63 | the confirming button is red
-- [ ] Then a toast `Shutting down the VMs…`, or `Restart` / `Power off` without running VMs | mothershipd stops every VM first | main.rs:284 |
-- [ ] The same from the held power key, without a second question | `keys.power_menu`; `system.reboot` / `system.poweroff` | main.rs:291 | mothershipd switches to workspace 1 first
+- [x] Restart, with a question `Restart the phone?` Cancel / Restart | `system.reboot` | main.rs:265; settings.rs:62 | body `These VMs are shut down first: a, b.` or `No VM is running.`; new: ui/power.rs; on purpose the Phone sheet is the question (it names who is shut down first), one tap on it restarts
+- [x] Power off, with a question `Power off the phone?` | `system.poweroff` | main.rs:265; settings.rs:63 | the confirming button is red; new: ui/power.rs: red button on the same sheet, no second question
+- [x] Then a toast `Shutting down the VMs…`, or `Restart` / `Power off` without running VMs | mothershipd stops every VM first | main.rs:284 | new: ui/power.rs: `Shutting down the VMs…`, else `Restarting…` / `Powering off…`
+- [x] The same from the held power key, without a second question | `keys.power_menu`; `system.reboot` / `system.poweroff` | main.rs:291 | mothershipd switches to workspace 1 first; new: ui/power.rs, model.rs (`keys.power_menu`); no workspaces any more, the sheet lies over whatever is open
 
 ## Store
 
@@ -248,31 +248,31 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## A VM's page
 
-- [ ] Title: the VM's shown name | - (vm.json `name`, user's name over it) | vm.rs:333 | BUG: not updated on a rename
-- [ ] State `Running` / `Asleep` / `Stopped` / the busy word | `vms`, `power` | vm.rs:348 | busy words unchanged: `starting, stopping, repairing, removing`
-- [ ] `has the screen` | `handover.holders.display` = its folder, running | vm.rs:356 |
-- [ ] Stopped: Start | `vm.start` | vm.rs:377 | toast `Starting <name>…`; errors `… is already running`, `… can't start: <why>`, `…: network: <why>`, `… is being installed`
-- [ ] Running: Sleep | `vm.sleep vm by_guest=false` | vm.rs:373 | toast `Putting <name> to sleep…`; `not a running crosvm VM`
-- [ ] Running: Show | `vm.show` | vm.rs:374 | message: `<name> is on the external display` / `<name> shows once a monitor is connected`
-- [ ] Running or asleep: Stop | `vm.stop` | vm.rs:371,375 | no question; toast `Stopping <name>…`
-- [ ] Asleep: Wake | `vm.wake reason="user"` | vm.rs:370 | `<id> is not asleep`
-- [ ] No actions while busy | `VmInfo.busy` | vm.rs:368 |
+- [x] Title: the VM's shown name | - (vm.json `name`, user's name over it) | vm.rs:333 | BUG: not updated on a rename; new: ui/vmpage.rs: follows a rename, and can rename
+- [x] State `Running` / `Asleep` / `Stopped` / the busy word | `vms`, `power` | vm.rs:348 | busy words unchanged: `starting, stopping, repairing, removing`; new: ui/vmpage.rs, the pill's words: `off`, `running`, `asleep`, the busy word, `didn't start`
+- [x] `has the screen` | `handover.holders.display` = its folder, running | vm.rs:356 | new: ui/vmpage.rs: `on the screen`
+- [x] Stopped: Start | `vm.start` | vm.rs:377 | toast `Starting <name>…`; errors `… is already running`, `… can't start: <why>`, `…: network: <why>`, `… is being installed`; new: ui/vmpage.rs; no toast; why a start was refused stands on the sheet
+- [x] Running: Sleep | `vm.sleep vm by_guest=false` | vm.rs:373 | toast `Putting <name> to sleep…`; `not a running crosvm VM`; new: ui/vmpage.rs; no toast, the state line follows
+- [x] Running: Show | `vm.show` | vm.rs:374 | message: `<name> is on the external display` / `<name> shows once a monitor is connected`; new: ui/vmpage.rs, ui/mod.rs
+- [x] Running or asleep: Stop | `vm.stop` | vm.rs:371,375 | no question; toast `Stopping <name>…`; new: ui/vmpage.rs; no toast
+- [x] Asleep: Wake | `vm.wake reason="user"` | vm.rs:370 | `<id> is not asleep`; new: ui/vmpage.rs
+- [x] No actions while busy | `VmInfo.busy` | vm.rs:368 | new: ui/vmpage.rs: `One moment…`
 - [ ] "Needs attention" (see Self check) | `check.run` | vm.rs:308 |
-- [ ] "Not working": per hardware group that stopped working, its label and why, red sign, full text | `handover.states` with `trouble` | vm.rs:379 | hidden when none
-- [ ] "Hardware" (next section) | - | vm.rs:313 |
-- [ ] Performance CPU `N % of one core` | `resources.vms[dir=id].ticks` delta / CLK_TCK / dt | vm.rs:417 | every 2 s, and once on opening; `…` until the second answer
-- [ ] Performance Memory `N.N GB` | `vms[].pss_kb` / 1048576 | vm.rs:412 |
-- [ ] Performance GPU `N %` | `vms[].gpu_ns` delta, capped 100 | vm.rs:418 |
-- [ ] ... `not running` for all three | VM absent from `resources.vms` | vm.rs:408 |
-- [ ] Memory limit switch: `limited` / `none: shares the pool (N.N GB)`, ` · applies at the next start` when running | `vm.memory vm mb=<n>` on, `mb=null` off; pool = MemTotal MB - 1536, at least 1024 | vm.rs:191 | shows `config/vms/<id>.json` `memory_mb` (the package's own cap is not shown). BUG: "running" is taken when the page opens
-- [ ] Limit in MB: - / +, or typed | `vm.memory mb=1024..pool`, step 256, page 1024, starts at the limit or the pool | vm.rs:203 | every change is sent
-- [ ] "Repair" `makes its disk and files again what its package says; your data stays` | `vm.repair vm` (answers when done) | vm.rs:226 | toasts `Repairing <name>: this can take minutes…`, `<name> is repaired`; always offered, `… is running: stop it first`
-- [ ] "Update available" with version or `a new version`, Update | `store.status` once on opening: `updates[]`, `available{id}`; `store.install vm=<id>` | vm.rs:426 | hidden otherwise; toast `Updating <name>…`. BUG: no progress, and the button stays
-- [ ] "Remove" `deletes it with all its data · N.N GB come free` | `vm.size vm` → `bytes` | vm.rs:245,261 | without the size until answered
-- [ ] "Remove…" disabled while running or busy (`Stop it first`) | - | vm.rs:354 | the reason is a tooltip, unseen on touch
-- [ ] Question `Remove <name>?` "<name> is deleted for good, with everything in it: its apps, files and accounts. This can't be undone. N.N GB come free." Cancel (default) / Remove | `vm.size` asked again, then `vm.remove vm` | vm.rs:269 | toasts `Removing <name>…`, `<name> is removed`; the page closes if still shown
-- [ ] A broken VM (no vm.json) has a page too and can be removed | `vm.remove` | vm.rs:298 |
-- [ ] Follows changes | topics `vms`, `power`, `handover`, `handles` | vm.rs:393 |
+- [x] "Not working": per hardware group that stopped working, its label and why, red sign, full text | `handover.states` with `trouble` | vm.rs:379 | hidden when none; new: ui/vmpage.rs: amber warning cards
+- [x] "Hardware" (next section) | - | vm.rs:313 | new: ui/vmpage.rs row, ui/pages/hardware.rs
+- [x] Performance CPU `N % of one core` | `resources.vms[dir=id].ticks` delta / CLK_TCK / dt | vm.rs:417 | every 2 s, and once on opening; `…` until the second answer; new: ui/vmpage.rs CPU tile, which says of how much (all cores)
+- [x] Performance Memory `N.N GB` | `vms[].pss_kb` / 1048576 | vm.rs:412 | new: ui/vmpage.rs
+- [x] Performance GPU `N %` | `vms[].gpu_ns` delta, capped 100 | vm.rs:418 | new: ui/vmpage.rs
+- [x] ... `not running` for all three | VM absent from `resources.vms` | vm.rs:408 | new: ui/vmpage.rs: no tiles while it doesn't run, `–` while there is no reading
+- [x] Memory limit switch: `limited` / `none: shares the pool (N.N GB)`, ` · applies at the next start` when running | `vm.memory vm mb=<n>` on, `mb=null` off; pool = MemTotal MB - 1536, at least 1024 | vm.rs:191 | shows `config/vms/<id>.json` `memory_mb` (the package's own cap is not shown). BUG: "running" is taken when the page opens; new: ui/vmpage.rs: on purpose no switch, `no limit` is the step above the largest
+- [x] Limit in MB: - / +, or typed | `vm.memory mb=1024..pool`, step 256, page 1024, starts at the limit or the pool | vm.rs:203 | every change is sent; new: ui/vmpage.rs: - / + in steps of 512 MB from 1024; on purpose nothing is typed
+- [x] "Repair" `makes its disk and files again what its package says; your data stays` | `vm.repair vm` (answers when done) | vm.rs:226 | toasts `Repairing <name>: this can take minutes…`, `<name> is repaired`; always offered, `… is running: stop it first`; new: ui/vmpage.rs: only while it is off, asks first
+- [x] "Update available" with version or `a new version`, Update | `store.status` once on opening: `updates[]`, `available{id}`; `store.install vm=<id>` | vm.rs:426 | hidden otherwise; toast `Updating <name>…`. BUG: no progress, and the button stays; new: ui/vmpage.rs: with progress; only while it is off
+- [x] "Remove" `deletes it with all its data · N.N GB come free` | `vm.size vm` → `bytes` | vm.rs:245,261 | without the size until answered; new: ui/vmpage.rs: the size stands in the question (`Frees N GB`), not on the row
+- [x] "Remove…" disabled while running or busy (`Stop it first`) | - | vm.rs:354 | the reason is a tooltip, unseen on touch; new: ui/vmpage.rs: the row says `stop it first` / `when it is done`
+- [x] Question `Remove <name>?` "<name> is deleted for good, with everything in it: its apps, files and accounts. This can't be undone. N.N GB come free." Cancel (default) / Remove | `vm.size` asked again, then `vm.remove vm` | vm.rs:269 | toasts `Removing <name>…`, `<name> is removed`; the page closes if still shown; new: ui/vmpage.rs: same warning, `Frees N GB`
+- [x] A broken VM (no vm.json) has a page too and can be removed | `vm.remove` | vm.rs:298 | new: ui/vmpage.rs: `Damaged: it can only be removed.`
+- [x] Follows changes | topics `vms`, `power`, `handover`, `handles` | vm.rs:393 | new: ui/mod.rs, always subscribed
 
 ## A VM's hardware
 
@@ -291,47 +291,47 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Terminal
 
-- [ ] Open from the Phone page (or `--page terminal`): the open one is focused, else a new one | - | terminal.rs:19 | runs as user mship
-- [ ] Terminals have a workspace of their own, split, no tab bar | - | terminal.rs |
-- [ ] On-screen keyboard while a terminal is focused, gone when the focus leaves | - | terminal.rs:37,95 | the window shrinks above it; with `--page` the home screen and page decide for themselves
-- [ ] Closing the last one hides the keyboard and goes back: workspace 1, or `page` if a `--page` window is open | - | terminal.rs:47,113 |
-- [ ] Holding the home key leaves the terminal | - (mothershipd homekey) | terminal.rs:1 |
-- [ ] `--page terminal`: no window of the shell's, ends when the last terminal closes | - | only.rs:124; terminal.rs:80 | none within 20 s: `no terminal window came up`, exit 1; a second call only shows it
+- [x] Open from the Phone page (or `--page terminal`): the open one is focused, else a new one | - | terminal.rs:19 | runs as user mship; new: ui/pages/terminal.rs, term/: from the Phone page or the Phone sheet; one shell, which goes on when left; user mship; no `--page`
+- [x] Terminals have a workspace of their own, split, no tab bar | - | terminal.rs | gone on purpose: sway; one shell on a full page, no splits
+- [x] On-screen keyboard while a terminal is focused, gone when the focus leaves | - | terminal.rs:37,95 | the window shrinks above it; with `--page` the home screen and page decide for themselves; new: ui/pages/terminal.rs: the keyboard comes with the page, a tap brings it back; the cells take what it leaves
+- [x] Closing the last one hides the keyboard and goes back: workspace 1, or `page` if a `--page` window is open | - | terminal.rs:47,113 | new: ui/pages/terminal.rs: `exit` closes the page; a shell that fails says why, with Try again
+- [x] Holding the home key leaves the terminal | - (mothershipd homekey) | terminal.rs:1 | new: ui/mod.rs (`keys.home`), mothershipd homekey.rs; the shell runs on
+- [x] `--page terminal`: no window of the shell's, ends when the last terminal closes | - | only.rs:124; terminal.rs:80 | none within 20 s: `no terminal window came up`, exit 1; a second call only shows it; gone on purpose: no `--page`, no other window
 
 ## Behaviour everywhere: going back, dialogs, keys
 
-- [ ] Every page has a back arrow; Escape and the back swipe do the same | - (AdwNavigationView) | ui.rs:67 | no window buttons
-- [ ] Escape or Cancel closes a dialog, without doing anything | - | main.rs:277 |
-- [ ] The keyboard shows while a text field has focus and hides otherwise | - | main.rs:487 | only while the shell's window is active; re-checked on return
-- [ ] Pages never focus a field by themselves | - | main.rs:258; store.rs:253; only.rs:279 |
-- [ ] Long lists scroll; long names and texts wrap | - | ui.rs:67 |
-- [ ] Dark theme | - | main.rs:517 |
+- [x] Every page has a back arrow; Escape and the back swipe do the same | - (AdwNavigationView) | ui.rs:67 | no window buttons; new: ui/page.rs back button and swipe from the left edge; a sheet goes by a tap beside it or a pull down; Escape is Back (input.rs), in the terminal it is the shell's
+- [x] Escape or Cancel closes a dialog, without doing anything | - | main.rs:277 | new: ui/sheet.rs, ui/cards.rs `Question`
+- [x] The keyboard shows while a text field has focus and hides otherwise | - | main.rs:487 | only while the shell's window is active; re-checked on return; new: ui/keyboard.rs, drawn by the UI itself
+- [x] Pages never focus a field by themselves | - | main.rs:258; store.rs:253; only.rs:279 | new: no page opens with a field focused (the terminal opens its keyboard)
+- [x] Long lists scroll; long names and texts wrap | - | ui.rs:67 | new: ui/scroll.rs, ui/layout.rs
+- [x] Dark theme | - | main.rs:517 | new: crates/mship-liquid/theme.toml
 
 ## Behaviour everywhere: notices, toasts, errors
 
-- [ ] Toasts, 4 s | - | main.rs:100 |
-- [ ] A refused request is a toast with mothershipd's sentence | `{ok:false,error}` | main.rs:104,117 | many polls swallow errors instead (noted per line)
-- [ ] `mothershipd is not running` / `mothershipd restarted` / `unexpected answer: …` | - | broker.rs:91,192,207 | requests have no timeout
+- [x] Toasts, 4 s | - | main.rs:100 | new: ui/toast.rs: 4 s and a little more for a long one
+- [x] A refused request is a toast with mothershipd's sentence | `{ok:false,error}` | main.rs:104,117 | many polls swallow errors instead (noted per line); new: ui/mod.rs; pages also say it where it was touched
+- [x] `mothershipd is not running` / `mothershipd restarted` / `unexpected answer: …` | - | broker.rs:91,192,207 | requests have no timeout; new: broker.rs; an answer that can't be read is only logged
 - [ ] "Needs attention" on the store and a VM's page | `check.run` | selfcheck.rs:210 |
-- [ ] Anything mothershipd changes shows at once on the open page | `subscribe topics=["power","vms","handover","host","handles","keys"]`, `cpu` while its page is open | main.rs:578; broker.rs:62 |
+- [x] Anything mothershipd changes shows at once on the open page | `subscribe topics=["power","vms","handover","host","handles","keys"]`, `cpu` while its page is open | main.rs:578; broker.rs:62 | new: broker.rs, ui/mod.rs; `cpu` while a page that wants it is open
 
 ## Behaviour everywhere: reconnecting and resting
 
-- [ ] Lost daemon: retried every 2 s, topics subscribed again | `subscribe` | broker.rs:62 |
-- [ ] On loss all state is dropped and pages are told; waiting requests fail | - | broker.rs:80 | lists empty until the daemon is back
-- [ ] While unseen nothing is polled or redrawn | seen = `holders.display` is `host` or absent, and `participants.mothershipOS.state != "screen_off"` | main.rs:315; broker.rs:140 | `unsubscribe topics=["host","cpu"]`; timers skip (main.rs:176)
-- [ ] Seen again: what changed is delivered, clock and store line at once | `subscribe` | main.rs:323; broker.rs:140 | `keys` is never held back
+- [x] Lost daemon: retried every 2 s, topics subscribed again | `subscribe` | broker.rs:62 | new: broker.rs
+- [x] On loss all state is dropped and pages are told; waiting requests fail | - | broker.rs:80 | lists empty until the daemon is back; new: broker.rs, model.rs: on purpose the last state stays and the home screen says mothershipd isn't running; waiting requests fail
+- [x] While unseen nothing is polled or redrawn | seen = `holders.display` is `host` or absent, and `participants.mothershipOS.state != "screen_off"` | main.rs:315; broker.rs:140 | `unsubscribe topics=["host","cpu"]`; timers skip (main.rs:176); new: model.rs, ui/mod.rs, broker.rs (`host` and `cpu` unsubscribed)
+- [ ] Seen again: what changed is delivered, clock and store line at once | `subscribe` | main.rs:323; broker.rs:140 | `keys` is never held back; missing: the store's state waits for the next minute (ui/mod.rs `learn`); the rest is there
 
 ## Behaviour everywhere: page arguments and "only" mode
 
-- [ ] `mship-shell` without arguments: the whole shell | - | only.rs:62 |
-- [ ] `--page phone`, `store`, `store:<search>`, `vm:<id>`, `terminal` | - | only.rs:36 | id: not empty, no leading `.`, no `/`; anything else: message with usage, exit 2
-- [ ] One process: a later call hands its page over and ends | - (`$XDG_RUNTIME_DIR/mship-shell-page.sock`, line `<page>\n` → `ok\n`, 10 s) | only.rs:84,99,233 | a dead process's socket is taken over; no `XDG_RUNTIME_DIR`: failure
-- [ ] The new page replaces the old one, dialogs closed | - | only.rs:252,262 |
-- [ ] Window app_id `mship-shell-page` on workspace `page`, brought to the front | - | only.rs:23,282 | built once `vms` is there, at most 0.5 s wait
-- [ ] Back from the page (arrow, Escape, swipe, close) returns to the home screen | - (`workspace number 1`) | only.rs:180,287 | keyboard hidden; the process ends unless a terminal is open
-- [ ] Only mode has no Home, clock, power menu, or subscription to `keys` | - | only.rs:174 |
-- [ ] Development: `MSHIP_SHELL_PAGE=phone/performance/check/store/vm:<dir>` opens that page after 2 s | - | main.rs:604 | anything else: Phone
+- [x] `mship-shell` without arguments: the whole shell | - | only.rs:62 | new: `mship-home` (main.rs)
+- [x] `--page phone`, `store`, `store:<search>`, `vm:<id>`, `terminal` | - | only.rs:36 | id: not empty, no leading `.`, no `/`; anything else: message with usage, exit 2; gone on purpose: one program draws every page, there is no `--page` (args.rs)
+- [x] One process: a later call hands its page over and ends | - (`$XDG_RUNTIME_DIR/mship-shell-page.sock`, line `<page>\n` → `ok\n`, 10 s) | only.rs:84,99,233 | a dead process's socket is taken over; no `XDG_RUNTIME_DIR`: failure; gone on purpose: one program, nothing to hand over
+- [x] The new page replaces the old one, dialogs closed | - | only.rs:252,262 | gone on purpose: one program, nothing to hand over
+- [x] Window app_id `mship-shell-page` on workspace `page`, brought to the front | - | only.rs:23,282 | built once `vms` is there, at most 0.5 s wait; gone on purpose: GTK and sway
+- [x] Back from the page (arrow, Escape, swipe, close) returns to the home screen | - (`workspace number 1`) | only.rs:180,287 | keyboard hidden; the process ends unless a terminal is open; gone on purpose: no second window; Back goes a page up (ui/page.rs)
+- [x] Only mode has no Home, clock, power menu, or subscription to `keys` | - | only.rs:174 | gone on purpose: no such mode
+- [x] Development: `MSHIP_SHELL_PAGE=phone/performance/check/store/vm:<dir>` opens that page after 2 s | - | main.rs:604 | anything else: Phone; gone on purpose: `--sim` (args.rs) and examples/shot.rs make the pictures of any page
 
 ## ops mothershipd has and the GTK shell never uses
 
