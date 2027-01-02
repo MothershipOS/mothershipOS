@@ -8,6 +8,7 @@ use crate::input::{Input, Touch};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     Touch(i32),
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
     Mouse,
 }
 

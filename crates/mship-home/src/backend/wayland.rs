@@ -1,4 +1,5 @@
-//! A Wayland window: fullscreen by its compositor on the phone (sway), a phone-shaped one on a PC.
+//! A Wayland window on a PC's desktop, in a phone's shape: for working on the UI, in no image. Under a
+//! compositor that gives it a phone's whole screen it is the home screen there, too.
 //!
 //! It draws the screen's own pixels: the compositor says the scale in 120ths (wp_fractional_scale_v1), the picture gets that
 //! many pixels and wp_viewporter says how large it is; without the two a whole scale. A frame is drawn when the last one's
@@ -26,7 +27,7 @@ use crate::daemon::Daemon;
 use crate::input::Input;
 
 const PLATFORM_WAYLAND: khronos_egl::Enum = 0x31D8;
-/// sway's rules, and the GTK shell, know the window by this
+/// a desktop's rules know the window by this
 pub const APP_ID: &str = "mship-home";
 
 /// How large the window is, in the compositor's units and in pixels.
@@ -66,7 +67,6 @@ struct Window {
     ready: bool,
     /// a frame callback is on its way
     waiting: bool,
-    active: bool,
     touch: Option<wl_touch::WlTouch>,
     pointer: Option<wl_pointer::WlPointer>,
     shape: Option<shape::WpCursorShapeDeviceV1>,
@@ -107,7 +107,6 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
         offered: (0, 0),
         ready: false,
         waiting: false,
-        active: false,
         touch: None,
         pointer: None,
         shape: None,
@@ -274,13 +273,8 @@ fn monotonic_ms() -> u32 {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Window {
     fn event(w: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            xdg_toplevel::Event::Configure { width, height, states } => {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
                 w.offered = (width, height);
-                let active = states.as_chunks::<4>().0.iter().any(|s| u32::from_ne_bytes(*s) == xdg_toplevel::State::Activated as u32);
-                if active && !w.active {
-                    w.stage.focused();
-                }
-                w.active = active;
             }
             xdg_toplevel::Event::Close => w.closed = true,
             _ => {}
@@ -340,7 +334,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for Window {
     fn event(w: &mut Self, s: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e else { return };
         let old = s.version() < 3; // no release before version 3
-        // they come and go: the touchscreen is lent to VMs, wvkbd is a keyboard once it runs
+        // they come and go with their cables
         if c.contains(wl_seat::Capability::Touch) != w.touch.is_some() {
             match w.touch.take() {
                 Some(t) => {
@@ -466,7 +460,7 @@ mod tests {
     fn the_picture_has_the_screens_own_pixels() {
         let s = Size { logical: (540, 1080), fraction: Some(240), whole: 1 };
         assert_eq!(s.px(), (1080, 2160)); // polaris
-        // the nio at 2.75: sway makes the window 392.7 wide, rounded
+        // 1080 pixels at 2.75: the compositor makes the window 392.7 wide, rounded
         assert_eq!(Size { logical: (393, 916), fraction: Some(330), whole: 1 }.px(), (1081, 2519));
         // half pixels round up
         assert_eq!(Size { logical: (101, 99), fraction: Some(180), whole: 1 }.px(), (152, 149));

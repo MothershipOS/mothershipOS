@@ -58,8 +58,6 @@ use toast::Toast;
 pub enum Wish {
     /// the on-screen keyboard, for what is typed now, or none. It is drawn here: no backend hears of it
     Keyboard(Option<Kind>),
-    /// a page of the GTK shell, the fallback: nothing here asks for one now: its `--page` argument (`phone`, `store`, `store:<search>`, `vm:<id>`, `terminal`)
-    Page(String),
 }
 
 /// The screen as the backend has it.
@@ -310,12 +308,6 @@ impl App {
     /// The screen has nothing of ours (any more): the next frame has a scene, whether anybody sees it or not.
     pub fn owe(&mut self) {
         self.owed = true;
-    }
-
-    /// A page of the GTK shell has ended: what was set there may be different now.
-    pub fn page_closed(&mut self) {
-        self.request(Op::RegionStatus, Ask::Region);
-        self.request(Op::StoreStatus, Ask::Store);
     }
 
     /// Something lies over the home screen.
@@ -586,7 +578,6 @@ impl App {
                 self.keyboard.show(kind);
             }
             Wish::Keyboard(None) => self.keyboard.hide(),
-            w => self.wishes.push(w),
         }
     }
 

@@ -442,14 +442,6 @@ fn liquid_below_a_sheet_or_a_page_asks_for_no_frames() {
     }
 }
 
-#[test]
-fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
-    let mut r = Run::new("3");
-    r.app.asks.clear();
-    r.app.page_closed();
-    assert!(r.app.asks.values().any(|a| matches!(a, super::Ask::Region)));
-}
-
 // ------------------------------------------------ the sheet
 
 /// Without the sheet's own items: what lies below it, and what is in it from its upper edge on.

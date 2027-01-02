@@ -14,7 +14,7 @@ pub const HELP: &str = "mship-home [--sim[=<scene>]] [--theme <file>] [--size <w
   --theme <file>    the look (crates/mship-liquid/theme.toml says what there is); followed while it runs
   --size <w>x<h>    the window on a PC (432x864)
   --inset <px>      hidden at the top, a camera cutout (on a phone: its device.json)
-  --start           for sway.conf: have systemd run it (mship-home.service), again after a crash
+  --panel           on the phone's panel (mship-screen's), also where a window could be
 
 MSHIP_LOG=debug tells what it does, and how often it draws.";
 
@@ -24,10 +24,8 @@ pub struct Args {
     pub theme: Option<PathBuf>,
     pub size: Option<(u32, u32)>,
     pub inset: Option<u32>,
-    /// the panel itself, without a compositor (only in a build with the feature `drm`)
-    pub drm: bool,
-    /// only have the service started (sway.conf)
-    pub start: bool,
+    /// the panel itself, not a window; always so in a build without the feature `window`
+    pub panel: bool,
     pub help: bool,
 }
 
@@ -52,8 +50,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 let v = need("a number of pixels")?;
                 a.inset = Some(v.parse().ok().filter(|n| *n <= 1000).ok_or(format!("{v} is no number of pixels"))?);
             }
-            "--drm" if cfg!(feature = "drm") => a.drm = true,
-            "--start" => a.start = true,
+            "--panel" => a.panel = true,
             "--help" | "-h" => a.help = true,
             _ => return Err(format!("{name} is unknown (mship-home --help)")),
         }
@@ -72,6 +69,7 @@ pub fn options(a: &Args) -> Options {
         theme: a.theme.clone().or_else(|| phone.then(|| THEME.into())),
         size: a.size.unwrap_or((432, 864)),
         inset: a.inset.unwrap_or_else(|| if phone { cutout() } else { 0 }),
+        timeout: phone,
     }
 }
 
@@ -99,9 +97,7 @@ mod tests {
         assert_eq!(args("--size 0x0").unwrap_err(), "0x0 is no size: 432x864 would be one");
         assert_eq!(args("--inset -3").unwrap_err(), "-3 is no number of pixels");
         assert_eq!(args("--theme").unwrap_err(), "--theme needs a file");
-        if !cfg!(feature = "drm") {
-            assert_eq!(args("--drm").unwrap_err(), "--drm is unknown (mship-home --help)");
-        }
+        assert_eq!(args("--start").unwrap_err(), "--start is unknown (mship-home --help)");
         assert_eq!(args("--help=3").unwrap_err(), "--help takes no value");
     }
 

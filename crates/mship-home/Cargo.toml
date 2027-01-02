@@ -15,17 +15,19 @@ libc.workspace = true
 log.workspace = true
 # the terminal's emulator (term/); its own pty and event loop aren't used
 alacritty_terminal = { version = "=0.26.0", default-features = false }
-# the window (backend/)
-wayland-client = "0.31"
-wayland-backend = { version = "0.3", features = ["client_system"] }
-wayland-egl = "0.32"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+mship-screen = { path = "../mship-screen" }
 khronos-egl = { version = "6", features = ["static"] }
-xkbcommon = { version = "0.8", features = ["wayland"] }
-# the panel without a compositor (backend/drm.rs, docs/sway-plan.md)
-drm = { version = "0.14", optional = true }
-gbm = { version = "0.18", default-features = false, features = ["drm-support"], optional = true }
+xkbcommon = "0.8"
+# the panel (backend/drm.rs)
+drm = "0.14"
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+# a window on a PC (backend/wayland.rs)
+wayland-client = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-egl = { version = "0.32", optional = true }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 
 [features]
-# a prototype, in no image: `mship-home --drm`
-drm = ["dep:drm", "dep:gbm"]
+default = ["window"]
+# a PC's desktop; the images are built without
+window = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-egl", "dep:wayland-protocols", "xkbcommon/wayland"]

@@ -1,4 +1,4 @@
-//! Keys as [`Input::Stroke`], by a keymap (xkbcommon): the compositor's in a window on a PC. Repeating a held key is our work.
+//! Keys as [`Input::Stroke`], by a keymap (xkbcommon): the compositor's in a window on a PC, our own on the phone. Repeating a held key is our work.
 //! Nothing here knows Wayland.
 
 use xkbcommon::xkb::{self, Keycode, Keysym, compose, keysyms as k};
@@ -32,6 +32,22 @@ impl Keyboard {
         Keyboard { context, state: None, compose, rate: 25.0, delay: 0.6, held: None }
     }
 
+    /// The layout for the keys themselves: XKB_DEFAULT_LAYOUT and its like, else a US keyboard.
+    pub fn names(&mut self) {
+        let map = xkb::Keymap::new_from_names(&self.context, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS);
+        self.take(map);
+    }
+
+    /// [`Keyboard::key`] where nobody else says which modifiers are down.
+    pub fn press(&mut self, key: u32, down: bool, now: f64) -> Option<Input> {
+        let i = self.key(key, down, now);
+        if let Some(s) = &mut self.state {
+            s.update_key(Keycode::new(key + 8), if down { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
+        }
+        i
+    }
+
+    #[cfg(feature = "window")]
     pub fn keymap(&mut self, fd: std::os::fd::OwnedFd, size: u32) {
         // the descriptor is the compositor's keymap, `size` bytes of it: mapped privately, as the protocol says
         let map = unsafe { xkb::Keymap::new_from_fd(&self.context, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) };
@@ -46,10 +62,12 @@ impl Keyboard {
         self.held = None;
     }
 
+    #[cfg(any(feature = "window", test))]
     pub fn repeat(&mut self, rate: i32, delay_ms: i32) {
         (self.rate, self.delay) = (rate.max(0) as f64, delay_ms.max(0) as f64 / 1000.0);
     }
 
+    #[cfg(any(feature = "window", test))]
     pub fn mods(&mut self, depressed: u32, latched: u32, locked: u32, group: u32) {
         if let Some(s) = &mut self.state {
             s.update_mask(depressed, latched, locked, 0, 0, group);
@@ -209,6 +227,25 @@ mod tests {
         kb.repeat(0, 500);
         kb.key(A, true, 9.0);
         assert_eq!(kb.due(), None);
+    }
+
+    #[test]
+    fn the_keys_themselves_know_their_modifiers() {
+        let Some(mut kb) = keyboard() else { return };
+        let mut tap = |kb: &mut Keyboard, k: u32| {
+            let i = kb.press(k, true, 0.0);
+            kb.press(k, false, 0.0);
+            i
+        };
+        assert_eq!(tap(&mut kb, A), text("a"));
+        kb.press(SHIFT, true, 0.0);
+        assert_eq!(tap(&mut kb, A), Some(Input::Stroke(Stroke::text("A", Mods { shift: true, ..Mods::default() }))));
+        kb.press(SHIFT, false, 0.0);
+        // Caps Lock stays
+        tap(&mut kb, 58);
+        assert_eq!(tap(&mut kb, A), text("A"));
+        tap(&mut kb, 58);
+        assert_eq!(tap(&mut kb, A), text("a"));
     }
 
     #[test]

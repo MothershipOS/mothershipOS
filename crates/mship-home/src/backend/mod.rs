@@ -1,15 +1,16 @@
-//! Who owns the surface and the event loop. [`wayland`]: a window, under sway on the phone and on a PC's desktop. `drm`
-//! (a prototype, off): the panel itself, without a compositor.
+//! Who owns the surface and the event loop. [`drm`]: the phone's panel itself. `wayland` (the feature `window`, in no image): a
+//! window on a PC's desktop.
 //!
-//! What every backend shares is [`Stage`]: the UI, its renderer, the theme's file, the clock, and what the UI wishes for.
+//! What every backend shares is [`Stage`]: the UI, its renderer, the theme's file, and the clock.
 
-#[cfg(feature = "drm")]
 pub mod drm;
 mod egl;
+mod evdev;
 mod finger;
+mod idle;
 mod keys;
-mod outside;
 mod pace;
+#[cfg(feature = "window")]
 pub mod wayland;
 
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -23,17 +24,18 @@ use mship_liquid::theme::{Theme, Watch};
 use crate::daemon::Daemon;
 use crate::input::Input;
 use crate::term;
-use crate::ui::{App, Screen, Wall, Wish};
-use outside::Pages;
+use crate::ui::{App, Screen, Wall};
 use pace::{Do, Pace};
 
 pub struct Options {
     /// the user's theme, followed while we run; the built-in one where it says nothing, or isn't there
     pub theme: Option<PathBuf>,
-    /// the window's size on a PC; a phone's compositor says it itself
+    /// the window's size on a PC; the phone's panel says it itself
     pub size: (u32, u32),
     /// px hidden at the top (a camera cutout)
     pub inset: u32,
+    /// the panel goes off when nobody touches it (Display's setting)
+    pub timeout: bool,
 }
 
 /// Counted for the log (`MSHIP_LOG=debug`): at rest nothing of it grows.
@@ -57,11 +59,8 @@ struct Stage {
     told: f64,
     scene: Option<Scene>,
     screen: Screen,
-    pages: Pages,
     /// its shell runs on whatever is on the screen
     term: term::Handle,
-    /// the on-screen keyboard as the UI wants it
-    keyboard: bool,
     count: Count,
     said: (f64, Count),
 }
@@ -93,8 +92,6 @@ impl Stage {
             told: 0.0,
             scene: None,
             screen: Screen { px: (0, 0), top_inset_px: o.inset },
-            pages: Pages::default(),
-            keyboard: false,
             count: Count::default(),
             said: (0.0, Count::default()),
         }
@@ -135,7 +132,7 @@ impl Stage {
         self.pace.wake();
     }
 
-    /// Ask the UI if it is time, do what it wishes. `can`: the screen takes a picture.
+    /// Ask the UI if it is time. `can`: the screen takes a picture.
     fn turn(&mut self, can: bool) -> Do {
         let now = self.now();
         if self.app.daemon().due().is_some_and(|t| t <= now) {
@@ -151,13 +148,6 @@ impl Stage {
         let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
         // None while nobody sees the screen: what comes after it is new, so the first picture on the way back is the right one
         self.scene = f.scene;
-        for w in self.app.wishes() {
-            match w {
-                // the UI draws its own
-                Wish::Keyboard(_) => {}
-                Wish::Page(p) => self.pages.open(&p),
-            }
-        }
         if seen { self.pace.asked(can, changed, f.next, now) } else { self.pace.unseen(f.next) }
     }
 
@@ -171,12 +161,28 @@ impl Stage {
         Ok(())
     }
 
-    /// The window has the focus again: whoever had it may have changed the on-screen keyboard.
-    fn focused(&self) {
-        outside::keyboard(self.keyboard);
+    /// The last scene as a PNG, drawn once more: what is on the screen can't be read. The context is current.
+    fn picture(&mut self, gl: impl Fn(&str) -> *const std::ffi::c_void) -> Result<Vec<u8>, String> {
+        let (Some(r), Some(s)) = (self.renderer.as_mut(), self.scene.as_ref()) else { return Err("nothing is drawn yet".into()) };
+        r.draw(s, &self.theme, 0, self.screen.px, self.told)?;
+        // the next picture goes into the same buffer
+        self.pace.spoil();
+        let (w, h) = (self.screen.px.0 as usize, self.screen.px.1 as usize);
+        let f = gl("glReadPixels");
+        if f.is_null() {
+            return Err("the GPU doesn't give it back".into());
+        }
+        let mut up = vec![0u8; w * h * 4];
+        // SAFETY: OpenGL's own signature; RGBA rows need no padding. GL_RGBA, GL_UNSIGNED_BYTE
+        unsafe {
+            let read: extern "C" fn(i32, i32, i32, i32, u32, u32, *mut u8) = std::mem::transmute(f);
+            read(0, 0, w as i32, h as i32, 0x1908, 0x1401, up.as_mut_ptr());
+        }
+        let rows: Vec<u8> = up.chunks_exact(w * 4).rev().flatten().copied().collect();
+        mship_liquid::offscreen::png(self.screen.px, &rows)
     }
 
-    /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, the terminal's, a page's end, or the
+    /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, the terminal's, or the
     /// time. What of `fds` is ready comes back.
     fn sleep(&mut self, can: bool, more: Option<f64>, fds: &[(BorrowedFd, i16)]) -> Result<Vec<bool>, String> {
         let now = self.now();
@@ -187,7 +193,6 @@ impl Stage {
         let mut p: Vec<libc::pollfd> = fds.iter().map(|(fd, events)| pollfd(Some(*fd), *events)).collect();
         p.extend(own.map(|fd| pollfd(fd, libc::POLLIN)));
         p.extend(self.term.poll());
-        p.extend(self.pages.fds().map(|fd| pollfd(Some(fd), libc::POLLIN)));
         if can {
             self.say(now, left);
         }
@@ -205,15 +210,8 @@ impl Stage {
             self.theme = theme;
             self.pace.spoil();
         }
-        if (own[2..4].iter().any(ready) || self.term.due() == Some(0.0)) && self.term.ready() {
+        if (own[2..].iter().any(ready) || self.term.due() == Some(0.0)) && self.term.ready() {
             self.pace.stir();
-        }
-        // one that has no descriptor is looked after whenever we are awake
-        if own[4..].iter().any(ready) || self.pages.unwatched() {
-            for _ in 0..self.pages.reap() {
-                self.app.page_closed();
-                self.pace.wake();
-            }
         }
         Ok(given.iter().map(ready).collect())
     }
@@ -274,4 +272,55 @@ fn wall() -> Wall {
     let tm = unsafe { libc::localtime(&t).as_ref().copied() };
     let (hour, minute, second) = tm.map_or((0, 0, 0), |t| (t.tm_hour, t.tm_min, t.tm_sec.min(59)));
     Wall { hour: hour as u8, minute: minute as u8, left_s: 60.0 - second as f64 - d.subsec_nanos() as f64 / 1e9 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Sim;
+    use crate::ui::kit::Act;
+    use crate::ui::place::Place;
+    use std::process::Command;
+
+    /// The event loop without a surface, every picture through at once, for `s` seconds or until `f` says so (true). `can`: the
+    /// screen takes any.
+    fn run(stage: &mut Stage, can: bool, s: f64, f: impl Fn(Count) -> bool) -> bool {
+        let (before, end) = (stage.count, stage.now() + s);
+        while stage.now() < end {
+            if stage.turn(can) == Do::Draw {
+                stage.pace.drawn(false);
+                stage.count.drawn += 1;
+            }
+            stage.sleep(can, Some(end), &[]).unwrap();
+            let c = stage.count;
+            if f(Count { turns: c.turns - before.turns, asked: c.asked - before.asked, drawn: c.drawn - before.drawn }) {
+                return true;
+            }
+            // a refresh
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        false
+    }
+
+    #[test]
+    fn a_terminal_is_read_in_the_event_loop_and_costs_nothing_at_rest_or_unseen() {
+        let o = Options { theme: None, size: (1080, 2160), inset: 0, timeout: false };
+        let mut stage = Stage::new(Box::new(Sim::new("3")), &o);
+        stage.term.set_source(term::Source::Command(Box::new(|| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "echo one; read x; yes flood"]);
+            c
+        })));
+        stage.resize((1080, 2160));
+        run(&mut stage, true, 0.5, |_| false);
+        stage.app.act(Act::Go(Place::Terminal), stage.now());
+        stage.pace.wake();
+        // a busy machine takes longer for everything: the shell waits some time, and then so do we, but for the clock
+        let rests = (0..20).any(|_| !run(&mut stage, true, 1.0, |c| c.turns > 20 || c.drawn > 5));
+        assert!(rests, "{:?}", stage.count);
+        // it writes without end and the screen takes no picture: read, but the UI isn't asked
+        stage.input(Input::Key(crate::input::Key::Enter), stage.now());
+        assert!(run(&mut stage, false, 30.0, |c| c.turns > 40 && c.asked * 4 < c.turns), "{:?}", stage.count);
+        assert!(run(&mut stage, true, 30.0, |c| c.drawn > 5), "{:?}", stage.count);
+    }
 }

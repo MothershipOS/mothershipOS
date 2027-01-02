@@ -1,9 +1,9 @@
-//! mship-home: mothershipOS's home screen, in a window of its own (the phone's sway makes it the screen).
+//! mship-home: mothershipOS's home screen, on the phone's panel, or in a window on a PC.
 
 use std::process::ExitCode;
 
 use mship_home::args;
-use mship_home::backend::wayland;
+use mship_home::backend::{Options, drm};
 use mship_home::broker::Broker;
 use mship_home::daemon::Daemon;
 use mship_home::sim::Sim;
@@ -24,6 +24,18 @@ impl log::Log for Stderr {
     fn flush(&self) {}
 }
 
+/// In a window where there is a compositor for it, else on the panel.
+#[cfg(feature = "window")]
+fn show(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
+    use mship_home::backend::wayland;
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() { wayland::run(daemon, o) } else { drm::run(daemon, o) }
+}
+
+#[cfg(not(feature = "window"))]
+fn show(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
+    drm::run(daemon, o)
+}
+
 fn main() -> ExitCode {
     let level = std::env::var("MSHIP_LOG").ok().and_then(|l| l.parse().ok()).unwrap_or(log::LevelFilter::Info);
     let _ = log::set_logger(&Stderr).map(|()| log::set_max_level(level));
@@ -31,15 +43,6 @@ fn main() -> ExitCode {
         Ok(a) if a.help => {
             println!("{}", args::HELP);
             return ExitCode::SUCCESS;
-        }
-        Ok(a) if a.start => {
-            return mship_home::service::start().map_or_else(
-                |e| {
-                    eprintln!("mship-home: {e}");
-                    ExitCode::FAILURE
-                },
-                |()| ExitCode::SUCCESS,
-            );
         }
         Ok(a) => a,
         Err(e) => {
@@ -52,10 +55,7 @@ fn main() -> ExitCode {
         None => Box::new(Broker::new(mship_core::api::SOCKET)),
     };
     let o = args::options(&a);
-    #[cfg(feature = "drm")]
-    let r = if a.drm { mship_home::backend::drm::run(daemon, &o) } else { wayland::run(daemon, &o) };
-    #[cfg(not(feature = "drm"))]
-    let r = wayland::run(daemon, &o);
+    let r = if a.panel { drm::run(daemon, &o) } else { show(daemon, &o) };
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

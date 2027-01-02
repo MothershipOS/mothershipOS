@@ -1447,6 +1447,7 @@ dependencies = [
  "log",
  "mship-core",
  "mship-liquid",
+ "mship-screen",
  "resvg",
  "serde",
  "serde_json",
@@ -1531,6 +1532,8 @@ dependencies = [
  "mship-core",
  "serde",
  "serde_json",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

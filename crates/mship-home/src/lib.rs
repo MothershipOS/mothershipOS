@@ -7,7 +7,7 @@
 //! - [`ui`]: the screens: model and input in, a [`mship_liquid::scene::Scene`] out; knows neither GL nor Wayland
 //! - [`backend`]: who owns the surface and the event loop
 //! - [`term`]: the shell behind the terminal's page
-//! - [`args`]: the command line; [`service`]: `--start`
+//! - [`args`]: the command line
 
 pub mod args;
 pub mod backend;
@@ -17,7 +17,6 @@ pub mod icons;
 pub mod input;
 pub mod model;
 pub mod sample;
-pub mod service;
 pub mod sim;
 pub mod term;
 pub mod ui;

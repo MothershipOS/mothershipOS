@@ -1,319 +1,391 @@
-//! The panel itself, without a compositor: a prototype for docs/sway-plan.md, behind the feature `drm`.
+//! The panel itself: the home screen draws on the lease mship-screen gives it, whenever it is its turn.
 //!
-//! It has the picture (GBM, EGL, page flips) and the touchscreen (evdev). It lacks what the plan lists after that: leases for
-//! VMs, screen off, the external display, a keyboard.
+//! The picture is made on the GPU's render node and handed to the display controller as it is (GBM, EGL, atomic flips), in a
+//! layout both know (UBWC where there is one). The renderer stays ready while a VM has the panel: coming back costs one
+//! picture. Touchscreen and keyboards are read here too ([`super::evdev`]), and the screen timeout runs here ([`super::idle`]).
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::io::Write;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::time::{Duration, Instant};
 
-use drm::Device as _;
-use drm::buffer::DrmFourcc;
-use drm::control::{Device as _, Event, Mode, PageFlipFlags, connector, crtc, framebuffer};
+use drm::buffer::{DrmFourcc, DrmModifier};
+use drm::control::framebuffer;
 use gbm::{AsRaw, BufferObject, BufferObjectFlags};
-use mship_liquid::geom::vec2;
+use mship_core::api::Op;
+use mship_screen::client::{Borrower, Event};
+use mship_screen::kms::{Commit, Kms, Planes};
 
-use super::egl::Gpu;
-use super::finger::{Finger, Who};
+use super::egl::{Gpu, Losses, Lost};
+use super::evdev::Hands;
+use super::idle::{self, Idle};
 use super::pace::Do;
 use super::{Options, Stage};
 use crate::daemon::Daemon;
-use crate::input::Input;
 
 const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
 /// with alpha, as Skia wants it; the plane is the lowest one, so nothing shines through
 const FORMAT: DrmFourcc = DrmFourcc::Argb8888;
+/// a picture the display controller refused: tried again after (s)
+const RETRY: f64 = 0.05;
 
-#[derive(Debug)]
-struct Card(File);
-
-impl AsFd for Card {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.0.as_fd()
-    }
-}
-impl drm::Device for Card {}
-impl drm::control::Device for Card {}
-
-/// The connected connector of this name, its best mode, and a CRTC for it.
-fn find(card: &Card, output: &str) -> Result<(connector::Handle, crtc::Handle, Mode), String> {
-    let no = |e: std::io::Error| format!("the display controller doesn't answer: {e}");
-    let all = card.resource_handles().map_err(no)?;
-    for c in all.connectors() {
-        let info = card.get_connector(*c, false).map_err(no)?;
-        if format!("{}-{}", info.interface().as_str(), info.interface_id()) != output {
-            continue;
-        }
-        let mode = *info.modes().first().ok_or(format!("{output} has no mode: nothing is connected"))?;
-        // the one it has (the boot logo's), else any that fits
-        let now = info.current_encoder().and_then(|e| card.get_encoder(e).ok()).and_then(|e| e.crtc());
-        let fits = || info.encoders().iter().filter_map(|e| card.get_encoder(*e).ok()).flat_map(|e| all.filter_crtcs(e.possible_crtcs())).next();
-        return Ok((*c, now.or_else(fits).ok_or(format!("{output}: no display pipe is free"))?, mode));
-    }
-    Err(format!("there is no display {output}"))
-}
-
-/// What is drawn into, and its pictures as the display controller knows them.
-struct Target {
-    // in the order they have to go
+/// What is drawn with and into.
+struct Glass {
+    gpu: Gpu,
+    target: khronos_egl::Surface,
+    // after what uses them
     surface: gbm::Surface<()>,
-    gbm: gbm::Device<Card>,
-    fbs: HashMap<usize, framebuffer::Handle>,
+    _gbm: gbm::Device<OwnedFd>,
+    px: (u32, u32),
+    layouts: Vec<u64>,
+    /// made on the lease itself, as there is no render node (a machine without a GPU): it ends with that
+    own: bool,
 }
 
-impl Target {
-    fn new(card: Card, px: (u32, u32)) -> Result<Target, String> {
-        let gbm = gbm::Device::new(card).map_err(|e| format!("no GPU memory for the screen: {e}"))?;
-        let surface = gbm
-            .create_surface(px.0, px.1, FORMAT, BufferObjectFlags::SCANOUT | BufferObjectFlags::RENDERING)
-            .map_err(|e| format!("no GPU memory for the screen: {e}"))?;
-        Ok(Target { surface, gbm, fbs: HashMap::new() })
+impl Glass {
+    fn new(k: &Kms) -> Result<Glass, String> {
+        let no = |e: std::io::Error| format!("no GPU memory for the screen: {e}");
+        let (px, layouts) = (k.size(), k.modifiers(FORMAT));
+        let (fd, own) = match render_node() {
+            Some(f) => (f, false),
+            None => (k.card.0.try_clone().map_err(no)?, true),
+        };
+        let gbm = gbm::Device::new(fd).map_err(no)?;
+        let usage = BufferObjectFlags::SCANOUT | BufferObjectFlags::RENDERING;
+        let told = || gbm.create_surface_with_modifiers2(px.0, px.1, FORMAT, layouts.iter().map(|m| DrmModifier::from(*m)), usage).ok();
+        // without the plane's layouts Mesa picks one every display controller reads
+        let surface = match (!layouts.is_empty()).then(told).flatten() {
+            Some(s) => s,
+            None => gbm.create_surface(px.0, px.1, FORMAT, usage).map_err(no)?,
+        };
+        // SAFETY: the device and its surface go after the two made from them (the fields' order)
+        let gpu = unsafe { Gpu::new(PLATFORM_GBM, gbm.as_raw() as *mut _, Some(FORMAT as i32)) }?;
+        let target = unsafe { gpu.surface(surface.as_raw() as *mut _) }?;
+        Ok(Glass { gpu, target, surface, _gbm: gbm, px, layouts, own })
     }
 
     /// The picture just swapped in, once after each swap. It is the GPU's again when dropped.
-    fn picture(&self) -> Result<BufferObject<()>, String> {
+    fn front(&self) -> Result<BufferObject<()>, String> {
         // SAFETY: called once after each swap
         unsafe { self.surface.lock_front_buffer() }.map_err(|e| format!("no finished picture: {e}"))
     }
 
-    /// [`Target::picture`], as the display controller knows it.
-    fn front(&mut self) -> Result<(BufferObject<()>, framebuffer::Handle), String> {
-        let bo = self.picture()?;
-        // the same few buffers come back again and again, until the surface goes
-        let key = bo.as_raw() as usize;
-        let fb = match self.fbs.get(&key) {
-            Some(fb) => *fb,
-            None => {
-                // without modifiers Mesa picks a layout every display controller reads; UBWC would need them
-                let fb = self.gbm.add_framebuffer(&bo, 32, 32).map_err(|e| format!("the display controller refuses the picture: {e}"))?;
-                self.fbs.insert(key, fb);
-                fb
-            }
+    /// It, as the display controller knows it.
+    fn framebuffer(&self, k: &Kms, bo: &BufferObject<()>) -> Result<framebuffer::Handle, String> {
+        let (size, modifier, n) = ((bo.width(), bo.height()), u64::from(bo.modifier()), bo.plane_count() as i32);
+        let r = if self.own {
+            // SAFETY: on every DRM driver a handle is its u32
+            let planes: Vec<_> = (0..n).map(|i| (unsafe { bo.handle_for_plane(i).u32_ }, bo.offset(i), bo.stride_for_plane(i))).collect();
+            k.add_own(size, FORMAT, modifier, &planes)
+        } else {
+            let fds: Result<Vec<_>, _> = (0..n).map(|i| bo.fd_for_plane(i).map(|fd| (fd, bo.offset(i), bo.stride_for_plane(i)))).collect();
+            k.add_fb(&Planes { size, format: FORMAT as u32, modifier, fds: fds.map_err(|e| format!("the picture can't be passed on: {e}"))? })
         };
-        Ok((bo, fb))
+        r.map_err(|e| format!("the display controller refuses the picture: {e}"))
     }
+}
+
+impl Drop for Glass {
+    fn drop(&mut self) {
+        self.gpu.close(self.target);
+    }
+}
+
+fn render_node() -> Option<OwnedFd> {
+    let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri").ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("/renderD")).collect();
+    nodes.sort();
+    let open = |p: &std::path::PathBuf| File::options().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(p).ok();
+    nodes.iter().find_map(open).map(Into::into)
+}
+
+/// The panel while we have it.
+struct Loan {
+    kms: Kms,
+    /// the few buffers that come back again and again, until the surface goes
+    fbs: HashMap<usize, framebuffer::Handle>,
+    /// of a surface that is gone; the last one may still be on the panel
+    stale: Vec<framebuffer::Handle>,
+    /// on the panel now, and on its way there
+    shown: Option<BufferObject<()>>,
+    next: Option<BufferObject<()>>,
+    /// its first picture since it is ours or lit is to be told
+    first: bool,
+}
+
+struct Panel {
+    stage: Stage,
+    screen: Borrower,
+    loan: Option<Loan>,
+    /// it is lit
+    on: bool,
+    glass: Option<Glass>,
+    hands: Option<Hands>,
+    idle: Option<Idle>,
+    /// nothing is drawn before then: a rest within a motion, or a refused picture
+    wait: Option<f64>,
+    /// mship-screen knows whether something lies over the home screen
+    inside: Option<bool>,
+    losses: Losses,
 }
 
 pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
-    let panel = mship_core::device::panel().ok_or("this machine has no built-in panel")?;
-    let open = |p: &str| File::options().read(true).write(true).custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK).open(p).map_err(|e| format!("{p}: {e}"));
-    let card = Card(open(&panel.card)?);
-    // whoever shows something there now keeps it: two can't draw on one panel
-    card.acquire_master_lock().map_err(|e| format!("the panel belongs to another program (a compositor): {e}"))?;
-    let (connector, pipe, mode) = find(&card, &panel.output)?;
-    let px = (mode.size().0 as u32, mode.size().1 as u32);
-    let mut t = Target::new(card, px)?;
-    // SAFETY: the GBM device and its surface live as long as `t`, to the end of this function
-    let gpu = unsafe { Gpu::new(PLATFORM_GBM, t.gbm.as_raw() as *mut _, Some(FORMAT as i32)) }?;
-    let target = unsafe { gpu.surface(t.surface.as_raw() as *mut _) }?;
+    let output = mship_core::device::panel_output();
+    let mut screen = Borrower::new(mship_screen::UI);
+    screen.want(Some(output));
     let mut stage = Stage::new(daemon, o);
-    stage.resize(px);
-    stage.prepare(|n| gpu.proc(n), px)?;
-    let mut touch = mship_core::device::touchscreen().and_then(|i| match open(&i.node).and_then(|f| Touch::new(f).map_err(|e| format!("{}: {e}", i.node))) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            log::warn!("touchscreen: {e}");
-            None
-        }
-    });
-    // on the panel now, and on its way there
-    let (mut shown, mut next): (Option<BufferObject<()>>, Option<BufferObject<()>>) = (None, None);
-    let mut beat = false;
-    loop {
-        match stage.turn(next.is_none() && !beat) {
-            Do::Draw => {
-                stage.draw()?;
-                gpu.swap(target).map_err(|l| l.why)?;
-                let (bo, fb) = t.front()?;
-                if shown.is_none() {
-                    t.gbm.set_crtc(pipe, Some(fb), (0, 0), &[connector], Some(mode)).map_err(|e| format!("the panel doesn't light up: {e}"))?;
-                    shown = Some(bo);
-                } else {
-                    t.gbm.page_flip(pipe, fb, PageFlipFlags::EVENT, None).map_err(|e| format!("the picture doesn't get on the panel: {e}"))?;
-                    next = Some(bo);
-                }
-            }
-            Do::Beat => beat = true,
-            Do::Nothing => {}
-        }
-        // a rest within a motion: no flip tells the next refresh, the clock does
-        let more = beat.then(|| stage.now() + 1.0 / mode.vrefresh().max(1) as f64);
-        let mut fds = vec![(t.gbm.as_fd(), libc::POLLIN)];
-        fds.extend(touch.as_ref().map(|t| (t.file.as_fd(), libc::POLLIN)));
-        let ready = stage.sleep(next.is_none() && !beat, more, &fds)?;
-        if more.is_some_and(|t| t <= stage.now()) {
-            beat = false;
-        }
-        if ready[0] && t.gbm.receive_events().map_err(|e| format!("the display controller: {e}"))?.any(|e| matches!(e, Event::PageFlip(_))) {
-            shown = next.take().or(shown);
-        }
-        if ready.get(1) == Some(&true)
-            && let Some(s) = &mut touch
-        {
-            let width = stage.theme.layout.width_dp;
-            match s.read(px, width) {
-                Ok(v) => {
-                    let now = stage.now();
-                    v.into_iter().for_each(|i| stage.input(i, now));
-                }
-                Err(e) => {
-                    log::warn!("touchscreen: {e}");
-                    touch = None;
-                }
-            }
-        }
-    }
+    // until the lease says it; what comes from the daemon is taken from the start
+    stage.resize(mship_core::device::panel().map_or((1080, 2160), |p| (p.width, p.height)));
+    let idle = o.timeout.then(|| Idle::new(idle::setting));
+    let mut p = Panel { stage, screen, loan: None, on: false, glass: None, hands: None, idle, wait: None, inside: None, losses: Losses::default() };
+    let r = p.rounds();
+    // what was drawn with the context goes first
+    p.loan = None;
+    p.stage.forget();
+    r
 }
 
-const ABS_X: u16 = 0x35;
-const ABS_Y: u16 = 0x36;
-
-/// The touchscreen's events (multitouch, type B: a slot per finger).
-struct Touch {
-    file: File,
-    /// its largest x and y
-    max: (i32, i32),
-    slots: Slots,
-}
-
-impl Touch {
-    fn new(file: File) -> std::io::Result<Touch> {
-        let max = |code: u16| {
-            // struct input_absinfo: value, minimum, maximum, ...; EVIOCGABS(code)
-            let mut info = [0i32; 6];
-            let request = (2u64 << 30) | (24 << 16) | ((b'E' as u64) << 8) | (0x40 + code as u64);
-            // SAFETY: the kernel writes one struct input_absinfo
-            let r = unsafe { libc::ioctl(file.as_raw_fd(), request as _, info.as_mut_ptr()) };
-            if r < 0 { Err(std::io::Error::last_os_error()) } else { Ok(info[2].max(1)) }
-        };
-        let max = (max(ABS_X)?, max(ABS_Y)?);
-        Ok(Touch { file, max, slots: Slots::default() })
-    }
-
-    fn read(&mut self, px: (u32, u32), width_dp: f32) -> std::io::Result<Vec<Input>> {
-        // struct input_event (64-bit): timeval, type u16, code u16, value i32
-        let mut b = [0u8; 24 * 64];
-        let mut out = vec![];
+impl Panel {
+    fn rounds(&mut self) -> Result<(), String> {
         loop {
-            let n = match self.file.read(&mut b) {
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(out),
-                Err(e) => return Err(e),
-            };
-            for e in b[..n].chunks_exact(24) {
-                let (kind, code) = (u16::from_ne_bytes([e[16], e[17]]), u16::from_ne_bytes([e[18], e[19]]));
-                let height_dp = width_dp * px.1 as f32 / px.0 as f32;
-                let scale = (width_dp / (self.max.0 + 1) as f32, height_dp / (self.max.1 + 1) as f32);
-                out.extend(self.slots.event(kind, code, i32::from_ne_bytes([e[20], e[21], e[22], e[23]]), scale));
+            self.news()?;
+            let now = self.stage.now();
+            self.wait.take_if(|t| *t <= now);
+            if let Some(i) = self.hands.as_mut().and_then(|h| h.keys.repeated(now)) {
+                self.stage.input(i, now);
             }
+            match self.stage.turn(self.can()) {
+                Do::Draw => {
+                    let mut lost = self.picture().err();
+                    while let Some(l) = lost.take() {
+                        std::thread::sleep(Duration::from_secs_f64(self.losses.again(l, self.stage.now())?));
+                        lost = self.anew().err().map(Lost::ours);
+                    }
+                }
+                // no flip tells the next refresh, the clock does
+                Do::Beat => self.wait = self.loan.as_ref().map(|l| self.stage.now() + 1.0 / l.kms.mode.vrefresh().max(1) as f64),
+                Do::Nothing => {}
+            }
+            self.tell();
+            self.sleep()?;
         }
     }
-}
 
-/// Fingers between two reports of the touchscreen.
-#[derive(Default)]
-struct Slots {
-    at: usize,
-    slots: [Slot; 16],
-    finger: Finger,
-}
+    /// The panel takes a picture.
+    fn can(&self) -> bool {
+        self.on && self.wait.is_none() && self.loan.as_ref().is_some_and(|l| l.next.is_none())
+    }
 
-#[derive(Default, Clone, Copy)]
-struct Slot {
-    x: i32,
-    y: i32,
-    /// down now, and when the last report ended
-    down: bool,
-    was: bool,
-}
-
-impl Slots {
-    fn event(&mut self, kind: u16, code: u16, v: i32, scale: (f32, f32)) -> Vec<Input> {
-        const SLOT: u16 = 0x2f;
-        const TRACKING_ID: u16 = 0x39;
-        let mut out = vec![];
-        match (kind, code) {
-            (3, SLOT) => self.at = (v.max(0) as usize).min(self.slots.len() - 1),
-            (3, TRACKING_ID) => self.slots[self.at].down = v >= 0,
-            (3, ABS_X) => self.slots[self.at].x = v,
-            (3, ABS_Y) => self.slots[self.at].y = v,
-            // SYN_REPORT: what was said since the last one counts together
-            (0, 0) => {
-                for (i, s) in self.slots.iter_mut().enumerate() {
-                    let (who, p) = (Who::Touch(i as i32), vec2(s.x as f32 * scale.0, s.y as f32 * scale.1));
-                    match (s.was, s.down) {
-                        (false, true) => out.extend(self.finger.down(who, p)),
-                        (true, true) => out.extend(self.finger.moved(who, p)),
-                        (true, false) => out.extend(self.finger.up(who)),
-                        (false, false) => {}
-                    }
-                    s.was = s.down;
+    /// What mship-screen says.
+    fn news(&mut self) -> Result<(), String> {
+        for e in self.screen.events() {
+            match e {
+                Event::Lease { fd, on } => {
+                    self.lent(fd, on)?;
+                    self.inside = None;
+                }
+                Event::Kept { on } => {
+                    self.power(on);
+                    self.inside = None;
+                }
+                Event::Gone => self.gone(),
+                Event::Power(on) => self.power(on),
+                Event::Shot => {
+                    let p = self.shot();
+                    self.screen.picture(p);
                 }
             }
-            // SYN_DROPPED: events were lost, nobody knows who is still down
-            (0, 3) => {
-                self.slots = Default::default();
-                out.extend(self.finger.cancel());
+        }
+        Ok(())
+    }
+
+    fn lent(&mut self, fd: OwnedFd, on: bool) -> Result<(), String> {
+        let kms = match Kms::open(fd, None) {
+            Ok(k) => k,
+            Err(e) => {
+                // (it was taken again at once, or the display is starting anew)
+                log::warn!("{e}");
+                std::thread::sleep(Duration::from_millis(200));
+                self.screen.anew();
+                return Ok(());
             }
-            _ => {}
+        };
+        log::info!("the panel is ours{}", if on { "" } else { ", and dark" });
+        if self.glass.as_ref().is_none_or(|g| g.own || g.px != kms.size() || g.layouts != kms.modifiers(FORMAT)) {
+            self.stage.forget();
+            self.glass = None;
         }
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_touchscreens_reports_become_fingers() {
-        let mut s = Slots::default();
-        let mut say = |v: &[(u16, u16, i32)]| v.iter().flat_map(|(k, c, v)| s.event(*k, *c, *v, (0.5, 0.25))).collect::<Vec<_>>();
-        // nothing before the report ends
-        assert_eq!(say(&[(3, 0x2f, 0), (3, 0x39, 7), (3, ABS_X, 100), (3, ABS_Y, 200)]), []);
-        assert_eq!(say(&[(0, 0, 0)]), [Input::Down(vec2(50.0, 50.0))]);
-        // a second finger in the next slot is passed on as one more
-        let b = vec2(450.0, 225.0);
-        let two = [Input::Move(vec2(55.0, 50.0)), Input::Extra(1, crate::input::Touch::Down, b)];
-        assert_eq!(say(&[(3, ABS_X, 110), (3, 0x2f, 1), (3, 0x39, 8), (3, ABS_X, 900), (3, ABS_Y, 900), (0, 0, 0)]), two);
-        let both = [Input::Up(vec2(55.0, 50.0)), Input::Extra(1, crate::input::Touch::Up, b)];
-        assert_eq!(say(&[(3, 0x39, -1), (3, 0x2f, 0), (3, 0x39, -1), (0, 0, 0)]), both);
-        // lost events let go
-        say(&[(3, 0x39, 9), (0, 0, 0)]);
-        assert_eq!(say(&[(0, 3, 0)]), [Input::Cancel]);
+        self.stage.resize(kms.size());
+        self.loan = Some(Loan { kms, fbs: HashMap::new(), stale: vec![], shown: None, next: None, first: true });
+        if self.glass.is_none() {
+            self.anew()?;
+        }
+        self.on = false;
+        self.power(on);
+        Ok(())
     }
 
-    /// The way a picture takes without a window, up to the display controller: drawn into the GPU's memory for screens, and
-    /// the buffers go round. On a render node, which can't show anything: whoever has the display keeps it.
-    /// `MSHIP_TEST_GPU=/dev/dri/renderD128 cargo test -p mship-home --features drm -- --ignored`
-    #[test]
-    #[ignore = "needs a GPU: MSHIP_TEST_GPU"]
-    fn pictures_without_a_window() {
-        let path = std::env::var("MSHIP_TEST_GPU").unwrap();
-        assert!(path.contains("render"), "{path} could take the display");
-        let card = Card(File::options().read(true).write(true).open(path).unwrap());
-        let px = (1080, 2160);
-        let t = Target::new(card, px).unwrap();
-        let gpu = unsafe { Gpu::new(PLATFORM_GBM, t.gbm.as_raw() as *mut _, Some(FORMAT as i32)) }.unwrap();
-        let target = unsafe { gpu.surface(t.surface.as_raw() as *mut _) }.unwrap();
-        let o = Options { theme: None, size: px, inset: 0 };
-        let mut stage = Stage::new(Box::new(crate::sim::Sim::new("3")), &o);
-        stage.resize(px);
-        stage.prepare(|n| gpu.proc(n), px).unwrap();
-        let (mut shown, mut seen) = (None, std::collections::HashSet::new());
-        for _ in 0..8 {
-            stage.pace.spoil();
-            assert_eq!(stage.turn(true), Do::Draw);
-            stage.draw().unwrap();
-            gpu.swap(target).unwrap();
-            let bo = t.picture().unwrap();
-            assert_eq!((bo.width(), bo.height(), bo.format()), (px.0, px.1, FORMAT));
-            seen.insert(bo.as_raw() as usize);
-            // the one before is free as soon as this one is on the panel
-            shown = Some(bo);
+    /// A new context, renderer and surface for the lease there is.
+    fn anew(&mut self) -> Result<(), String> {
+        self.stage.forget();
+        if let Some(l) = &mut self.loan {
+            l.stale.extend(l.fbs.drain().map(|(_, fb)| fb));
+            l.shown = None;
+            // (one on its way tells its flip all the same)
+            l.next = None;
         }
-        assert!(shown.is_some() && seen.len() <= 4, "{} buffers for one panel", seen.len());
+        self.glass = None;
+        let Some(l) = &self.loan else { return Ok(()) };
+        let g = Glass::new(&l.kms)?;
+        self.stage.prepare(|n| g.gpu.proc(n), g.px)?;
+        self.glass = Some(g);
+        Ok(())
+    }
+
+    fn gone(&mut self) {
+        log::info!("the panel is somebody else's");
+        self.power(false);
+        if let Some(l) = self.loan.take() {
+            for fb in l.fbs.into_values().chain(l.stale) {
+                l.kms.rm_fb(fb);
+            }
+            l.kms.forget();
+        }
+        if self.glass.as_ref().is_some_and(|g| g.own) {
+            self.stage.forget();
+            self.glass = None;
+        }
+    }
+
+    /// mship-screen has switched it already, or is about to switch it off.
+    fn power(&mut self, on: bool) {
+        if on == self.on {
+            return;
+        }
+        (self.on, self.wait) = (on, None);
+        if !on {
+            if let Some(i) = self.hands.take().and_then(|mut h| h.cancel()) {
+                self.stage.input(i, self.stage.now());
+            }
+            return;
+        }
+        if let Some(l) = &mut self.loan {
+            // the flip that was under way ended with the panel
+            l.kms.flips();
+            l.kms.flip_pending = false;
+            l.shown = l.next.take().or(l.shown.take());
+            l.first = true;
+        }
+        self.hands = Some(Hands::open());
+        if let Some(i) = &mut self.idle {
+            i.touched(self.stage.now());
+        }
+        // the whole picture, now
+        self.stage.app.owe();
+        self.stage.pace.spoil();
+    }
+
+    /// The stage's scene on the panel.
+    fn picture(&mut self) -> Result<(), Lost> {
+        let (Some(l), Some(g)) = (&mut self.loan, &self.glass) else { return Ok(()) };
+        self.stage.draw().map_err(Lost::ours)?;
+        g.gpu.swap(g.target)?;
+        let bo = g.front().map_err(Lost::ours)?;
+        let key = bo.as_raw() as usize;
+        let fb = match l.fbs.get(&key) {
+            Some(fb) => *fb,
+            None => *l.fbs.entry(key).or_insert(g.framebuffer(&l.kms, &bo).map_err(Lost::ours)?),
+        };
+        match l.kms.commit(fb, g.px.0, g.px.1) {
+            Commit::Ok => l.next = Some(bo),
+            // switched off or taken just now: mship-screen said so before it did it, and that is read first
+            Commit::Failed(e) => {
+                log::debug!("a picture was refused: {e}");
+                self.wait = Some(self.stage.now() + RETRY);
+                self.stage.pace.spoil();
+            }
+            Commit::Drop => {
+                log::warn!("the panel goes back: it refuses every picture");
+                self.wait = Some(self.stage.now() + 1.0);
+                self.stage.pace.spoil();
+                self.screen.anew();
+            }
+        }
+        Ok(())
+    }
+
+    /// For mship-screen and mothershipd.
+    fn tell(&mut self) {
+        let inside = self.stage.app.inside();
+        if self.loan.is_some() && self.inside != Some(inside) {
+            self.screen.inside(inside);
+            self.inside = Some(inside);
+        }
+        let now = self.stage.now();
+        if self.on && self.idle.as_mut().is_some_and(|i| i.over(now)) {
+            // it answers when the panel is dark, after its fade
+            std::thread::spawn(|| {
+                if let Err(e) = mship_core::client::call(Op::ScreenSet { on: false }) {
+                    log::warn!("the screen timeout: mothershipd: {e}");
+                }
+            });
+        }
+    }
+
+    fn sleep(&mut self) -> Result<(), String> {
+        let (now, at) = (self.stage.now(), Instant::now());
+        let screen = self.screen.due().map(|t| now + t.saturating_duration_since(at).as_secs_f64());
+        let lit = self.hands.as_ref().map(|h| h.keys.due());
+        let more = [screen, self.wait, lit.flatten(), self.idle.as_ref().filter(|_| self.on).and_then(Idle::due)].into_iter().flatten().reduce(f64::min);
+        let can = self.can();
+        let mut fds: Vec<(BorrowedFd, i16)> = vec![];
+        let (link, kms) = (self.screen.fd(), self.loan.as_ref().map(|l| l.kms.card.as_fd()));
+        fds.extend(link.map(|f| (f, libc::POLLIN)));
+        fds.extend(kms.map(|f| (f, libc::POLLIN)));
+        let flip = link.is_some() as usize;
+        let hands = fds.len();
+        fds.extend(self.hands.iter().flat_map(Hands::fds).map(|f| (f, libc::POLLIN)));
+        let (flip, touched) = {
+            let ready = self.stage.sleep(can, more, &fds)?;
+            (kms.is_some() && ready[flip], ready[hands..].contains(&true))
+        };
+        if flip
+            && let Some(l) = &mut self.loan
+            && l.kms.flips() > 0
+        {
+            l.kms.flip_pending = false;
+            l.shown = l.next.take().or(l.shown.take());
+            l.stale.drain(..).for_each(|fb| l.kms.rm_fb(fb));
+            if std::mem::take(&mut l.first) {
+                self.screen.shown();
+            }
+        }
+        if touched && let Some(h) = &mut self.hands {
+            let now = self.stage.now();
+            let v = h.read(self.stage.screen.px, self.stage.theme.layout.width_dp, now);
+            if let Some(i) = self.idle.as_mut().filter(|_| !v.is_empty()) {
+                i.touched(now);
+            }
+            v.into_iter().for_each(|i| self.stage.input(i, now));
+        }
+        Ok(())
+    }
+
+    /// The picture on the panel as a PNG, in memory.
+    fn shot(&mut self) -> Result<OwnedFd, String> {
+        let Some(g) = self.glass.as_ref().filter(|_| self.on && self.loan.is_some()) else { return Err("the screen is off".into()) };
+        if self.stage.app.secret() {
+            return Err("a password can be read on it".into());
+        }
+        let png = self.stage.picture(|n| g.gpu.proc(n))?;
+        // SAFETY: a new descriptor that nobody else has
+        let fd = unsafe { libc::memfd_create(c"shot".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!("no memory for the picture: {}", std::io::Error::last_os_error()));
+        }
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        f.write_all(&png).map_err(|e| format!("no memory for the picture: {e}"))?;
+        Ok(f.into())
     }
 }
