@@ -313,8 +313,9 @@ mod tests {
     fn updates_and_installs_are_shown() {
         let mut r = open();
         assert!(r.says("1 update is waiting"), "{:?}", r.texts());
-        r.app.request(Op::StoreInstall { vm: "debian".into() }, Ask::Store);
+        // not Debian: the scene is starting it, and what is busy can't be installed over
+        r.app.request(Op::StoreInstall { vm: "alpine".into() }, Ask::Store);
         r.pass(4.5);
-        assert!(r.says("Debian") && r.says("%"), "{:?}", r.texts());
+        assert!(r.says("Alpine") && r.says("%"), "{:?}", r.texts());
     }
 }
