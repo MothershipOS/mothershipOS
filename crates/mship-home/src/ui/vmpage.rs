@@ -8,16 +8,17 @@ use mship_core::vmconf::{NAME_MAX, check_name};
 use mship_core::vmdata::size_text;
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, rect, vec2};
-use mship_liquid::scene::{Face, Ink, Item, Picture};
+use mship_liquid::scene::{Face, Ink, Item, Layer, Next, Picture};
 use serde_json::Value;
 
 use super::{Kind, Wish};
 use super::cards::{Asked, question};
 use super::field::Field;
-use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row, scaled};
+use super::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, row, scaled, smooth};
 use super::layout::{self, Line};
 use super::pill;
 use super::page::Page;
+use super::pages::check::Notice;
 use super::place::Place;
 use crate::input::{Input, Key};
 use crate::model::{self, State, Vm};
@@ -25,6 +26,8 @@ use crate::model::{self, State, Vm};
 const STEP: u64 = 512;
 /// the counters are asked this often (s)
 const EVERY: f64 = 2.0;
+/// how long the self check's notice grows (s)
+const GROWS_S: f64 = 0.3;
 
 // ------------------------------------------------ pieces
 
@@ -142,9 +145,15 @@ pub struct VmPage {
     /// it is being measured
     sizing: bool,
     usage: Usage,
+    /// the phone's processor cores
+    cores: usize,
+    /// what the self check says about it
+    notice: Notice,
+    /// when that came
+    told: f64,
 }
 
-/// What the state line is written in: as on the pill.
+/// What the state line is written in: as on the pill, but one that is off is as easy to read as the rest of the page.
 fn state_color(v: &Vm, cx: &Cx) -> Color {
     let x = &cx.theme.text;
     match &v.state {
@@ -152,7 +161,7 @@ fn state_color(v: &Vm, cx: &Cx) -> Color {
         State::Failed(_) => x.error,
         State::Running if !v.troubles.is_empty() => x.warn,
         State::Busy(_) => x.warn,
-        State::Off | State::Stopping => x.off,
+        State::Off | State::Stopping => x.dim,
         State::Asleep => x.dim,
         State::Running | State::Starting => x.normal,
     }
@@ -184,7 +193,7 @@ fn stepped(now: Option<u64>, up: bool, most: u64) -> Option<u64> {
 
 impl VmPage {
     pub fn new(id: &str) -> VmPage {
-        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, own: pool::memory_limit(id).is_some(), changed: false, most: pool::vm_size_mb(pool::host_total_mb(), None), asking: None, size: None, sizing: false, usage: Usage::default() }
+        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, own: pool::memory_limit(id).is_some(), changed: false, most: pool::vm_size_mb(pool::host_total_mb(), None), asking: None, size: None, sizing: false, usage: Usage::default(), cores: pool::host_cpus().len().max(1), notice: Notice::of_vm(id), told: 0.0 }
     }
 
     fn name<'a>(&'a self, v: &'a Vm) -> &'a str {
@@ -252,8 +261,7 @@ impl VmPage {
         let tall = tall_name + 6.0 + state.iter().map(|l| l.size.y).sum::<f32>();
         let h = tall.max(64.0);
         let top = at.y + (h - tall) / 2.0;
-        let bright = if off && !editing { t.text.off } else { t.text.bright };
-        out.lines("vm-name", &self.id, &moved_down(ls, top), cx.ink(bright));
+        out.lines("vm-name", &self.id, &moved_down(ls, top), cx.ink(t.text.bright));
         out.lines("vm-state", &self.id, &moved_down(state, top + tall_name + 6.0), soft(cx, state_color(v, cx)));
 
         let side = rect(at.right() - 44.0, at.y + h / 2.0 - 22.0, 44.0, 44.0);
@@ -329,8 +337,15 @@ impl VmPage {
         let t = cx.theme;
         let mut all: Vec<(String, Color)> = vec![];
         if let State::Failed(why) = &v.state {
-            let why = if why == model::NO_REASON { "It ended while it started, and didn't say why." } else { why };
+            let why = match v.last_stop.as_deref() {
+                _ if why == model::NO_REASON => "It ended while it started, and didn't say why.",
+                Some("killed") => "It hung and was killed. What it had not saved is lost.",
+                _ => why,
+            };
             all.push((why.into(), t.text.error));
+        }
+        if v.state == State::Off && v.last_stop.as_deref() == Some("unplugged") {
+            all.push(("It didn't shut down, so its power was cut. What it had not saved is lost.".into(), t.text.warn));
         }
         all.extend(v.troubles.iter().map(|(what, why)| (format!("{what}: {why}"), t.text.warn)));
         let mut y = at.y;
@@ -346,20 +361,41 @@ impl VmPage {
         if all.is_empty() { 0.0 } else { y - 8.0 - at.y }
     }
 
+    /// What the self check says. It comes a moment after the page: it grows in, and what is below it isn't moved by a leap.
+    fn notice(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        let place = rect(at.x, at.y + 20.0, at.w, 0.0);
+        let k = smooth(((cx.now - self.told) / GROWS_S).clamp(0.0, 1.0) as f32);
+        let h = if k < 1.0 { self.notice.draw(cx, &mut Out::default(), place) } else { self.notice.draw(cx, out, place) };
+        if h <= 0.0 {
+            return 0.0;
+        }
+        let h = (20.0 + h - 12.0) * k;
+        if k < 1.0 {
+            out.due(Next::Now);
+            out.push(Layer { clip: Some(rect(0.0, at.y, cx.m.size.x, h)), feather: 12.0, opacity: k, ..Layer::default() });
+            self.notice.draw(cx, out, place);
+            out.pop();
+        }
+        h
+    }
+
     /// CPU, memory and GPU: three vessels.
     fn tiles(&mut self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
         let t = cx.theme;
         let full = self.memory(v).unwrap_or(self.most) as f32;
         let u = &mut self.usage;
         let percent = |p: Option<f32>| p.map_or("–".to_string(), |p| format!("{p:.0}%"));
+        // the CPU's is that of one core: what all of them make is said below
+        let cores = self.cores as f32 * 100.0;
         let tiles = [
-            ("CPU", percent(u.cpu), u.cpu.map_or(0.0, |p| p / 400.0)),
-            ("Memory", u.mem.map_or("–".to_string(), |m| format!("{:.1} GB", m / 1024.0)), u.mem.map_or(0.0, |m| m / full)),
-            ("GPU", percent(u.gpu), u.gpu.map_or(0.0, |p| p / 100.0)),
+            ("CPU", percent(u.cpu), u.cpu.map_or(0.0, |p| p / cores), format!("of {cores:.0}%")),
+            ("Memory", u.mem.map_or("–".to_string(), |m| format!("{:.1} GB", m / 1024.0)), u.mem.map_or(0.0, |m| m / full), format!("of {}", gigabytes(full as u64))),
+            ("GPU", percent(u.gpu), u.gpu.map_or(0.0, |p| p / 100.0), "of 100%".to_string()),
         ];
-        let (gap, h) = (8.0, 84.0);
+        let small = layout::height(&cx.m, Face::Small, t.text.small_dot);
+        let (gap, h) = (8.0, 84.0 + small);
         let w = (at.w - 2.0 * gap) / 3.0;
-        for (i, (word, value, want)) in tiles.into_iter().enumerate() {
+        for (i, (word, value, want, of)) in tiles.into_iter().enumerate() {
             let r = rect(at.x + i as f32 * (w + gap), at.y, w, h);
             let want = want.clamp(0.0, 1.0);
             // the first value is simply there: only what changes moves
@@ -377,7 +413,8 @@ impl VmPage {
             let who = format!("{}/{word}", self.id);
             let big = layout::height(&cx.m, Face::Bold, t.text.name_dot);
             centred(cx, out, &format!("tile/{who}"), word, rect(r.x, r.y + 10.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
-            let top = (r.y + 10.0 + bar.y - big) / 2.0 + 6.0;
+            let top = (r.y + 10.0 + bar.y - small - big) / 2.0 + 6.0;
+            centred(cx, out, &format!("tile-of/{who}"), &of, rect(r.x, bar.y - small - 5.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
             let who = if known { who } else { who + "/none" };
             centred(cx, out, &format!("tile-value/{who}"), &value, rect(r.x, top, r.w, 0.0), Face::Bold, t.text.name_dot, t.text.bright, 1);
         }
@@ -388,38 +425,38 @@ impl VmPage {
     fn memory_card(&self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
         let t = cx.theme;
         let mb = self.memory(v);
+        let all = || format!("up to {}", gigabytes(self.most));
         let sub = match mb {
-            _ if v.running && self.changed => "at next start",
-            None => "shares all there is",
-            Some(_) if self.own => "by you",
-            Some(_) => "by its package",
+            // it has the old limit until it starts again
+            Some(_) if v.running && self.changed => "at most this, from its next start".to_string(),
+            None if v.running && self.changed => format!("{}, from its next start", all()),
+            Some(_) if v.running => "at most this; a change counts from its next start".into(),
+            None if v.running => format!("{}, shared; a change counts from its next start", all()),
+            None => format!("{}, shared with the other VMs", all()),
+            Some(_) if self.own => "at most this, set by you".into(),
+            Some(_) => "at most this, set by its package".into(),
         };
-        // two steps at the right, the limit between them
-        let plus = rect(at.right() - 8.0 - 48.0, 0.0, 48.0, 48.0);
-        let minus = rect(plus.x - 68.0 - 48.0, 0.0, 48.0, 48.0);
+        // the words, below them the two steps with the limit between: beside each other there is no room for both
         let x = at.x + 46.0;
-        let wide = minus.x - 6.0 - x;
+        let wide = at.right() - 14.0 - x;
         let title = layout::lines(&cx.m, "Memory limit", vec2(x, 0.0), Face::Bold, t.text.body_dot, wide, 1);
-        let sub = layout::lines(&cx.m, sub, vec2(x, 0.0), Face::Small, t.text.small_dot, wide, 3);
+        let sub = layout::lines(&cx.m, &sub, vec2(x, 0.0), Face::Small, t.text.small_dot, wide, 3);
         let tall: f32 = title.iter().chain(&sub).map(|l| l.size.y).sum::<f32>() + 2.0;
-        let h = (tall + 24.0).max(72.0);
+        let h = 12.0 + tall + 8.0 + 48.0 + 10.0;
         card(cx, out, rect(at.x, at.y, at.w, h), None);
-        out.symbol("memory", rect(at.x + 14.0, at.y + h / 2.0 - 11.0, 22.0, 22.0), t.text.normal, 1.0);
-        let top = at.y + (h - tall) / 2.0;
+        out.symbol("memory", rect(at.x + 14.0, at.y + 12.0 + tall / 2.0 - 11.0, 22.0, 22.0), t.text.normal, 1.0);
+        let top = at.y + 12.0;
         let title_h = title.first().map_or(0.0, |l| l.size.y);
         out.lines("page-memory", &self.id, &moved_down(title, top), cx.ink(t.text.normal));
         out.lines("page-memory-sub", &self.id, &moved_down(sub, top + title_h + 2.0), soft(cx, t.text.dim));
-        let y = at.y + (h - 48.0) / 2.0;
-        let (minus, plus) = (Rect { y, ..minus }, Rect { y, ..plus });
+        let y = top + tall + 8.0;
+        let (minus, plus) = (rect(x - 4.0, y, 48.0, 48.0), rect(at.right() - 10.0 - 48.0, y, 48.0, 48.0));
         stepper(cx, out, minus, false, (mb != Some(GUEST_MIN_MB)).then_some(Act::Page("less")));
         stepper(cx, out, plus, true, mb.map(|_| Act::Page("more")));
         let value = mb.map_or("no limit".to_string(), gigabytes);
-        // "no limit" takes two lines
-        let between = rect(minus.right() + 1.0, 0.0, plus.x - minus.right() - 2.0, 0.0);
-        let n = layout::lines(&cx.m, &value, vec2(0.0, 0.0), Face::Bold, t.text.body_dot, between.w, 2).len() as f32;
-        let line = layout::height(&cx.m, Face::Bold, t.text.body_dot);
-        let between = Rect { y: at.y + (h - n * line) / 2.0, ..between };
-        centred(cx, out, &format!("limit/{}", self.id), &value, between, Face::Bold, t.text.body_dot, t.text.bright, 2);
+        let line = layout::height(&cx.m, Face::Bold, t.text.name_dot);
+        let between = rect(minus.right(), y + (48.0 - line) / 2.0, plus.x - minus.right(), 0.0);
+        centred(cx, out, &format!("limit/{}", self.id), &value, between, Face::Bold, t.text.name_dot, t.text.bright, 1);
         h
     }
 
@@ -456,6 +493,26 @@ impl VmPage {
 
     fn remove_row(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         row(cx, out, at, "remove", "Remove", "deletes it with all its data", cx.theme.text.error, Some(Act::Page("remove")))
+    }
+
+    /// How far its update is, or what a newer package would change.
+    fn update_sub(&self, cx: &Cx, v: &Vm) -> String {
+        let store = cx.model.store.as_ref();
+        if let Some(j) = store.and_then(|s| s.jobs.get(&self.id)) {
+            return match j.phase.as_str() {
+                "downloading" if j.total > 0 => format!("{} %, {} of {}", j.done.min(j.total) * 100 / j.total, size_text(j.done), size_text(j.total)),
+                "downloading" => "downloading".into(),
+                _ => j.detail.clone(),
+            };
+        }
+        let new = v.update.as_deref().unwrap_or_default();
+        let old = store.and_then(|s| s.installed.get(&self.id)).map_or("", String::as_str);
+        match (old, new) {
+            (_, "") => "a newer package".into(),
+            ("", new) => format!("version {new}"),
+            (old, new) if old == new => format!("a newer package of {new}"),
+            (old, new) => format!("{old} to {new}"),
+        }
     }
 
     /// Rates need two readings.
@@ -504,6 +561,7 @@ impl Page for VmPage {
         if h > 0.0 {
             y += 12.0 + h;
         }
+        y += self.notice(cx, out, rect(at.x, y, at.w, 0.0));
         if measured(v) {
             y += 12.0;
             y += self.tiles(cx, out, v, rect(at.x, y, at.w, 0.0));
@@ -519,27 +577,35 @@ impl Page for VmPage {
             let title = if i.failed { "Retry the update" } else { "Updating…" };
             let act = (i.failed && is_off(v)).then_some(Act::Page("update"));
             let color = if i.failed { t.text.error } else { t.text.bright };
-            let sub = match i.progress {
-                Some(p) if !i.failed => format!("{} {:.0}%", i.detail, p * 100.0),
-                _ => i.detail.clone(),
-            };
-            y += row(cx, out, r(y), "update", title, &sub, color, act) + 8.0;
-        } else if let Some(version) = &v.update {
-            let version = if version.is_empty() { "a new version".to_string() } else { format!("version {version}") };
-            let (sub, act) = if is_off(v) { (version, Some(Act::Page("update"))) } else { (format!("{version}: stop it first"), None) };
+            y += row(cx, out, r(y), "update", title, &self.update_sub(cx, v), color, act) + 8.0;
+        } else if v.update.is_some() {
+            let sub = self.update_sub(cx, v);
+            let (sub, act) = if is_off(v) { (sub, Some(Act::Page("update"))) } else { (format!("{sub}: stop it first"), None) };
             y += row(cx, out, r(y), "update", "Update", &sub, t.text.bright, act) + 8.0;
         }
         out.sure(&Act::Page("update"));
         y += row(cx, out, r(y), "hardware", "Hardware", "what of the phone it may use", t.text.normal, Some(Act::Page("hardware"))) + 8.0;
         y += self.memory_card(cx, out, v, r(y));
-        if is_off(v) {
-            let sub = "makes its disk and files again as its package says; your data stays";
-            y += 8.0;
-            y += row(cx, out, r(y), "repair", "Repair", sub, t.text.normal, Some(Act::Page("repair")));
-            // apart from the rest
-            y += 24.0;
-            y += self.remove_row(cx, out, r(y));
-        }
+        // only what is off can be repaired or removed: until then the two say what they wait for
+        let wait = match v.state {
+            _ if is_off(v) => None,
+            State::Busy(_) => Some("when it is done"),
+            _ => Some("stop it first"),
+        };
+        y += 8.0;
+        y += match wait {
+            None => {
+                let sub = "makes its disk and files again as its package says; your data stays";
+                row(cx, out, r(y), "repair", "Repair", sub, t.text.normal, Some(Act::Page("repair")))
+            }
+            Some(w) => row(cx, out, r(y), "repair", "Repair", w, t.text.dim, None),
+        };
+        // apart from the rest
+        y += 24.0;
+        y += match wait {
+            None => self.remove_row(cx, out, r(y)),
+            Some(w) => row(cx, out, r(y), "remove", "Remove", w, t.text.dim, None),
+        };
         y + 4.0 - at.y
     }
 
@@ -622,7 +688,11 @@ impl Page for VmPage {
         editing
     }
 
-    fn answer(&mut self, _cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
+    fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
+        if self.notice.answer(name, &r) {
+            self.told = cx.now;
+            return;
+        }
         match (name, r) {
             ("resources", Ok(v)) => {
                 if let Ok(r) = serde_json::from_value::<Resources>(v) {
@@ -640,14 +710,13 @@ impl Page for VmPage {
                 fx.error(e);
             }
             ("size", r) => (self.size, self.sizing) = (r.ok().and_then(|v| serde_json::from_value::<VmSize>(v).ok()).map(|s| s.bytes), false),
-            // the store's state is read again: the install shows at once
-            ("update", Ok(_)) => fx.ask(Op::StoreStatus, ""),
             ("update", Err(e)) => fx.error(e),
             _ => {}
         }
     }
 
     fn tick(&mut self, cx: &Cx, fx: &mut Fx) -> Option<f64> {
+        self.notice.ask(fx);
         if !cx.model.vm(&self.id).is_some_and(measured) {
             self.usage = Usage::default();
             return None;
@@ -807,10 +876,11 @@ mod tests {
     }
 
     #[test]
-    fn a_running_vm_has_no_remove_and_no_repair() {
+    fn a_running_vm_says_that_it_must_stop_before_it_is_repaired_or_removed() {
         let mut r = Run::vm("3", "pixelos");
         assert!(r.has(Act::Sleep("pixelos".into())) && r.has(Act::Stop("pixelos".into())) && r.has(Act::Show("pixelos".into())));
-        assert!(!r.has(Act::Page("remove")) && !r.has(Act::Page("repair")) && !r.says("Repair"));
+        assert!(!r.has(Act::Page("remove")) && !r.has(Act::Page("repair")));
+        assert!(r.says("Repair") && r.says("Remove") && r.says("stop it first"));
     }
 
     #[test]
@@ -854,6 +924,70 @@ mod tests {
     }
 
     #[test]
+    fn a_vm_whose_power_was_cut_says_what_is_lost_until_it_starts_again() {
+        let mut r = Run::vm("cut", "sailfish");
+        assert!(r.says("so its power was") && r.says("had not saved is lost"), "{:?}", r.texts());
+        r.tap(Act::Start("sailfish".into()));
+        r.pass(8.0);
+        r.edit("sailfish");
+        assert!(!r.says("so its power was"), "{:?}", r.texts());
+        assert!(Run::vm("cut", "work").says("It hung and was killed."));
+    }
+
+    #[test]
+    fn the_self_checks_problems_of_a_vm_are_on_its_page_and_open_the_check() {
+        let mut r = Run::vm("3", "sailfish");
+        assert_eq!(r.asked_for(|o| *o == Op::CheckRun), 1);
+        r.pass(3.0);
+        assert!(r.says("Needs attention") && r.says("can't start"), "{:?}", r.texts());
+        assert_eq!(r.asked_for(|o| *o == Op::CheckRun), 1, "once");
+        r.tap(Act::Go(Place::Check));
+        r.pass(1.0);
+        assert!(r.place() == Some(Place::Check));
+        let mut r = Run::vm("3", "ubuntu");
+        r.pass(3.0);
+        assert!(!r.says("Needs attention"), "{:?}", r.texts());
+    }
+
+    #[test]
+    fn the_notice_grows_in_and_the_rows_below_it_stay_where_they_are() {
+        let mut r = Run::new("3");
+        r.act(Act::Edit("sailfish".into()));
+        let (mut last, mut most) = (None::<(f32, f32)>, 0.0f32);
+        for _ in 0..240 {
+            r.now += 1.0 / 60.0;
+            r.frame();
+            let s = r.app.sheet.as_ref().unwrap();
+            let Some(y) = r.find(&Act::Page("repair")).map(|h| h.rect.y).filter(|_| s.up()) else { continue };
+            if let Some((l, h)) = last {
+                assert!((y - l).abs() < 2.0 && (s.at.h - h).abs() < 30.0, "{l} {y}, {h} {}", s.at.h);
+                most = most.max(s.at.h - h);
+            }
+            last = Some((y, s.at.h));
+        }
+        assert!(r.says("Needs attention") && most > 1.0, "it grew while the sheet was up");
+    }
+
+    #[test]
+    fn a_size_nobody_knows_leaves_no_line() {
+        let mut r = Run::vm("3", "sailfish");
+        r.act(Act::Page("remove"));
+        let vm = |r: &Run| r.app.model.vm("sailfish").unwrap().clone();
+        let mut p = VmPage::new("sailfish");
+        (p.asking, p.sizing) = (Some(Asks::Remove), true);
+        let v = vm(&r);
+        let high = |p: &VmPage, r: &Run| {
+            let cx = Cx { model: &r.app.model, theme: &r.app.theme, m: r.app.metrics, now: r.now, dt: 0.0, presses: &[], touch: Default::default() };
+            p.question(&cx, &mut Out::default(), &v, Asks::Remove, mship_liquid::geom::rect(0.0, 0.0, 340.0, 0.0))
+        };
+        let waits = high(&p, &r);
+        p.size = Some(3 << 30);
+        assert_eq!(high(&p, &r), waits, "the number comes without a jump");
+        (p.size, p.sizing) = (None, false);
+        assert!(high(&p, &r) < waits - 10.0);
+    }
+
+    #[test]
     fn repair_update_and_hardware() {
         let mut r = Run::vm("states", "sailfish");
         r.tap(Act::Page("hardware"));
@@ -869,8 +1003,10 @@ mod tests {
         assert!(r.says("repairing") && r.says("One moment") && !r.has(Act::Page("remove")));
         r.pass(4.0);
         assert!(r.says("is repaired"));
+        assert!(r.says(" to ") || r.says("a newer package of"), "{:?}", r.texts());
         r.tap(Act::Page("update"));
         r.pass(3.0);
+        assert!(r.says(" %, "), "{:?}", r.texts());
         assert!(r.says("Updating") && !r.has(Act::Page("update")), "{:?}", r.texts());
     }
 

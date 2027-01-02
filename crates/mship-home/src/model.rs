@@ -64,6 +64,8 @@ pub struct Vm {
     pub state: State,
     /// also true in a few states that don't say so: one that failed to stop, one that stops
     pub running: bool,
+    /// how its last stop ended, until it starts again (as in `VmInfo`)
+    pub last_stop: Option<String>,
     /// it has the phone's screen, or the external one
     pub shown: bool,
     pub image: Option<Image>,
@@ -300,6 +302,7 @@ impl Feed {
                 package_name: v.package_name.clone().unwrap_or_else(|| v.name.clone()),
                 state: self.state(v),
                 running: v.running,
+                last_stop: v.last_stop.clone(),
                 shown: v.running && (has("display", id) || has("display-ext", id)),
                 image: Some(crate::icons::vm(id, None, icon, Some(&std::path::Path::new(VMS).join(id)))),
                 troubles: if v.running { self.handover.iter().flat_map(|o| o.troubles(id)).map(|(g, why)| (label(g), why.to_string())).collect() } else { vec![] },

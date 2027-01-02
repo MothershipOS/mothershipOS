@@ -191,6 +191,12 @@ impl Sim {
                 v[5].last_stop = Some("failed");
                 v
             }
+            // two that didn't shut down when they were told to
+            "cut" => {
+                let mut v = vec![pixel().running(), sailfish(), Vm::new("work", "Work")];
+                (v[1].last_stop, v[2].last_stop) = (Some("unplugged"), Some("killed"));
+                v
+            }
             _ => vec![pixel().running(), ubuntu().asleep(), sailfish()],
         };
         let mut sim = Sim {

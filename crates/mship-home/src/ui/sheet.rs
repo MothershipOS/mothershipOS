@@ -31,6 +31,8 @@ pub struct Sheet {
     pub scroll: Scroll,
     /// the page's height
     height: Option<Glide>,
+    /// the page changes its height from frame to frame
+    grows: bool,
     /// where the finger was that asked for what it shows
     from: Vec2,
     pub closing: bool,
@@ -57,6 +59,8 @@ const GRIP: f32 = 64.0;
 const FLICK: f32 = 600.0;
 /// one page to the next
 const FADE_S: f32 = 0.12;
+/// a page whose height changes by less than this (dp) in one frame is moving it itself
+const STEP: f32 = 40.0;
 
 impl Sheet {
     pub fn new(page: Box<dyn Page>, of: Of, serial: u64) -> Sheet {
@@ -67,6 +71,7 @@ impl Sheet {
             down: None,
             scroll: Scroll::default(),
             height: None,
+            grows: false,
             from: Vec2::default(),
             closing: false,
             held: false,
@@ -159,6 +164,14 @@ impl Sheet {
         }
         let wide = wide(cx);
         let view = self.page.view();
+        if self.grows && self.height.as_ref().is_some_and(Glide::resting) {
+            // measured before it is drawn: what is below the part that grows stays where it is
+            let h = self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut Out::default(), rect(SIDE, 0.0, wide, 0.0));
+            self.grows = self.height.as_ref().is_some_and(|s| (s.target() - h).abs() > 0.01);
+            if self.grows {
+                self.height = Some(Glide::at(h));
+            }
+        }
         if self.height.is_none() || self.last.1 != view {
             self.from = cx.touch.at;
         }
@@ -242,7 +255,9 @@ impl Sheet {
         if let Some(s) = &mut self.height
             && (s.target() - h).abs() > 0.01
         {
-            s.go(h, t.motion.sheet_up);
+            // the page moves it itself in small steps: followed at once; a leap is made smooth
+            self.grows = s.resting() && (s.target() - h).abs() < STEP;
+            if self.grows { *s = Glide::at(h) } else { s.go(h, t.motion.sheet_up) }
             out.due(Next::Now);
         }
         out.solid(rect(r.center().x - 18.0, r.y + 9.0, 36.0, 4.0), 2.0, t.text.dim.alpha(0.7));
