@@ -13,16 +13,16 @@
 //! - `many`: 60 networks, 30 Bluetooth devices, 40 VMs in the store
 
 mod bt;
+mod hardware;
+mod phone;
+mod region;
 mod wifi;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::BorrowedFd;
 
 use mship_core::api::*;
-use mship_core::handle::{GroupState, Lend, Progress, Report};
-use mship_core::status::*;
 use mship_core::vmconf::check_name;
-use mship_core::vmdata::VMS;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -37,16 +37,7 @@ const REPAIR_S: f64 = 3.0;
 const REMOVE_S: f64 = 2.0;
 const DOWNLOAD_S: f64 = 8.0;
 const UNPACK_S: f64 = 3.0;
-/// s for one percent of battery
-const DRAIN_S: f64 = 120.0;
-const CHARGE_S: f64 = 30.0;
 const LAB_WHY: &str = "Lab can't start: its disk is not what its package made it";
-/// (group, label, lend)
-const GROUPS: &[(&str, &str, Lend)] = &[
-    ("display", "Screen and touch", Lend::WhileShown),
-    ("audio", "Sound", Lend::WhileRunning),
-    ("wifi-5g", "Wi-Fi 5 GHz", Lend::WhileRunning),
-];
 /// what the store has: (id, name, summary, MB)
 const STORE: &[(&str, &str, &str, u64)] = &[
     ("pixelos", "PixelOS", "Android for phones", 1900),
@@ -81,6 +72,10 @@ enum Do {
     Handle(Ticket, Op),
     Wifi(wifi::Later),
     Bt(bt::Later),
+    /// the screen comes on again
+    ScreenOn,
+    /// a group lent a moment ago has got as far as it gets
+    Settled,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +142,7 @@ pub struct Sim {
     subscribed: BTreeSet<Topic>,
     wifi: wifi::Wifi,
     bt: bt::Bt,
+    phone: phone::Phone,
     now: f64,
     connected: bool,
     seen: bool,
@@ -158,16 +154,10 @@ pub struct Sim {
     sent: BTreeMap<Topic, Value>,
 
     vms: Vec<Vm>,
-    /// who has the display: "host" or a VM's folder
-    screen: String,
+    hardware: hardware::Hardware,
     installs: BTreeMap<String, Install>,
-    /// battery % at `battery_since`, and whether it charges
-    battery: u32,
-    battery_since: f64,
-    charging: bool,
-    brightness: u32,
     menus: u64,
-    clock24: bool,
+    region: region::Region,
 }
 
 impl Sim {
@@ -212,12 +202,13 @@ impl Sim {
             }
             _ => vec![pixel().running(), ubuntu().asleep(), sailfish()],
         };
-        Sim {
+        let mut sim = Sim {
             down: scene == "down",
             slow: scene == "slow",
             subscribed: BTreeSet::new(),
             wifi: wifi::Wifi::new(scene == "offline", scene == "many"),
             bt: bt::Bt::new(scene == "bare", scene == "many"),
+            phone: phone::Phone::new(scene == "bare", scene == "states"),
             now: 0.0,
             connected: false,
             seen: true,
@@ -227,20 +218,18 @@ impl Sim {
             out: vec![],
             sent: BTreeMap::new(),
             vms,
-            screen: "host".into(),
+            hardware: hardware::Hardware::new(scene == "bare"),
             installs: BTreeMap::new(),
-            battery: 76,
-            battery_since: 0.0,
-            charging: false,
-            brightness: 60,
             menus: 0,
-            clock24: true,
-        }
+            region: region::Region::new(),
+        };
+        sim.lend_at_start();
+        sim
     }
 
     /// Start with this battery.
     pub fn battery(mut self, percent: u32, charging: bool) -> Sim {
-        (self.battery, self.charging) = (percent, charging);
+        self.phone.set_battery(0.0, percent, charging);
         self
     }
 
@@ -273,14 +262,14 @@ impl Sim {
         if v.running { Ok(v) } else { Err(format!("{id} is not running")) }
     }
 
-    /// A VM holds this group now.
-    fn lent(&self, _group: &str) -> bool {
-        false
-    }
-
-    fn release(&mut self, id: &str) {
-        if self.screen == id {
-            self.screen = "host".into();
+    /// Before the phone goes off: every running VM is shut down.
+    fn stop_all(&mut self) {
+        let running: Vec<String> = self.vms.iter().filter(|v| v.running && v.busy.is_none()).map(|v| v.id.clone()).collect();
+        for id in running {
+            if let Ok(v) = self.vm(&id) {
+                v.busy = Some("stopping");
+            }
+            self.plan(self.now + STOP_S, Do::Stopped(id));
         }
     }
 
@@ -297,6 +286,7 @@ impl Sim {
                     self.answer(ticket, Err(LAB_WHY.into()));
                 } else {
                     v.running = true;
+                    self.lend_running(&id);
                 }
             }
             Do::Stopped(id) => {
@@ -305,7 +295,11 @@ impl Sim {
                 }
                 self.release(&id);
             }
-            Do::ScreenBack(id) => self.release(&id),
+            Do::ScreenBack(id) => {
+                if self.hardware.holder("display") == Some(id.as_str()) {
+                    self.screen_off();
+                }
+            }
             Do::Repaired(id, ticket) => {
                 if let Ok(v) = self.vm(&id) {
                     (v.busy, v.last_stop) = (None, None);
@@ -313,6 +307,7 @@ impl Sim {
                 self.answer(ticket, Ok(json!({})));
             }
             Do::Removed(id, ticket) => {
+                self.forget_assignments(&id);
                 self.vms.retain(|v| v.id != id);
                 self.answer(ticket, Ok(json!({})));
             }
@@ -330,10 +325,12 @@ impl Sim {
                     self.release(&id);
                 }
             }
-            Do::Script(Script::Charger(on)) => (self.battery, self.battery_since, self.charging) = (self.percent(t), t, on),
+            Do::Script(Script::Charger(on)) => self.phone.plug(t, on),
             Do::Handle(ticket, op) => self.handle(ticket, op),
             Do::Wifi(what) => self.wifi_later(what),
             Do::Bt(what) => self.bt_later(what),
+            Do::ScreenOn => self.phone.screen_on = true,
+            Do::Settled => {}
         }
     }
 
@@ -358,14 +355,16 @@ impl Sim {
             }
             Op::PowerGet => Ok(self.topic(Topic::Power)),
             Op::VmList => Ok(self.topic(Topic::Vms)),
-            Op::HandlesList => Ok(self.topic(Topic::Handles)),
-            Op::HandoverStatus => to(self.handover().holders),
-            Op::HandoverStates => to(self.handover().states),
-            Op::HandoverAssoc => to(self.handover().assoc),
-            Op::HandoverTake { .. } => {
-                self.screen = "host".into();
-                to(self.handover().holders)
-            }
+            op @ (Op::HandlesList
+            | Op::HandoverStatus
+            | Op::HandoverStates
+            | Op::HandoverAssoc
+            | Op::HandoverGive { .. }
+            | Op::HandoverTake { .. }
+            | Op::HandoverRelease { .. }
+            | Op::HandoverToggle
+            | Op::HandoverScreen { .. }
+            | Op::HandoverAssign { .. }) => self.hardware_op(op),
             Op::VmStart { vm } => match self.vm(&vm).map(|v| (v.running, v.busy)) {
                 Ok((true, _)) => Err(format!("{vm} is already running")),
                 Ok((_, Some(b))) => Err(format!("{vm} is {b}")),
@@ -389,14 +388,14 @@ impl Sim {
             }),
             Op::VmShow { vm } => self.vm(&vm).map(|v| (v.running, std::mem::take(&mut v.asleep))).and_then(|(running, _)| {
                 if running {
-                    self.screen = vm.clone();
-                    self.later.retain(|(_, d)| !matches!(d, Do::ScreenBack(_)));
-                    self.plan(now + SHOWN_S, Do::ScreenBack(vm));
+                    self.show(&vm);
                 }
                 done()
             }),
             Op::VmSleep { vm, .. } => self.live(&vm).map(|v| v.asleep = true).and_then(|()| {
-                self.release(&vm);
+                if self.hardware.holder("display") == Some(vm.as_str()) {
+                    self.screen_off();
+                }
                 done()
             }),
             Op::VmWake { vm, .. } => self.vm(&vm).and_then(|v| if std::mem::take(&mut v.asleep) { done() } else { Err(format!("{vm} is not asleep")) }),
@@ -413,7 +412,25 @@ impl Sim {
                 self.vm(&vm).map(|_| ()).and_then(|()| to(VmSize { bytes: (mb * 3) << 20 }))
             }
             Op::VmMemory { vm, mb } => self.vm(&vm).map(|v| v.memory_mb = mb).and_then(|()| done()),
-            Op::Resources => to(self.resources()),
+            op @ (Op::BatteryStatus
+            | Op::BatterySet { .. }
+            | Op::BrightnessSet { .. }
+            | Op::ScreenStatus
+            | Op::ScreenSet { .. }
+            | Op::ScreenToggle
+            | Op::PowerStatus
+            | Op::PowerSet { .. }
+            | Op::SshStatus
+            | Op::SshSet { .. }
+            | Op::SshPasswd { .. }
+            | Op::SshAddKey { .. }
+            | Op::CpuStatus
+            | Op::CpuGuard
+            | Op::CpuProfile { .. }
+            | Op::CpuSet { .. }
+            | Op::Resources
+            | Op::PowerOff
+            | Op::Reboot) => self.phone_op(op),
             Op::StoreStatus => to(self.store_status()),
             Op::StoreList => to(StoreList {
                 url: "https://store.example".into(),
@@ -433,17 +450,9 @@ impl Sim {
                 error: None,
             }),
             Op::StoreInstall { vm } => self.install(&vm).and_then(|()| to(self.store_status())),
-            Op::RegionStatus => to(RegionStatus {
-                conf: RegionConf { country: "00".into(), clock24: self.clock24 },
-                timezone: "Etc/UTC".into(),
-                wifi_regdom: None,
-                time: String::new(),
-            }),
-            Op::RegionClock24 { on } => {
-                self.clock24 = on;
-                done()
+            op @ (Op::RegionStatus | Op::RegionCountries | Op::RegionCountry { .. } | Op::RegionTimezone { .. } | Op::RegionClock24 { .. }) => {
+                self.region_op(op)
             }
-            Op::BatteryStatus => to(self.host().battery),
             op @ (Op::WifiStatus
             | Op::WifiScan
             | Op::WifiConnect { .. }
@@ -465,11 +474,6 @@ impl Sim {
                 Some(r) => r,
                 None => return,
             },
-            Op::BrightnessSet { percent } => {
-                self.brightness = percent.min(100);
-                done()
-            }
-            Op::ScreenSet { .. } | Op::PowerOff | Op::Reboot => done(),
             _ => Err("the simulation doesn't know this request".into()),
         };
         self.answer(t, r);
@@ -500,59 +504,6 @@ impl Sim {
     }
 
     // ------------------------------------------------ state
-
-    fn percent(&self, t: f64) -> u32 {
-        let gone = (t - self.battery_since).max(0.0);
-        if self.charging {
-            (self.battery + (gone / CHARGE_S) as u32).min(100)
-        } else {
-            self.battery.saturating_sub((gone / DRAIN_S) as u32).max(1)
-        }
-    }
-
-    /// When the battery's percentage changes next.
-    fn battery_due(&self) -> Option<f64> {
-        let (step, end) = if self.charging { (CHARGE_S, 100) } else { (DRAIN_S, 1) };
-        let n = ((self.now - self.battery_since) / step).floor() + 1.0;
-        (self.percent(self.now) != end).then(|| self.battery_since + n * step)
-    }
-
-    fn host(&self) -> HostStatus {
-        HostStatus {
-            wifi: self.wifi_status(),
-            owners: BTreeMap::from([("wifi".to_string(), self.wifi.owner.clone())]),
-            brightness: self.brightness,
-            battery: BatteryStatus {
-                present: true,
-                capacity: Some(self.percent(self.now).into()),
-                status: Some(if self.charging && self.percent(self.now) == 100 { "Full" } else if self.charging { "Charging" } else { "Discharging" }.into()),
-                temp: 31.0,
-                charger: Some(Charger { online: self.charging, ..Default::default() }),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
-    fn resources(&self) -> Resources {
-        let t = self.now;
-        // a slow swing between 0 and 1, different for each VM
-        let swing = |i: usize| ((t / 7.0 + i as f64).sin() + 1.0) / 2.0;
-        let vms: Vec<_> = self
-            .vms
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.running)
-            .map(|(i, v)| VmResources {
-                dir: v.id.clone(),
-                name: v.name().into(),
-                ticks: if v.asleep { 1000 } else { (t * (8.0 + 2.0 * i as f64) + 40.0 * swing(i)) as u64 },
-                pss_kb: 900_000 + 300_000 * i as u64 + (60_000.0 * swing(i)) as u64,
-                gpu_ns: if v.asleep { 0 } else { (t * 5e7 + 2e7 * swing(i)) as u64 },
-            })
-            .collect();
-        Resources { t, gpu_ns: vms.iter().map(|v| v.gpu_ns).sum(), venus_hz: 0, vms }
-    }
 
     fn store_status(&self) -> StoreStatus {
         let jobs = self.installs.iter().map(|(id, i)| {
@@ -587,26 +538,10 @@ impl Sim {
             busy: v.busy.map(String::from),
             last_stop: v.last_stop.map(String::from),
             display_mode: None,
-            output: if self.screen == v.id { "DSI-1".into() } else { String::new() },
+            output: if self.hardware.holder("display") == Some(v.id.as_str()) { "DSI-1".into() } else { String::new() },
             workspace: 2,
             memory_mb: v.memory_mb,
         }
-    }
-
-    fn handover(&self) -> HandoverState {
-        let path = |vm: &str| format!("{VMS}/{vm}");
-        let mut holders: BTreeMap<String, String> = GROUPS.iter().map(|g| (g.0.into(), "host".into())).collect();
-        if self.screen != "host" {
-            holders.insert("display".into(), path(&self.screen));
-        }
-        let mut states = BTreeMap::new();
-        for v in self.vms.iter().filter(|v| v.running) {
-            if let Some(why) = v.trouble {
-                holders.insert("audio".into(), path(&v.id));
-                states.insert("audio".into(), GroupState { vm: v.id.clone(), report: Report::new(Progress::Lent, why), trouble: true });
-            }
-        }
-        HandoverState { holders, assoc: GROUPS.iter().map(|g| (g.0.into(), "host".into())).collect(), states }
     }
 
     fn topic(&self, t: Topic) -> Value {
@@ -615,19 +550,7 @@ impl Sim {
             Topic::Handover => json!(self.handover()),
             Topic::Host => json!(self.host()),
             Topic::Keys => json!({"power_menu": self.menus}),
-            Topic::Handles => {
-                let groups = GROUPS.iter().map(|&(name, label, lend)| GroupInfo {
-                    name: name.into(),
-                    label: label.into(),
-                    icon: String::new(),
-                    lend,
-                    needs_guest: false,
-                    summary: String::new(),
-                    handles: vec![],
-                    present: true,
-                });
-                json!(HandleList { handles: vec![], groups: groups.collect() })
-            }
+            Topic::Handles => json!(self.handle_list()),
             Topic::Power => {
                 let vote = |state, name: Option<&str>| Vote {
                     state,
@@ -639,21 +562,22 @@ impl Sim {
                     source: "host".into(),
                     name: name.map(String::from),
                 };
-                let mut participants = BTreeMap::from([("mothershipOS".to_string(), vote(VoteState::Active, None))]);
+                let own = if self.phone.screen_on { VoteState::Active } else { VoteState::ScreenOff };
+                let mut participants = BTreeMap::from([("mothershipOS".to_string(), vote(own, None))]);
                 for v in self.vms.iter().filter(|v| v.running) {
                     let state = if v.asleep { VoteState::Suspended } else { VoteState::Active };
                     participants.insert(v.id.clone(), vote(state, Some(v.name())));
                 }
                 json!(PowerState { participants, ..Default::default() })
             }
-            Topic::Cpu => json!(CpuStatus::default()),
+            Topic::Cpu => json!(self.cpu()),
         }
     }
 
     /// The topics that changed, as their subscriber gets them.
     fn publish(&mut self) {
-        for t in [Topic::Vms, Topic::Power, Topic::Handover, Topic::Handles, Topic::Host, Topic::Keys] {
-            if t == Topic::Host && !self.seen {
+        for t in [Topic::Vms, Topic::Power, Topic::Handover, Topic::Handles, Topic::Host, Topic::Keys, Topic::Cpu] {
+            if t == Topic::Cpu && !self.subscribed.contains(&t) || matches!(t, Topic::Host | Topic::Cpu) && !self.seen {
                 continue;
             }
             let v = self.topic(t);
@@ -727,8 +651,8 @@ impl Daemon for Sim {
             return Some(self.now);
         }
         let planned = self.later.first().map(|(t, _)| *t);
-        let battery = (self.seen && !self.down).then(|| self.battery_due()).flatten();
-        [planned, battery].into_iter().flatten().reduce(f64::min)
+        let battery = (self.seen && !self.down).then(|| self.phone.battery_due(self.now)).flatten();
+        [planned, battery, self.cpu_due()].into_iter().flatten().reduce(f64::min)
     }
 
     fn seen(&mut self, seen: bool) {
@@ -742,6 +666,8 @@ impl Daemon for Sim {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use mship_core::status::*;
+    use mship_core::vmdata::VMS;
     use serde::de::DeserializeOwned;
 
     pub(in super::super) fn answer(got: &[Incoming], ticket: Ticket) -> Option<Result<Value, String>> {
