@@ -1,9 +1,9 @@
-# What the GTK shell can do
+# What the GTK shell could do
 
-Every function of `crates/mship-shell`, to be ticked once the new UI (`crates/mship-home`) has it, or named as missing.
+Every function of `mship-shell`, the screen before `crates/mship-home`: ticked where mship-home has it, else named as missing.
 
 A line reads: `- [ ] what is seen or done | op / topic, fields, values | source | notes`.
-Sources are files of `crates/mship-shell/src` unless a path is given (`file:line` as of the commit that added this file).
+Sources are files of its `src` unless a path is given (`file:line` as of the commit that added this file, 0cc39aa).
 `-` means no mothershipd op (done locally or by the UI alone).
 `BUG:` is what the GTK shell does wrong: have the function, not the fault.
 

@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn the_gpus_time_is_added_up_for_all_and_for_each_vm() {
-        let all = [(3, 10, "sway.service", 500), (4, 11, "mothershipd.service/vm-android", 1000), (5, 11, "mothershipd.service/vm-android", 70)];
+        let all = [(3, 10, "mship-home.service", 500), (4, 11, "mothershipd.service/vm-android", 1000), (5, 11, "mothershipd.service/vm-android", 70)];
         let p = Phone::new("all", &all);
         let mut c = Clients::new(&p.0);
         assert_eq!(c.scan(), SCAN);
@@ -278,7 +278,7 @@ mod tests {
 
     #[test]
     fn without_the_drivers_list_each_process_is_looked_at_less_often() {
-        let p = Phone::new("no-list", &[(3, 10, "sway.service", 500)]);
+        let p = Phone::new("no-list", &[(3, 10, "mship-home.service", 500)]);
         std::fs::remove_dir_all(p.0.join("sys")).unwrap();
         let mut c = Clients::new(&p.0);
         assert_eq!((c.scan(), c.open.len()), (SCAN_ALL, 1));
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn it_counts_while_somebody_subscribes_and_ends_with_the_connection() {
-        let p = Phone::new("ends", &[(3, 10, "sway.service", 500)]);
+        let p = Phone::new("ends", &[(3, 10, "mship-home.service", 500)]);
         let path = p.0.join("meter");
         let hub: Arc<Hub> = Arc::default();
         let asleep = {

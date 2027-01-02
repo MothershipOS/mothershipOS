@@ -1,4 +1,4 @@
-//! Host status and settings as mothershipd reports them (the shell and the CLI read these). Field names match the
+//! Host status and settings as mothershipd reports them (the home screen and the CLI read these). Field names match the
 //! JSON the earlier tools produced, so the shapes stay stable on the wire.
 
 use std::collections::BTreeMap;
@@ -310,7 +310,7 @@ pub struct VmResources {
     pub gpu_ns: u64,
 }
 
-/// Root-only counters for the Performance pages (the shell turns them into rates).
+/// Root-only counters for the Performance pages (the home screen turns them into rates).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Resources {
     /// monotonic seconds

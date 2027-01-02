@@ -36,7 +36,6 @@ fn not_the_phones(file: &str) -> bool {
 const WRAPPERS: &[(&str, &str, &str)] = &[
     ("mship-host/src/util.rs", "cmd", "run run_check run_input"),
     ("mship-system/src/main.rs", "cmd", "run"),
-    ("mship-shell/src/ui.rs", "cmd", "spawn"),
     ("mship-devices/src/bin/net.rs", "cmd", "run"),
     ("mship-devices/src/bin/wifi.rs", "cmd", "run"),
     ("mship-devices/src/bin/modem/main.rs", "cmd", "run"),
@@ -67,7 +66,6 @@ const PROGRAMS_OK: &[(&str, &str)] = &[
     ("logger", "a line in the log, nothing depends on it"),
     ("busybox", "mship-telnet, a developer's door: its failed unit is listed"),
     ("env", "coreutils, with the basic tools"),
-    ("foot", "the older pages' terminal, in no image: it goes with mship-shell"),
 ];
 
 /// Paths no check covers, and why. A path ending in / stands for everything below it.
@@ -120,7 +118,6 @@ const PATHS_OK: &[(&str, &str)] = &[
     ("/var/lib/mothership/vm-tests.json", "optional: the hardware tests' result with the user's VMs"),
     ("/var/lib/mship-boot/", "written by mship-system boot-ok, with its folder"),
     ("/run/udev/data", "udev's own; without it the home screen starts 30 s late and its log says so (mship-system session-setup)"),
-    ("/run/mship-wayland", "mship_core::sway, which only the older screen's programs use"),
     ("/run/sshd", "sshd's own, made before it is asked to check its settings"),
     ("/run/mship-vm-dnsmasq.pid", "an old release's, removed"),
     ("/usr/share/mothership/guest/", "only for an old Linux VM without a kernel of its own: checked per VM (vm.<id>.files)"),

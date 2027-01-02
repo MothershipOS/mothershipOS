@@ -178,7 +178,7 @@ mod tests {
             r.tap(Act::Go(place.clone()));
             r.pass(1.0);
             assert!(r.place() == Some(place) && r.app.sheet.is_none());
-            // no page of the GTK shell
+            // the page is ours: no program is started for it
             assert!(r.app.wishes().is_empty());
         }
     }

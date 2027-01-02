@@ -67,7 +67,7 @@ const FINE: &[Row] = &[
     ("sensors.answer", "The sensors themselves", "VMs don't rotate and don't switch the screen off at the ear.", "the sensor processor answering", "answering", PORT),
     ("fingerprint.service", "The fingerprint service", "The fingerprint reader can't be given to VMs.", "the service mship-fingerprint.service running", "running", "journalctl -u mship-fingerprint"),
     ("vibrator.motor", "The vibration motor", "VMs can't vibrate: calls and messages are only heard.", "the vibration motor among the input devices", "Example haptics", PORT),
-    ("phone.shell", "mothershipOS's screen", "The screen stays empty.", "the program /usr/local/bin/mship-shell and the libraries it loads", "/usr/local/bin/mship-shell", ""),
+    ("phone.home", "mothershipOS's screen", "The screen stays empty.", "the program /usr/local/bin/mship-home and the libraries it loads", "/usr/local/bin/mship-home", ""),
     ("layout.images", "The system as it was built", "A VM can find something here that other phones don't have, or miss something they have.", "the images as /", "mounted", ""),
 ];
 
@@ -77,7 +77,7 @@ const MISSING: &[(Row, bool)] = &[
     (("cameras.cam", "Finding cameras", "VMs see no camera.", "the program cam", "cam is not installed", ""), true),
     (("install.space", "Free space", "Large VMs don't fit: a package needs about three times its size while it is installed.", "10 GB free in /var/lib/mothership", "7.2 GB free", "remove a VM or its backups"), false),
     (("run.memory", "Swap space", "With two VMs running, the phone runs out of memory and stops one.", "a swap file in use", "no swap in use", "journalctl -u mship-swapfile"), false),
-    (("phone.terminal", "Terminals", "The terminal button does nothing.", "the program foot", "foot is not installed", ""), false),
+    (("phone.terminal", "The terminal's description", "Programs in the terminal draw wrongly.", "the folder /usr/share/mothership/terminfo", "/usr/share/mothership/terminfo is missing", ""), false),
 ];
 
 /// only a try or root can tell

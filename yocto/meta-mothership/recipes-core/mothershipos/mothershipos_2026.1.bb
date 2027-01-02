@@ -1,4 +1,4 @@
-SUMMARY = "mothershipOS: the host daemon, the device services, the shell and the VM launcher"
+SUMMARY = "mothershipOS: the host daemon, the device services, the home screen and the VM launcher"
 require mothershipos.inc
 inherit systemd useradd features_check
 # mship-home draws with Skia

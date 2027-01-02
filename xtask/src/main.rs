@@ -1,5 +1,5 @@
 //! mothershipOS developer tasks (`cargo xtask <task>`), in the build image (xtask/docker/Dockerfile: Ubuntu with the arm64
-//! libraries the shell and the presenter link). What goes on a phone is built with `./build` (yocto/), and only with that.
+//! libraries the home screen and the presenter link). What goes on a phone is built with `./build` (yocto/), and only with that.
 //!
 //! - `check`: clippy (warnings are errors) and the tests
 //! - `handle-test`: the handle tests and their test VM, for `mship-dev handles` ([`handletest`])
@@ -18,11 +18,9 @@ pub const TARGET: &str = "aarch64-unknown-linux-gnu";
 
 /// crates that only link for the phone (GBM): checked there, not tested on the build host
 const PHONE_ONLY: &[&str] = &["mship-presenter"];
-/// in no image, and it needs GTK
-const NOT_BUILT: &str = "mship-shell";
 
 fn check() -> Result<()> {
-    let mut host = vec!["clippy", "--workspace", "--all-targets", "--exclude", NOT_BUILT];
+    let mut host = vec!["clippy", "--workspace", "--all-targets"];
     for c in PHONE_ONLY {
         host.extend(["--exclude", c]);
     }
@@ -34,7 +32,7 @@ fn check() -> Result<()> {
     }
     phone.extend(["--", "-D", "warnings"]);
     cargo(&phone)?;
-    let mut test = vec!["test", "--workspace", "--exclude", NOT_BUILT];
+    let mut test = vec!["test", "--workspace"];
     for c in PHONE_ONLY {
         test.extend(["--exclude", c]);
     }

@@ -1,4 +1,4 @@
-//! A blocking mothershipd client (the `mship` command; the shell runs one on a thread).
+//! A blocking mothershipd client (the `mship` command; the home screen runs one on a thread).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
