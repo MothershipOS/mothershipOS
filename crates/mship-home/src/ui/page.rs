@@ -36,6 +36,11 @@ pub trait Page {
     }
     /// The answer to a request it made with a name. It comes too while other pages lie over this one.
     fn answer(&mut self, _cx: &Cx, _name: &'static str, _r: Result<Value, String>, _fx: &mut Fx) {}
+    /// The answer to what was handed over with [`Fx::work`], by whichever page. True: it is shown here. A refusal nobody shows is
+    /// a toast.
+    fn worked(&mut self, _cx: &Cx, _line: &str, _key: &str, _r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        false
+    }
     /// Once a frame while it is open and seen (also below a sheet, not below another page): what it has to ask again and
     /// again. When it wants the next one.
     fn tick(&mut self, _cx: &Cx, _fx: &mut Fx) -> Option<f64> {

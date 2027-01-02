@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock};
 
-use mship_core::api::{HandleList, HandoverState, PowerState, StoreList, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
+use mship_core::api::{HandleList, HandoverState, Op, PowerState, StoreList, StoreStatus, StoreVm, Topic, VmInfo, VmList, VoteState};
 use mship_core::status::{CpuStatus, HostStatus, WifiStatus};
 use mship_liquid::scene::Image;
 use serde::de::DeserializeOwned;
@@ -33,6 +33,11 @@ pub struct Model {
     pub store: Option<StoreStatus>,
     /// ... and what the store has. With an error: why it couldn't be read, and the VMs as they were before
     pub shop: Option<StoreList>,
+    /// what was handed over to be done one after the other ([`Fx::work`](crate::ui::kit::Fx::work)): the first of each line is
+    /// with mothershipd
+    pub work: Vec<Work>,
+    /// how many each line had since it was empty
+    pub jobs: BTreeMap<&'static str, usize>,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
     /// how large the UI draws everything: its own choice, not mothershipd's
@@ -51,6 +56,26 @@ impl Model {
     pub fn vm(&self, id: &str) -> Option<&Vm> {
         self.vms.iter().find(|v| v.id == id)
     }
+
+    /// (done, all) of a line of work, counted since it was empty.
+    pub fn worked(&self, line: &str) -> (usize, usize) {
+        let all = self.jobs.get(line).copied().unwrap_or(0);
+        (all.saturating_sub(self.work.iter().filter(|w| w.line == line).count()), all)
+    }
+
+    /// Is it still waiting, or with mothershipd?
+    pub fn waits(&self, line: &str, key: &str) -> bool {
+        self.work.iter().any(|w| w.line == line && w.key == key)
+    }
+}
+
+/// Something that is asked of mothershipd when it is its turn, whether the page that wanted it is still there or not.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Work {
+    pub line: &'static str,
+    /// what the page knows it by
+    pub key: String,
+    pub op: Op,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -224,6 +249,10 @@ impl Feed {
         self.known = true;
     }
 
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
     pub fn connected(&mut self, on: bool) {
         // everything stays as it was last known until the new lists come; the key's count starts again, questions are lost
         self.connected = on;
@@ -343,6 +372,8 @@ impl Feed {
             updates: store.updates.len(),
             store: self.store.clone(),
             shop: self.shop.clone(),
+            work: vec![],
+            jobs: BTreeMap::new(),
             // (without mothershipd what it said last is old; whether anything is drawn is the lease's and the panel's business)
             seen: !self.connected || !screen_off && self.handover.as_ref().and_then(|o| o.holders.get("display")).is_none_or(|h| h == "host"),
             host: self.host.clone(),

@@ -17,7 +17,7 @@ use super::place::Place;
 use crate::gauge::Gauges;
 use crate::icons;
 use crate::keep::Size;
-use crate::model::Model;
+use crate::model::{Model, Work};
 use crate::sample::Want;
 
 /// What a touch means.
@@ -362,6 +362,7 @@ pub struct Fx {
     pub asks: Vec<(Op, &'static str)>,
     /// a request, and what is said when it is done (it may take minutes: also when the sheet is long gone)
     pub tells: Vec<(Op, String)>,
+    pub works: Vec<Work>,
     pub wishes: Vec<Wish>,
     pub toast: Option<(String, bool)>,
     /// done as if it were touched
@@ -386,6 +387,12 @@ pub struct Fx {
 impl Fx {
     pub fn ask(&mut self, op: Op, name: &'static str) {
         self.asks.push((op, name));
+    }
+
+    /// Something that goes on when the page is gone. In one `line` the next is asked for when the one before is answered; the
+    /// answers come to [`Page::worked`] with the `key`. What waits is in [`Model::work`]; the same twice is one.
+    pub fn work(&mut self, line: &'static str, key: impl Into<String>, op: Op) {
+        self.works.push(Work { line, key: key.into(), op });
     }
 
     pub fn sheet(&mut self, page: impl Page + 'static) {

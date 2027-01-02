@@ -1386,3 +1386,78 @@ fn what_is_gone_for_good_is_held_and_taken_back_by_letting_go() {
     r.pass(2.0);
     assert_eq!(gone(&r), 0);
 }
+
+// ------------------------------------------------ work that outlives a page
+
+/// Hands over three things at a touch, and writes down what it hears.
+struct Worker {
+    log: Rc<RefCell<Vec<String>>>,
+    shows: bool,
+}
+
+impl Page for Worker {
+    fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        out.hit(rect(at.x, at.y, at.w, 60.0), false, Act::Page("go"));
+        self.log.borrow_mut().push(format!("{:?}", cx.model.worked("demo")));
+        self.log.borrow_mut().dedup();
+        60.0
+    }
+    fn act(&mut self, _cx: &Cx, _a: &Act, fx: &mut Fx) {
+        for g in ["internet", "nothing", "bluetooth", "bluetooth"] {
+            fx.work("demo", g, Op::HandoverAssign { item: g.into(), owner: "pixelos".into() });
+        }
+    }
+    fn worked(&mut self, _cx: &Cx, line: &str, key: &str, r: &Result<Value, String>, _fx: &mut Fx) -> bool {
+        self.log.borrow_mut().push(format!("{line} {key} {}", r.is_ok()));
+        self.shows
+    }
+}
+
+fn worker(shows: bool) -> (Run, Rc<RefCell<Vec<String>>>) {
+    let log = Rc::new(RefCell::new(vec![]));
+    let mut r = Run::new("3");
+    r.app.open(Box::new(Worker { log: log.clone(), shows }), super::Of::Page);
+    r.pass(1.0);
+    (r, log)
+}
+
+fn given(r: &Run) -> usize {
+    r.sent().iter().filter(|o| matches!(o, Op::HandoverAssign { .. })).count()
+}
+
+#[test]
+fn work_goes_one_after_the_other_and_the_page_hears_each_answer() {
+    let (mut r, log) = worker(true);
+    r.act(Act::Page("go"));
+    assert!(given(&r) == 1 && r.app.model.work.len() == 3 && r.app.model.waits("demo", "bluetooth"));
+    r.pass(3.0);
+    assert!(given(&r) == 3 && r.app.model.work.is_empty() && r.app.model.worked("demo") == (3, 3));
+    let log = log.borrow();
+    let heard: Vec<&str> = log.iter().map(String::as_str).filter(|l| l.starts_with("demo")).collect();
+    assert_eq!(heard, ["demo internet true", "demo nothing false", "demo bluetooth true"]);
+    assert!(log.contains(&"(1, 3)".to_string()) && r.app.toast.is_none(), "the page shows the refusal: {log:?}");
+}
+
+#[test]
+fn work_goes_on_without_its_page_and_a_refusal_is_a_toast_then() {
+    for closed in [true, false] {
+        let (mut r, log) = worker(false);
+        r.act(Act::Page("go"));
+        if closed {
+            r.app.back(r.now);
+        }
+        r.pass(1.5);
+        assert_eq!((given(&r), r.sheet()), (3, !closed));
+        assert!(r.app.toast.is_some(), "nobody shows it: {:?}", r.texts());
+        assert_eq!(log.borrow().iter().any(|l| l.starts_with("demo")), !closed);
+    }
+}
+
+#[test]
+fn work_that_waits_is_dropped_when_mothershipd_goes() {
+    let (mut r, _) = worker(false);
+    r.act(Act::Page("go"));
+    r.app.feed.connected(false);
+    r.app.worked("demo", Err("mothershipd isn't running".into()), r.now);
+    assert!(given(&r) == 1 && r.app.model.work.is_empty() && r.app.toast.is_some(), "{} {:?}", given(&r), r.app.model.work);
+}

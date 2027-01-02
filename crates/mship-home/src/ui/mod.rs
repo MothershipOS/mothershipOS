@@ -44,7 +44,7 @@ use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::gauge::Gauges;
 use crate::input::{Input, Key};
 use crate::keep::Keep;
-use crate::model::{Feed, Model, State, blocked, way_back};
+use crate::model::{Feed, Model, State, Work, blocked, way_back};
 use crate::term;
 use home::Home;
 pub use keyboard::Kind;
@@ -103,6 +103,8 @@ enum Ask {
     Region,
     Topics,
     Page(u64, &'static str),
+    /// the first of a line of work
+    Work(&'static str),
     /// ... and everybody wants to know
     News(News, u64, &'static str),
 }
@@ -855,6 +857,7 @@ impl App {
         for (op, done) in fx.tells {
             self.request(op, Ask::Tell(done));
         }
+        fx.works.into_iter().for_each(|w| self.hand_over(w));
         fx.wishes.into_iter().for_each(|w| self.wish(w));
         if let Some((s, error)) = fx.toast {
             self.say(s, error);
@@ -885,6 +888,61 @@ impl App {
         }
         for a in fx.acts {
             self.act(a, now);
+        }
+    }
+
+    /// At the end of its line; asked for at once if that was empty.
+    fn hand_over(&mut self, w: Work) {
+        if self.model.waits(w.line, &w.key) {
+            return;
+        }
+        let first = !self.model.work.iter().any(|x| x.line == w.line);
+        let all = self.model.jobs.entry(w.line).or_default();
+        *all = if first { 1 } else { *all + 1 };
+        if first {
+            self.request(w.op.clone(), Ask::Work(w.line));
+        }
+        self.model.work.push(w);
+    }
+
+    /// The first of a line is answered: every open page hears it, and the next one goes.
+    fn worked(&mut self, line: &'static str, r: Result<Value, String>, now: f64) {
+        let Some(i) = self.model.work.iter().position(|w| w.line == line) else { return };
+        let w = self.model.work.remove(i);
+        if let Some(news) = News::of(&w.op) {
+            self.news(news, &r);
+            self.dirty = true;
+            self.learn(now);
+        }
+        if !self.feed.is_connected() {
+            // nobody is there to do the others either
+            self.model.work.retain(|w| w.line != line);
+        }
+        let cx = cx!(self, now, 0.0);
+        let (mut shown, mut all) = (false, vec![]);
+        let sheets = self.sheet.iter_mut().filter(|s| !s.closing).map(|s| (s.serial, &mut s.page));
+        let pages = self.pages.iter_mut().filter(|p| !p.closing);
+        for (serial, page) in pages.flat_map(|p| std::iter::once((p.serial, &mut p.page)).chain(p.under.iter_mut().map(|s| (s.serial, &mut s.page)))).chain(sheets) {
+            let mut fx = Fx::default();
+            shown |= page.worked(&cx, line, &w.key, &r, &mut fx);
+            all.push((fx, serial));
+        }
+        if let Some(next) = self.model.work.iter().find(|w| w.line == line).map(|w| w.op.clone()) {
+            self.request(next, Ask::Work(line));
+        }
+        all.into_iter().for_each(|(fx, serial)| self.apply(fx, serial, now));
+        if let Err(e) = r
+            && !shown
+        {
+            self.say(e, true);
+        }
+    }
+
+    fn news(&mut self, news: News, r: &Result<Value, String>) {
+        let Ok(v) = r else { return };
+        match news {
+            News::Store => serde_json::from_value(v.clone()).into_iter().for_each(|s| self.feed.store(s)),
+            News::Shop => serde_json::from_value(v.clone()).into_iter().for_each(|l| self.feed.shop(l)),
         }
     }
 
@@ -935,6 +993,7 @@ impl App {
     }
 
     fn incoming(&mut self, now: f64) {
+        let mut worked = vec![];
         for i in self.daemon.poll(now) {
             self.dirty = true;
             match i {
@@ -959,12 +1018,16 @@ impl App {
                     }
                 }
                 Incoming::Answer(t, r) => {
-                    if let Some(who) = self.asks.remove(&t) {
-                        self.answer(who, r, now);
+                    match self.asks.remove(&t) {
+                        // mothershipd may be gone: that comes after the answers
+                        Some(Ask::Work(line)) => worked.push((line, r)),
+                        Some(who) => self.answer(who, r, now),
+                        None => {}
                     }
                 }
             }
         }
+        worked.into_iter().for_each(|(line, r)| self.worked(line, r, now));
     }
 
     fn answer(&mut self, who: Ask, r: Result<Value, String>, now: f64) {
@@ -1013,10 +1076,7 @@ impl App {
                 }
             }
             Ask::News(news, serial, name) => {
-                match news {
-                    News::Store => of(r.clone()).into_iter().for_each(|s| self.feed.store(s)),
-                    News::Shop => of(r.clone()).into_iter().for_each(|l| self.feed.shop(l)),
-                }
+                self.news(news, &r);
                 // the page reads it in the model
                 self.dirty = true;
                 self.learn(now);
@@ -1035,6 +1095,7 @@ impl App {
                 page.answer(&cx!(self, now, 0.0), name, r, &mut fx);
                 self.apply(fx, serial, now);
             }
+            Ask::Work(line) => self.worked(line, r, now),
             Ask::Topics => {
                 if let Err(e) = r {
                     log::info!("topics: {e}");
@@ -1046,7 +1107,8 @@ impl App {
     fn learn(&mut self, now: f64) {
         if std::mem::take(&mut self.dirty) {
             let seen = self.model.seen;
-            self.model = self.feed.model();
+            let (work, jobs) = (std::mem::take(&mut self.model.work), std::mem::take(&mut self.model.jobs));
+            self.model = Model { work, jobs, ..self.feed.model() };
             self.model.size = self.keep.size();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
