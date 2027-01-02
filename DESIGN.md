@@ -66,6 +66,14 @@ straight stroke has a straight edge, corners are round, holes in letters stay op
 corner. The surface is a level of the sum; the field also gives the slope (highlights) and the light around. A changed text sends its
 drops to the new letters; those too many or too few sink or rise, as a whole stroke.
 
+## Keys
+- Every key press, from a real keyboard or ours on the screen, is `Input::Stroke(Stroke { typed, mods })`: `Stroke::text("c", mods)` or
+  `Stroke::key(Key::Up, mods)`. The text is the letter itself, never a control character: Ctrl is in `mods`.
+- Escape is `Key::Escape`; the phone's way back is `Key::Back`. Only the terminal tells them apart, everywhere else both go back.
+- `backend/keys.rs` turns keysyms into strokes and knows neither Wayland nor evdev: `translate(keysym, text, mods)`.
+- A page asks for the keyboard with `Wish::Keyboard(Some(kind))` and lets go of it with `None`; `keyboard::Kind` is `Text`, `Password`, `Number`,
+  `Url` or `Terminal`.
+
 ## Who owns what
 | Files | Owner |
 |---|---|
