@@ -474,8 +474,16 @@ fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>, f32) {
     let mut own = all[i + 1..].to_vec();
     // the clock and the battery are above it
     let end = own.iter().rposition(|i| matches!(i, Item::Solid(s) if s.rect.w == 36.0 && s.rect.h == 4.0)).unwrap();
-    // (and after them all comes what moves on a sheet that rests)
-    let moving = own.iter().position(|i| matches!(i, Item::Still)).map(|i| own.split_off(i + 1));
+    // (what moves on a sheet that rests comes first of what follows its `Still`, in one layer; then they are drawn)
+    let mut moving = own.iter().position(|i| matches!(i, Item::Still)).map(|i| own.split_off(i + 1));
+    if let Some(m) = &mut moving {
+        let mut depth = 0;
+        let last = m.iter().position(|i| {
+            depth += matches!(i, Item::Push(_)) as i32 - matches!(i, Item::Pop) as i32;
+            depth == 0
+        });
+        m.truncate(last.map_or(0, |i| i + 1));
+    }
     own.truncate(end + 1);
     own.extend(moving.into_iter().flatten());
     for i in &mut own {
