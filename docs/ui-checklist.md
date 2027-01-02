@@ -45,7 +45,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 ## Performance
 
 - [x] "CPU mode" row `Cool / Balanced / Performance, clocks per core cluster` opens CPU & performance | - | system.rs:162 | new: ui/pages/performance.rs, the mode is chosen on the page itself
-- [x] Says: updated every 2 s, graphs show the last 2 minutes, each VM's use is on its page | - | system.rs:170 | 60 samples (ui.rs:113); sampled only while page is open and shell seen; new: gauge.rs, CPU and GPU 30 times a second (`[graph]` in theme.toml), the rest 4 to 10, processes and sensors every 2 s, the last 10 s; only while a curve is seen
+- [x] Says: updated every 2 s, graphs show the last 2 minutes, each VM's use is on its page | - | system.rs:170 | 60 samples (ui.rs:113); sampled only while page is open and shell seen; new: gauge.rs, CPU, memory and GPU 30 times a second (`[graph]` in theme.toml), power, network and storage 4 times, processes and sensors every 2 s, the last 10 s; only while a curve is seen
 - [x] CPU total `N %` with graph 0..100 | - (`/proc/stat`: busy = total - idle - iowait) | system.rs:18,224 | `…` until the second sample; new: ui/pages/performance.rs
 - [x] Each cluster's clock `A55 1.80 GHz · A77 … · prime …` | - (`cpuN/cpufreq/scaling_cur_freq`, first CPU of the cluster) | system.rs:222 | `prime`: 3+ clusters, the last one, at most 2 CPUs; new: ui/pages/performance.rs
 - [x] Load bar and number per core, grouped by cluster (name under its first core) | - | system.rs:141,226 | no `%` sign on the numbers; new: ui/pages/performance.rs, the name is centred under its cluster

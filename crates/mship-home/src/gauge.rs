@@ -22,8 +22,6 @@ use crate::sample::{self, Cluster, Memory, Phone, Power, Process, Reading};
 pub const SLOW: f64 = 0.25;
 /// and what costs most (each process, each sensor) this often
 pub const DEEP: f64 = 2.0;
-/// memory (s)
-const MEMORY: f64 = 0.1;
 /// what the GPU did is asked of an older mothershipd this often (s)
 pub const SELDOM: f64 = 2.0;
 /// a counter's rate is taken over this long (s): the idle time comes in steps of 10 ms
@@ -96,7 +94,7 @@ impl Gauges {
             seconds,
             cpu: fast(),
             gpu: fast(),
-            memory: series(MEMORY),
+            memory: fast(),
             watts: series(SLOW),
             net: series(SLOW),
             disk: series(SLOW),
@@ -160,8 +158,8 @@ pub struct Fast {
     cpu: Option<Source>,
     cpu_rate: Rate,
     meminfo: Option<Source>,
-    /// when it is read again
-    memory: f64,
+    /// for the log: the time some of its readings took (s), and how many
+    pub memory_cost: (f64, u32),
     path: PathBuf,
     counters: Option<Counters>,
     /// when to look for the file again
@@ -186,7 +184,7 @@ impl Fast {
             cpu,
             cpu_rate: Rate::new(OVER, 0.5),
             meminfo: g.vm.is_none().then(|| Source::open(root.join("proc/meminfo"))).flatten(),
-            memory: 0.0,
+            memory_cost: (0.0, 0),
             path: root.join(meter::COUNTERS.trim_start_matches('/')),
             counters: None,
             look: 0.0,
@@ -204,14 +202,14 @@ impl Fast {
         if let Some(v) = self.cpu(t) {
             self.g.cpu.push(t, v);
         }
-        // a hair before its time counts: the clock isn't exact, and the next time is a whole step later
-        if t >= self.memory - 0.005 {
-            self.memory = self.memory.max(t - MEMORY) + MEMORY;
-            if let Some((all, free)) = self.meminfo.as_ref().and_then(|s| s.read(&mut self.buf)).and_then(meter::memory) {
-                self.g.memory.push(t, all.saturating_sub(free) as f32);
-            }
+        // once a second: what is there to look for, and what memory costs
+        let look = t >= self.look;
+        let before = if look { cost() } else { 0.0 };
+        if let Some((all, free)) = self.meminfo.as_ref().and_then(|s| s.read(&mut self.buf)).and_then(meter::memory) {
+            self.g.memory.push(t, all.saturating_sub(free) as f32);
         }
-        if t >= self.look {
+        if look {
+            self.memory_cost = (self.memory_cost.0 + cost() - before, self.memory_cost.1 + 1);
             self.look = t + 1.0;
             if self.counters.as_ref().is_none_or(|c| !c.current(&self.path)) {
                 self.counters = Counters::open(&self.path);
@@ -475,9 +473,10 @@ fn fast(g: Arc<Gauges>, gate: &Gate) {
     }
     let (s, cost) = ((monotonic() - begin).max(1e-3), cost());
     log::info!(
-        "graphs: measured {n} times in {s:.1} s ({:.1} a second, {late} late), {:.0} µs each, {:.2} % of a core; the GPU {:.0} times a second",
+        "graphs: measured {n} times in {s:.1} s ({:.1} a second, {late} late), {:.0} µs each ({:.0} of them memory), {:.2} % of a core; the GPU {:.0} times a second",
         n as f64 / s,
         cost / n.max(1) as f64 * 1e6,
+        f.memory_cost.0 / f.memory_cost.1.max(1) as f64 * 1e6,
         cost / s * 100.0,
         g.counted().unwrap_or(0.0)
     );

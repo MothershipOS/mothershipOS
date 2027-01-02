@@ -1,6 +1,8 @@
 //! A VM's page: its name (which can be changed), what it does now, what can be done with it. Also the few pieces the other
 //! sheets' pages share.
 
+use std::sync::Arc;
+
 use mship_core::api::{Op, VmSize};
 use mship_core::pool::{self, GUEST_MIN_MB};
 use mship_core::status::Resources;
@@ -19,7 +21,9 @@ use super::layout::{self, Line};
 use super::pill;
 use super::page::Page;
 use super::pages::check::Notice;
+use super::pages::performance::{gpu_behind, gpu_rate};
 use super::place::Place;
+use crate::gauge::{Gauges, SELDOM, SLOW};
 use crate::input::{Input, Key};
 use crate::model::{self, FALLS, State, Vm};
 
@@ -73,6 +77,11 @@ pub(super) fn level(cx: &Cx, out: &mut Out, r: Rect, level: f32, color: Color) {
     out.solid(Rect { w: (r.w * level.clamp(0.0, 1.0)).max(r.h), ..r }, r.h / 2.0, color);
 }
 
+/// Over what rests, when curves glide beside it.
+fn lively(out: &mut Out, moves: bool, f: impl FnOnce(&mut Out)) {
+    if moves { out.moving(f) } else { f(out) }
+}
+
 /// A card that things stand on.
 fn card(cx: &Cx, out: &mut Out, r: Rect, color: Option<Color>) {
     out.solid(r, 20.0, color.unwrap_or(cx.theme.text.bright.alpha(0.05)));
@@ -114,6 +123,10 @@ struct Usage {
     gpu: Option<f32>,
     /// when it is asked again
     next: f64,
+    /// what is measured many times a second while it is awake, and when the numbers are read from it
+    gauges: Option<Arc<Gauges>>,
+    since: f64,
+    read: f64,
     /// where the three vessels stand
     levels: [Option<Spring>; 3],
 }
@@ -384,7 +397,7 @@ impl VmPage {
         h
     }
 
-    /// CPU, memory and GPU: three vessels.
+    /// CPU and GPU as curves, memory as a vessel. (Asleep there is nothing to measure often: three vessels.)
     fn tiles(&mut self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
         let t = cx.theme;
         let full = self.memory(v).unwrap_or(self.most) as f32;
@@ -392,19 +405,28 @@ impl VmPage {
         let percent = |p: Option<f32>| p.map_or("–".to_string(), |p| format!("{p:.0}%"));
         // the CPU's is that of one core: what all of them make is said below
         let cores = self.cores as f32 * 100.0;
+        let gauges = u.gauges.clone().filter(|_| v.state == State::Running);
+        // whether mothershipd counts for the curve shows in a moment
+        let rate = gauges.as_ref().filter(|g| g.counted().is_some() || cx.now > u.since + 1.0).and_then(|g| gpu_rate(g.counted(), t.graph.hz));
         let tiles = [
             ("CPU", percent(u.cpu), u.cpu.map_or(0.0, |p| p / cores), format!("of {cores:.0}%")),
             ("Memory", u.mem.map_or("–".to_string(), |m| format!("{:.1} GB", m / 1024.0)), u.mem.map_or(0.0, |m| m / full), format!("of {}", gigabytes(full as u64))),
-            ("GPU", percent(u.gpu), u.gpu.map_or(0.0, |p| p / 100.0), "of 100%".to_string()),
+            ("GPU", percent(u.gpu), u.gpu.map_or(0.0, |p| p / 100.0), rate.unwrap_or("of 100%".into())),
         ];
         let small = layout::height(&cx.m, Face::Small, t.text.small_dot);
-        let (gap, h) = (8.0, 84.0 + small);
+        let (gap, h) = (8.0, 102.0 + small);
+        // measured as long as this is drawn
+        out.gauge(gauges.as_ref(), false);
         let w = (at.w - 2.0 * gap) / 3.0;
         for (i, (word, value, want, of)) in tiles.into_iter().enumerate() {
             let r = rect(at.x + i as f32 * (w + gap), at.y, w, h);
             let want = want.clamp(0.0, 1.0);
             // the first value is simply there: only what changes moves
             let known = value != "–";
+            let curve = gauges.as_ref().filter(|_| i != 1);
+            if curve.is_some() {
+                u.levels[i] = None; // no vessel: nothing that has to move
+            }
             let s = if known { u.levels[i].get_or_insert(Spring::at(want)) } else { &mut Spring::at(0.0) };
             // not for a hair's width
             if (s.target - want).abs() > 0.01 {
@@ -412,16 +434,28 @@ impl VmPage {
             }
             let now = out.spring(cx, s, 0.5, 1.0);
             card(cx, out, r, None);
-            let bar = rect(r.x + 12.0, r.bottom() - 20.0, r.w - 24.0, 10.0);
-            // a little is still a drop
-            level(cx, out, bar, if now > 0.001 { now.max(bar.h / bar.w) } else { 0.0 }, t.text.normal.alpha(0.85));
+            let low = rect(r.x + 12.0, r.bottom() - 36.0, r.w - 24.0, 24.0);
+            let bar = rect(low.x, low.center().y - 5.0, low.w, 10.0);
+            match curve {
+                Some(g) => {
+                    // the CPU's has its own scale: one busy core is high, not an eighth
+                    let curve = if i == 0 { (&g.cpu, g.top(&g.cpu, 100.0), 3.0 * g.cpu.step()) } else { (&g.gpu, 100.0, gpu_behind(g)) };
+                    out.graph(cx, g, low, curve);
+                    out.solid(rect(low.x, low.bottom() + 2.0, low.w, 1.0), 0.5, t.text.bright.alpha(0.12));
+                }
+                // a little is still a drop
+                _ => lively(out, gauges.is_some(), |out| level(cx, out, bar, if now > 0.001 { now.max(bar.h / bar.w) } else { 0.0 }, t.text.normal.alpha(0.85))),
+            }
             let who = format!("{}/{word}", self.id);
             let big = layout::height(&cx.m, Face::Bold, t.text.name_dot);
             centred(cx, out, &format!("tile/{who}"), word, rect(r.x, r.y + 10.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
-            let top = (r.y + 10.0 + bar.y - small - big) / 2.0 + 6.0;
-            centred(cx, out, &format!("tile-of/{who}"), &of, rect(r.x, bar.y - small - 5.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
+            let top = (r.y + 10.0 + low.y - small - big) / 2.0 + 6.0;
+            centred(cx, out, &format!("tile-of/{who}"), &of, rect(r.x, low.y - small - 7.0, r.w, 0.0), Face::Small, t.text.small_dot, t.text.dim, 1);
             let who = if known { who } else { who + "/none" };
-            centred(cx, out, &format!("tile-value/{who}"), &value, rect(r.x, top, r.w, 0.0), Face::Bold, t.text.name_dot, t.text.bright, 1);
+            let at = rect(r.x, top, r.w, 0.0);
+            // beside a curve simply another number: one that flows would draw the whole sheet anew for it
+            let who = if gauges.is_some() { format!("{who}/{value}") } else { who };
+            lively(out, gauges.is_some(), |out| _ = centred(cx, out, &format!("tile-value/{who}"), &value, at, Face::Bold, t.text.name_dot, t.text.bright, 1));
         }
         h
     }
@@ -530,8 +564,12 @@ impl VmPage {
         u.mem = Some(v.pss_kb as f32 / 1024.0);
         if let Some(l) = u.last.filter(|l| r.t > l.t) {
             let dt = r.t - l.t;
-            u.cpu = Some((v.ticks.saturating_sub(l.ticks) as f64 / dt) as f32);
-            u.gpu = Some((100.0 * v.gpu_ns.saturating_sub(l.gpu_ns) as f64 / (dt * 1e9)).min(100.0) as f32);
+            let gpu = (100.0 * v.gpu_ns.saturating_sub(l.gpu_ns) as f64 / (dt * 1e9)).min(100.0) as f32;
+            match &u.gauges {
+                // an older mothershipd doesn't count for the curve: a point now and then
+                Some(g) => _ = g.counted().is_none().then(|| g.seldom(g.time(r.t), gpu)),
+                None => (u.cpu, u.gpu) = (Some((v.ticks.saturating_sub(l.ticks) as f64 / dt) as f32), Some(gpu)),
+            }
         }
         u.last = Some(Sample { t: r.t, ticks: v.ticks, gpu_ns: v.gpu_ns });
     }
@@ -726,11 +764,30 @@ impl Page for VmPage {
             self.usage = Usage::default();
             return None;
         }
-        if cx.now >= self.usage.next {
-            self.usage.next = cx.now + EVERY;
+        let u = &mut self.usage;
+        if cx.now >= u.next {
+            u.next = cx.now + EVERY;
             fx.ask(Op::Resources, "resources");
         }
-        Some(self.usage.next)
+        if cx.model.vm(&self.id).is_none_or(|v| v.state != State::Running) {
+            u.gauges = None;
+            return Some(u.next);
+        }
+        let t = &cx.theme.graph;
+        let fits = |g: &Arc<Gauges>| (g.cpu.step() * t.hz as f64 - 1.0).abs() < 1e-3 && g.seconds == t.seconds;
+        if !u.gauges.as_ref().is_some_and(fits) {
+            u.gauges = Some(Arc::new(Gauges::new(cx.now, t.hz, t.seconds, Some(self.id.clone()))));
+            // the first numbers come once the sheet is up: it comes as one piece
+            (u.since, u.read) = (cx.now, cx.now + cx.theme.motion.sheet_up as f64 + 0.1);
+        }
+        if let Some(g) = u.gauges.as_ref().filter(|_| cx.now >= u.read) {
+            u.read = cx.now + SLOW;
+            let over = if g.counted().is_some() { SLOW } else { 1.5 * SELDOM };
+            // (the numbers from before it was measured stay until there are new ones)
+            u.cpu = Gauges::calm(&g.cpu, cx.now, SLOW).or(u.cpu);
+            u.gpu = Gauges::calm(&g.gpu, cx.now, over).or(u.gpu);
+        }
+        Some(u.next.min(u.read))
     }
 
     fn closed(&mut self, fx: &mut Fx) {
@@ -975,6 +1032,47 @@ mod tests {
             last = Some((y, s.at.h));
         }
         assert!(r.says("Needs attention") && most > 1.0, "it grew while the sheet was up");
+    }
+
+    #[test]
+    fn a_running_vm_is_measured_while_its_page_is_seen_and_an_open_sheet_rests_behind_its_curves() {
+        let still = |r: &mut Run| {
+            (0..60).find_map(|_| {
+                r.pass(0.0);
+                let f = r.frame();
+                r.now += 1.0 / 60.0;
+                f.scene
+            })
+        };
+        let curves = |s: &mship_liquid::scene::Scene| {
+            let at = s.items.iter().position(|i| matches!(i, Item::Still));
+            let of = |items: &[Item]| items.iter().filter(|i| matches!(i, Item::Graph(_))).count();
+            (at.is_some(), of(&s.items[at.unwrap_or(0)..]))
+        };
+        let mut r = Run::vm("3", "pixelos");
+        r.pass(3.0);
+        let (g, seen) = r.app.gauge.clone().expect("it is measured");
+        assert!(g.vm.as_deref() == Some("pixelos") && seen && Gauges::calm(&g.cpu, r.now, SLOW).is_some());
+        let s = still(&mut r).expect("a number changes");
+        assert_eq!(curves(&s), (true, 2));
+        // pulled, all of it moves
+        let top = r.app.sheet.as_ref().unwrap().at;
+        r.app.input(Input::Down(vec2(196.0, top.y + 10.0)), r.now);
+        for i in 1..6 {
+            r.app.input(Input::Move(vec2(196.0, top.y + 10.0 + 8.0 * i as f32)), r.now);
+            r.pass(1.0 / 60.0);
+        }
+        r.app.input(Input::Move(vec2(196.0, top.y + 60.0)), r.now);
+        let s = still(&mut r).unwrap();
+        assert_eq!(curves(&s), (false, 2));
+        r.app.input(Input::Cancel, r.now);
+        r.pass(1.0);
+        r.key(Key::Back);
+        r.pass(1.0);
+        assert!(r.app.gauge.is_none(), "nobody looks");
+        r.edit("sailfish");
+        r.pass(3.0);
+        assert!(r.app.gauge.is_none(), "it doesn't run");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use mship_liquid::scene::{Face, Ink};
 use mship_liquid::series::Series;
 use serde_json::Value;
 
-use crate::gauge::{Busy, Gauges, SELDOM, SLOW, Slow};
+use crate::gauge::{Busy, DEEP, Gauges, SELDOM, SLOW, Slow};
 use crate::sample::{self, Cluster, Reading, Want};
 use crate::ui::cards::{GAP, Moves, PAD, Row, Tail, busy, calm, card, choice, hair, heading, para, row, rows, slider};
 use crate::ui::kit::{self, Act, Cx, Fx, Out, Tone, button};
@@ -75,15 +75,15 @@ fn sensors(temps: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
 }
 
 /// How far its curve runs behind: mothershipd counts at another moment than we do, and an older one only says it now and then.
-fn gpu_behind(g: &Gauges) -> f64 {
+pub fn gpu_behind(g: &Gauges) -> f64 {
     g.counted().map_or(SELDOM + 0.3, |hz| 3.0 * g.gpu.step().max(1.0 / hz as f64) + 0.05)
 }
 
 /// How often the GPU's work is counted, if that is less often than the CPU's.
-fn often(counted: Option<f32>, hz: f32) -> Option<String> {
+pub fn gpu_rate(counted: Option<f32>, hz: f32) -> Option<String> {
     match counted {
-        None => Some(format!("measured every {SELDOM:.0} s")),
-        Some(n) if n < 0.8 * hz.min(30.0) => Some(format!("measured {n:.0} times a second")),
+        None => Some(format!("every {SELDOM:.0} s")),
+        Some(n) if n < 0.8 * hz.min(30.0) => Some(format!("{n:.0} a second")),
         _ => None,
     }
 }
@@ -365,8 +365,9 @@ impl Performance {
         }
         // its load is mothershipd's to say
         let load = if cx.model.connected { percent(self.shown.gpu) } else { "–".into() };
-        if let Some(often) = often(g.and_then(Gauges::counted), cx.theme.graph.hz).filter(|_| cx.model.connected) {
-            gpu.push(often);
+        let counted = g.and_then(Gauges::counted);
+        if let Some(often) = gpu_rate(counted, cx.theme.graph.hz).filter(|_| cx.model.connected && (counted.is_some() || self.gpu_ns.is_some())) {
+            gpu.push(format!("measured {often}"));
         }
         y += self.metric(cx, out, at_y(y), "gpu", "GPU", &load, &gpu.join(" · "), g.and_then(|g| of(&g.gpu, 100.0, gpu_behind(g))), |_, _| 0.0);
 
@@ -528,10 +529,13 @@ impl Page for Performance {
         y += self.busiest(cx, out, at_y(y));
         y += self.details(cx, out, at_y(y));
         let note = format!(
-            "While you look, CPU and GPU are measured {:.0} times a second, the rest less often. The curves show the last {:.0} s. What one VM uses is on its page.",
-            t.graph.hz, t.graph.seconds
+            "While you look, CPU, memory and GPU are measured {:.0} times a second, power, network and storage {:.0} times, \
+             temperatures and processes every {DEEP:.0} s. The curves show the last {:.0} s. What one VM uses is on its page.",
+            t.graph.hz,
+            1.0 / SLOW,
+            t.graph.seconds
         );
-        y += para(cx, out, rect(at.x + 6.0, y, at.w - 12.0, 0.0), "note", &note, t.text.dim, 5);
+        y += para(cx, out, rect(at.x + 6.0, y, at.w - 12.0, 0.0), "note", &note, t.text.dim, 7);
         y - at.y
     }
 
@@ -1103,9 +1107,9 @@ mod tests {
 
     #[test]
     fn how_often_is_only_said_when_it_is_less_than_promised() {
-        assert_eq!((often(Some(30.0), 30.0), often(Some(29.0), 60.0)), (None, None));
-        assert_eq!(often(Some(10.0), 30.0).as_deref(), Some("measured 10 times a second"));
-        assert_eq!(often(None, 30.0).as_deref(), Some("measured every 2 s"));
+        assert_eq!((gpu_rate(Some(30.0), 30.0), gpu_rate(Some(29.0), 60.0)), (None, None));
+        assert_eq!(gpu_rate(Some(10.0), 30.0).as_deref(), Some("10 a second"));
+        assert_eq!(gpu_rate(None, 30.0).as_deref(), Some("every 2 s"));
     }
 
     #[test]

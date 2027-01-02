@@ -113,10 +113,7 @@ fn the_load_of_all_cores_from_their_idle_time_without_an_allocation() {
     let mean = known.iter().sum::<f32>() / known.len() as f32;
     assert!((mean - 20.0).abs() < 0.5, "{mean}");
     assert!((Gauges::calm(&g.cpu, at(89), SLOW).unwrap() - 20.0).abs() < 2.0);
-    // ten times a second
-    assert_eq!(g.memory.newest().1, 3_000_000.0);
-    assert!((28..=31).contains(&g.memory.newest().0), "{}", g.memory.newest().0);
-    assert!(g.memory.known(1..=28).count() >= 27);
+    assert_eq!((g.memory.newest(), g.memory.known(1..=90).count()), ((90, 3_000_000.0), 90));
 }
 
 #[test]

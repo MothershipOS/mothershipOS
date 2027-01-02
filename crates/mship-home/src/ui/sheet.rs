@@ -33,6 +33,8 @@ pub struct Sheet {
     height: Option<Glide>,
     /// the page changes its height from frame to frame
     grows: bool,
+    /// where it was scrolled to in the last frame
+    stood: f32,
     /// where the finger was that asked for what it shows
     from: Vec2,
     pub closing: bool,
@@ -72,6 +74,7 @@ impl Sheet {
             scroll: Scroll::default(),
             height: None,
             grows: false,
+            stood: 0.0,
             from: Vec2::default(),
             closing: false,
             held: false,
@@ -230,10 +233,16 @@ impl Sheet {
         }
         self.old.take_if(|(_, s)| *s > FADE_S);
         out.push(layer(comes));
-        let (hits, items) = (out.hits.len(), out.items.len());
+        let (hits, items, moving) = (out.hits.len(), out.items.len(), out.moving.len());
         let h = self.page.draw(cx, out, rect(r.x + SIDE, r.y + HEAD - self.scroll.pos, wide, 0.0));
+        let stands = up && self.old.is_none() && self.height.as_ref().is_some_and(|s| s.resting() && (s.target() - h).abs() <= 0.01);
+        // only a sheet at rest is kept as a picture
+        let stood = std::mem::replace(&mut self.stood, self.scroll.pos);
+        if !stands || self.scroll.moving() || stood != self.scroll.pos {
+            out.mingle();
+        }
         // nothing is touched that is on its way: after a question turned in, other things lie under the finger
-        if up && self.old.is_none() && self.height.as_ref().is_some_and(|s| s.resting() && (s.target() - h).abs() <= 0.01) {
+        if stands {
             self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
         } else {
             out.hits.truncate(hits);
@@ -241,7 +250,8 @@ impl Sheet {
         out.focus = None;
         // a line of the same name elsewhere (below, in the view before) must not flow into this one
         let own = (self.serial << 32 | view as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        for i in &mut out.items[items..] {
+        let moving = moving.min(out.moving.len());
+        for i in out.items[items..].iter_mut().chain(&mut out.moving[moving..]) {
             if let Item::Text(t) = i {
                 t.id ^= own;
             }
@@ -250,6 +260,7 @@ impl Sheet {
         self.last.0.clear();
         self.last.0.push(Item::Push(Layer { offset: vec2(-r.x, -r.y), ..Layer::default() }));
         self.last.0.extend_from_slice(&out.items[items..]);
+        self.last.0.extend_from_slice(&out.moving[moving..]);
         self.last.0.push(Item::Pop);
         out.pop();
         if let Some(s) = &mut self.height

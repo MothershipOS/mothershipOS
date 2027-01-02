@@ -466,7 +466,10 @@ fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>, f32) {
     let mut own = all[i + 1..].to_vec();
     // the clock and the battery are above it
     let end = own.iter().rposition(|i| matches!(i, Item::Solid(s) if s.rect.w == 36.0 && s.rect.h == 4.0)).unwrap();
+    // (and after them all comes what moves on a sheet that rests)
+    let moving = own.iter().position(|i| matches!(i, Item::Still)).map(|i| own.split_off(i + 1));
     own.truncate(end + 1);
+    own.extend(moving.into_iter().flatten());
     for i in &mut own {
         match i {
             Item::Text(t) => t.pos.y -= y,
@@ -474,6 +477,7 @@ fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>, f32) {
             Item::Solid(s) => s.rect.y -= y,
             Item::Glass(g) => g.shapes.iter_mut().for_each(|s| s.rect.y -= y),
             Item::Push(l) => l.clip.iter_mut().for_each(|c| c.y -= y),
+            Item::Graph(g) => g.rect.y -= y,
             _ => {}
         }
     }
@@ -483,16 +487,26 @@ fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>, f32) {
 fn close_to(a: &[Item], b: &[Item]) -> bool {
     let places = |v: &[Item]| -> Vec<(u8, f32, f32, f32, f32)> {
         let of = |n: u8, r: Rect| (n, r.x, r.y, r.w, r.h);
-        v.iter()
-            .map(|i| match i {
-                Item::Text(t) => (1, t.pos.x, t.pos.y, t.dot, t.ink.color.a),
-                Item::Picture(p) => of(2, p.rect),
-                Item::Solid(s) => of(3, s.rect),
-                Item::Glass(g) => of(4, g.shapes[0].rect),
-                Item::Push(l) => (5, l.opacity, l.clip.map_or(0.0, |c| c.y), l.offset.x, l.offset.y),
-                _ => (6, 0.0, 0.0, 0.0, 0.0),
+        // in any order: once the sheet rests, what moves on it is drawn after the rest
+        let mut v: Vec<_> = v
+            .iter()
+            .filter_map(|i| {
+                Some(match i {
+                    Item::Text(t) => (1, t.pos.x, t.pos.y, t.dot, t.ink.color.a),
+                    Item::Picture(p) => of(2, p.rect),
+                    Item::Solid(s) => of(3, s.rect),
+                    Item::Glass(g) => of(4, g.shapes[0].rect),
+                    Item::Push(l) => (5, l.opacity, l.clip.map_or(0.0, |c| c.y), l.offset.x, l.offset.y),
+                    Item::Graph(g) => of(6, g.rect),
+                    _ => return None,
+                })
             })
-            .collect()
+            .collect();
+        let key = |i: &(u8, f32, f32, f32, f32)| (i.0, [i.1, i.2, i.3, i.4].map(|x| (x * 10.0).round() as i32));
+        v.sort_by_key(key);
+        // (in layers of its own, the same ones)
+        v.dedup_by(|a, b| a.0 == 5 && key(a) == key(b));
+        v
     };
     let (a, b) = (places(a), places(b));
     let near = |x: f32, y: f32| (x - y).abs() < 0.01;

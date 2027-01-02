@@ -105,6 +105,30 @@ as long as something measured is in view. Below a sheet a graph is part of the p
 - Every page works without mothershipd, without the hardware (`device.json` has none) and with a phone full of it: the simulation has a
   scene for each (`--sim=<scene>`), and `shots()` of a page names the pictures `examples/shot.rs` takes of it.
 
+## Measured values and curves
+| What | Where it comes from | How often |
+|---|---|---|
+| CPU | `/proc/uptime` (idle time of all cores, less what waited for the disk); of a VM `cpu.stat` of its cgroup | `[graph] hz`, 30 a second |
+| memory | `/proc/meminfo` | 30 a second |
+| GPU, the phone's and each VM's | fdinfo of its clients, which only root can read: mothershipd counts, topic `meter` | 30 a second; fewer if that costs more than 3 % of a core |
+| power, network, storage, each core, clocks | `/sys`, `/proc` | 4 a second |
+| temperatures, processes | `/sys`, `/proc` | every 2 s |
+
+- `gauge.rs` measures in two threads of its own, one for what is fast. They live as long as the page is drawn, and the fast one sleeps
+  unless a curve is in sight: not below a sheet, not scrolled away, not with the panel off. mothershipd's thread sleeps until somebody
+  subscribes to `meter`.
+- mothershipd writes counters into `/run/mothership/meter` (`mship_core::meter`), mapped by who reads them: no message per value. An older
+  mothershipd is asked for `resources` every 2 s. A card says so when a value comes less often than promised.
+- Values go into a `Series` (`mship-liquid`): a ring of time slots without a lock. A slot in which nothing was measured is a hole, and
+  nothing is made up but the line over up to three missed ones. Measuring fast doesn't allocate (`tests/gauge.rs` counts).
+- `Item::Graph` is drawn from the series: the renderer moves the curve on by the time alone, three slots behind, at the panel's rate.
+  The event loop draws the same scene again for it (`Pace::glides`) and asks the UI only when something came or its own time is due:
+  four times a second for the numbers.
+- What changes all the time goes to `Out::moving`, which is drawn after `Item::Still`; the rest of the page stays one picture. The ids
+  of such texts contain their value: they are there at once and don't flow.
+- What it costs is in the log: of measuring when the curves go out of sight (`graphs: …` of mship-home, `meter: …` of mothershipd), of
+  questions and pictures with `MSHIP_LOG=debug`. Not measured on a phone yet.
+
 ## Keyboard and terminal
 - `ui/keyboard.rs`: our own keyboard on the screen, English and German, one layout for each `Kind`. It lifts what is typed in on one curve.
   Nothing typed is kept; while a password can be read, no screenshot is given out.
