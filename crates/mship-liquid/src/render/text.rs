@@ -25,8 +25,6 @@ const BRIDGE: f32 = 0.3;
 const LIGHT_DIV: i32 = 4;
 /// drops in one line: more would not fit one draw with 16 bit indices
 const MOST_DROPS: usize = 16000;
-/// lines that become a texture of their own in one frame: each is a pass
-const MOST_BAKED: usize = 8;
 /// lines remembered, so that one that comes back doesn't appear anew
 const MOST_LINES: usize = 1024;
 /// bytes of lines' textures kept
@@ -63,7 +61,7 @@ struct Line {
     drops: Vec<Drop>,
     mesh: Option<(VertexBuffer, usize)>,
     made: Option<Made>,
-    /// its own texture, or this frame's place in the shared one
+    /// what is made stays; else it is gone after the frame
     own: bool,
     used: u64,
 }
@@ -248,10 +246,8 @@ impl Lines {
             used: frame,
         };
         match self.lines.get_mut(&key) {
-            None => {
-                let drops = ways(&[], &dots(&text, t.face));
-                self.lines.insert(key, fresh(drops, Some((now, (l.flow_time * 0.6).max(0.01)))));
-            }
+            // what is new is simply there: a page comes as a whole. Only what changes flows
+            None => _ = self.lines.insert(key, fresh(vec![], None)),
             Some(line) if line.face != t.face || line.dot != dot => {
                 *line = fresh(dots(&text, t.face).into_iter().map(still).collect(), None);
             }
@@ -279,53 +275,51 @@ impl Lines {
             self.liquid = Some(theme.liquid);
             self.lines.values_mut().for_each(|l| l.made = None);
         }
-        let mut live = vec![];
-        let mut again = vec![];
-        let mut baked = 0;
+        // what rests is made once, all of it in one picture; what flows in each frame
+        let (mut still, mut flowing) = (vec![], vec![]);
         for &k in keys {
             let Some(line) = self.lines.get_mut(&k) else { continue };
             if let Some((since, time)) = line.flow {
                 if now - since < time as f64 {
-                    again.push(Again::Flows(k));
-                } else {
-                    line.flow = None;
-                    line.mesh = None;
-                    line.made = None;
-                    line.drops.clear();
-                    line.cells = cells(&line.text, line.face);
+                    flowing.push(k);
+                    continue;
                 }
+                line.flow = None;
+                line.mesh = None;
+                line.made = None;
+                line.drops.clear();
+                line.cells = cells(&line.text, line.face);
             }
-            if line.made.is_some() && line.own {
-                continue;
+            if line.made.is_none() {
+                still.push(k);
             }
-            line.own = line.flow.is_none() && baked < MOST_BAKED;
-            if line.own {
-                baked += 1;
-            } else if line.flow.is_none() {
-                // its turn is in the next frame
-                again.push(Again::Waits(k));
-            }
-            live.push(k);
         }
-        if live.is_empty() {
-            if frame > self.idle_since + 120 {
-                (self.field, self.light, self.shared) = (None, None, None);
-            }
-            self.tidy(frame);
-            return Ok(again);
+        if !still.is_empty() || !flowing.is_empty() {
+            self.idle_since = frame;
+        } else if frame > self.idle_since + 120 {
+            (self.field, self.light, self.shared) = (None, None, None);
         }
-        self.idle_since = frame;
-        // places in the shared textures, in rows
-        let wide = live.iter().filter_map(|k| self.lines.get(k)).map(|l| l.cells.0 * l.dot + 2 * margin(l.dot)).max().unwrap_or(1).max(1024).min(gpu.most());
-        let mut todo = live.as_slice();
+        for (keys, keep) in [(&still, true), (&flowing, false)] {
+            self.make(gpu, sh, theme, keys, keep, now)?;
+        }
+        self.tidy(frame);
+        Ok(flowing.into_iter().map(Again::Flows).collect())
+    }
+
+    /// Give each line a place, in rows, in as many pictures as it takes.
+    fn make(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, keys: &[u64], keep: bool, now: f64) -> Result<(), String> {
+        let size = |l: &Line| {
+            let m = 2 * margin(l.dot);
+            ((l.cells.0 * l.dot + m + 3) / 4 * 4, (l.cells.1 * l.dot + m + 3) / 4 * 4)
+        };
+        let most = keys.iter().filter_map(|k| self.lines.get(k)).map(|l| size(l).0).max().unwrap_or(1).max(1024).min(gpu.most());
+        let mut todo = keys;
         while !todo.is_empty() {
-            let (mut x, mut y, mut row) = (0, 0, 0);
+            let (mut x, mut y, mut row, mut wide) = (0, 0, 0, 0);
             let mut places = vec![];
             for &k in todo {
-                let l = &self.lines[&k];
-                let size = (l.cells.0 * l.dot + 2 * margin(l.dot), l.cells.1 * l.dot + 2 * margin(l.dot));
-                let size = ((size.0 + 3) / 4 * 4, (size.1 + 3) / 4 * 4);
-                if x + size.0 > wide {
+                let size = size(&self.lines[&k]);
+                if x + size.0 > most {
                     (x, y, row) = (0, y + row, 0);
                 }
                 if y + size.1 > MOST_HIGH && !places.is_empty() {
@@ -333,19 +327,19 @@ impl Lines {
                 }
                 places.push((k, (x, y), size));
                 x += size.0;
-                row = row.max(size.1);
+                (row, wide) = (row.max(size.1), wide.max(x));
             }
-            // what doesn't fit at once gets textures of its own, or the next round would paint over this one
-            let several = places.len() < todo.len() || todo.len() < live.len();
+            // the next round would paint over the shared one
+            let fresh = keep || places.len() < keys.len();
             todo = &todo[places.len()..];
-            self.round(gpu, sh, theme, &places, (wide, y + row), several, now)?;
+            self.round(gpu, sh, theme, &places, (wide.min(most), y + row), (keep, fresh), now)?;
         }
-        self.tidy(frame);
-        Ok(again)
+        Ok(())
     }
 
+    /// One picture of several lines. `keep`: they stay; `fresh`: in a picture of its own, not in the one that is used each time.
     #[allow(clippy::too_many_arguments)]
-    fn round(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, places: &[(u64, (i32, i32), (i32, i32))], size: (i32, i32), own: bool, now: f64) -> Result<(), String> {
+    fn round(&mut self, gpu: &mut Gpu, sh: &Shaders, theme: &Theme, places: &[(u64, (i32, i32), (i32, i32))], size: (i32, i32), (keep, fresh): (bool, bool), now: f64) -> Result<(), String> {
         let l = &theme.liquid;
         let level = level(l);
         let light_size = (size.0 / LIGHT_DIV, size.1 / LIGHT_DIV);
@@ -383,39 +377,32 @@ impl Lines {
         let fields = gpu.field;
         let field = gpu.scratch("text field", &mut self.field, size, fields, |c| meshes.iter().for_each(|m| draw(c, &m.0, &add)))?;
         let light = gpu.scratch("text light", &mut self.light, light_size, fields, |c| meshes.iter().for_each(|m| draw(c, &m.1, &add)))?;
-        let paint = |from: (i32, i32), to: (i32, i32), dot: i32| {
-            let d = (from.0 - to.0, from.1 - to.1);
-            let k = 1.0 / LIGHT_DIV as f32;
+        let paint = |dot: i32| {
             let mut u = Uniforms::default();
-            u.put(&[d.0 as f32, d.1 as f32, d.0 as f32 * k, d.1 as f32 * k, k, 1.0 / amount[0], 1.0 / amount[1], level, l.edge.max(0.3), dot as f32]);
+            u.put(&[1.0 / LIGHT_DIV as f32, 1.0 / amount[0], 1.0 / amount[1], level, l.edge.max(0.3), dot as f32]);
             let kids = [&field, &light].map(|i| i.to_shader(None, linear(), None).map(Into::into));
             let [Some(a), Some(b)] = kids else { return Err("text: no shader".to_string()) };
             Ok(copy(sh.surface.shader(&u, &[a, b])?))
         };
-        let plain = gpu.plain;
-        let mut rest = vec![];
+        let mut parts = vec![];
         for &(k, at, sz) in places {
-            let line = self.lines.get_mut(&k).ok_or("text: line lost")?;
-            if line.own || own {
-                let p = paint(at, (0, 0), line.dot)?;
-                let image = gpu.pass("text", sz, plain, |c| {
-                    c.draw_rect(Rect::from_wh(sz.0 as f32, sz.1 as f32), &p);
-                    Ok(())
-                })?;
-                line.made = Some(Made { image, at: (0, 0) });
-                if line.own {
-                    (line.mesh, line.drops) = (None, vec![]);
-                }
-            } else {
-                rest.push((Rect::from_xywh(at.0 as f32, at.1 as f32, sz.0 as f32, sz.1 as f32), paint((0, 0), (0, 0), line.dot)?));
-            }
+            parts.push((Rect::from_xywh(at.0 as f32, at.1 as f32, sz.0 as f32, sz.1 as f32), paint(self.lines[&k].dot)?));
         }
-        if !rest.is_empty() {
-            let image = gpu.scratch("text", &mut self.shared, size, plain, |c| rest.iter().for_each(|(r, p)| _ = c.draw_rect(r, p)))?;
-            for &(k, at, _) in places {
-                if let Some(line) = self.lines.get_mut(&k).filter(|l| !l.own && !own) {
-                    line.made = Some(Made { image: image.clone(), at });
-                }
+        let put = |c: &Canvas| parts.iter().for_each(|(r, p)| _ = c.draw_rect(r, p));
+        let plain = gpu.plain;
+        let image = if fresh {
+            gpu.pass("text", size, plain, |c| {
+                put(c);
+                Ok(())
+            })?
+        } else {
+            gpu.scratch("text", &mut self.shared, size, plain, put)?
+        };
+        for &(k, at, _) in places {
+            let line = self.lines.get_mut(&k).ok_or("text: line lost")?;
+            (line.made, line.own) = (Some(Made { image: image.clone(), at }), keep);
+            if keep {
+                (line.mesh, line.drops) = (None, vec![]);
             }
         }
         Ok(())
@@ -474,15 +461,16 @@ fn draw(c: &Canvas, m: &Mesh, p: &Paint) {
 
 fn vertices(gpu: &mut Gpu, drops: &[Drop]) -> Result<(VertexBuffer, usize), String> {
     let n = drops.len().min(MOST_DROPS);
-    let mut v: Vec<u8> = Vec::with_capacity(n.max(1) * 4 * DROP_STRIDE);
+    let mut v: Vec<[f32; DROP_STRIDE / 4]> = Vec::with_capacity(n.max(1) * 4);
     for d in &drops[..n] {
         for c in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0f32)] {
-            let f = [d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1, d.much.0, d.much.1];
-            v.extend(f.iter().flat_map(|f| f.to_ne_bytes()));
+            v.push([d.from.x, d.from.y, d.to.x, d.to.y, d.grow.0, d.grow.1, d.delay, d.aside, c.0, c.1, d.much.0, d.much.1]);
         }
     }
-    v.resize(v.len().max(DROP_STRIDE), 0);
-    let b = skia_safe::gpu::meshes::make_vertex_buffer(&mut gpu.skia, &v).ok_or("text: no vertex buffer")?;
+    v.resize(v.len().max(1), [0.0; DROP_STRIDE / 4]);
+    // floats as bytes
+    let v = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * DROP_STRIDE) };
+    let b = skia_safe::gpu::meshes::make_vertex_buffer(&mut gpu.skia, v).ok_or("text: no vertex buffer")?;
     Ok((b, n))
 }
 

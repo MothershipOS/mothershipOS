@@ -172,6 +172,8 @@ wave_height = 3.5       # the liquid in a pill that starts
 wave_speed = 2.4
 scroll_friction = 2.2   # the list after a flick: more stops sooner
 toast_time = 4.0
+sheet_up = 0.30         # the sheet from below, and the keyboard
+sheet_down = 0.22
 
 [terminal]              # the terminal's page; its 16 colours as programs name them
 background = "#04100bf4"

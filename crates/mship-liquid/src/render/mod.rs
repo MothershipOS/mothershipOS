@@ -1,7 +1,7 @@
 //! The renderer: Skia (Ganesh) on the GPU, its GL context the backend's.
 //!
 //! A frame: what the scene asks for is placed in pixels (`collect`), what has to be made first is made in small
-//! passes (text that changed, a page's blur), then everything is drawn in one pass over the screen. Nothing ever reads the
+//! passes (text that changed, a page below a sheet), then everything is drawn in one pass over the screen. Nothing ever reads the
 //! screen back: glass knows what lies behind it (`steps`).
 
 mod fx;
@@ -26,11 +26,6 @@ use fx::{SHAPES, Shaders, Uniforms};
 use gl::Gl;
 use steps::{Steps, copy, linear};
 
-/// A page below a sheet is kept at this part of the resolution: it is blurred anyway.
-const PAGE_DIV: u32 = 2;
-/// From this blur on (see [`Item::Backdrop`]) only the blurred page is drawn, below it fades in over the sharp one.
-const PAGE_GONE: f32 = 0.25;
-
 /// What the last frame cost.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
@@ -48,8 +43,6 @@ pub struct Stats {
 pub enum Again {
     /// This text flows (its key: [`crate::scene::Text::id`], or one made from it when two have the same): `flow_time` after it changed.
     Flows(u64),
-    /// This text rests, but hasn't got its own texture yet: a few lines get theirs in each frame.
-    Waits(u64),
     /// This picture is drawn from another size: the next frame has it in its own.
     Scaled(String),
 }
@@ -158,7 +151,7 @@ impl Placed<'_> {
     }
 }
 
-/// A page under a sheet: what it shows and its steps of blur.
+/// A page under a sheet: a picture of it, made once and used as long as it stays the same. Nothing on it is drawn then.
 struct Page {
     items: Vec<Item>,
     parallax: f32,
@@ -166,10 +159,10 @@ struct Page {
     size: Vec2,
     px: (u32, u32),
     theme: Theme,
+    /// the first as sharp as the screen
     steps: Steps,
     /// no text on it was on its way, and no picture drawn from another size
     finished: bool,
-    used: u64,
 }
 
 pub struct Renderer {
@@ -254,6 +247,12 @@ impl Renderer {
         for now in [0.0, 0.1, 1e3, 1e3 + 0.1] {
             self.draw(&scene, theme, fbo, (size.0 as u32, size.1 as u32), now)?;
         }
+        // a page's pictures at their real size: their memory is there when the first sheet comes
+        for _ in 0..2 {
+            let sharp = self.gpu.pass("page", (px.0 as i32, px.1 as i32), self.gpu.plain, |_| Ok(()))?;
+            Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)?;
+            self.gpu.skia.flush_and_submit().map_err(|e| format!("Skia: {e:?}"))?;
+        }
         self.screen = None;
         self.back = None;
         self.pages.clear();
@@ -309,7 +308,13 @@ impl Renderer {
             self.back = None;
             self.back = Some((theme.clone(), px, Steps::background(&mut self.gpu, &self.shaders, theme, px)?));
         }
-        let mut placed = self.collect(scene, px, scale);
+        // pages that lie under something, the lowest first; those that are kept needn't even be looked at
+        let backdrops: Vec<(usize, f32, Color)> = (scene.items.iter().enumerate())
+            .filter_map(|(i, x)| if let Item::Backdrop { blur, dim } = x { Some((i, blur.clamp(0.0, 1.0), *dim)) } else { None })
+            .collect();
+        let kept = backdrops.iter().enumerate().take_while(|(d, b)| self.keeps(scene, theme, *d, b.0, px)).count();
+        self.pages.truncate(kept);
+        let mut placed = self.collect(scene, px, scale, kept);
 
         // text and pictures first: pages below a sheet show them too
         let mut keys = vec![];
@@ -328,17 +333,9 @@ impl Renderer {
             }
         }
 
-        // pages that lie under something, the lowest first
-        let backdrops: Vec<(usize, f32, Color)> = (scene.items.iter().enumerate())
-            .filter_map(|(i, x)| if let Item::Backdrop { blur, dim } = x { Some((i, blur.clamp(0.0, 1.0), *dim)) } else { None })
-            .collect();
-        for (d, &(end, blur, _)) in backdrops.iter().enumerate() {
-            if blur <= 0.0 && !placed.iter().any(|p| p.depth > d && matches!(p.item, Item::Glass(_))) {
-                continue;
-            }
-            self.page(scene, theme, &placed, &backdrops, d, end, px)?;
+        for d in kept..backdrops.len() {
+            self.page(scene, theme, &placed, &backdrops, d, px, &mut again)?;
         }
-        self.pages.retain(|p| p.used + 2 > self.frame);
 
         // the screen
         if !self.screen.as_ref().is_some_and(|(f, p, _)| (*f, *p) == (fbo, px)) {
@@ -351,25 +348,15 @@ impl Renderer {
         let sh = &self.shaders;
         let (lines, grids, pictures, frame) = (&self.lines, &self.grids, &mut self.pictures, self.frame);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
-        // what is under a page that hides it isn't drawn
-        let first = backdrops.iter().rposition(|b| b.1 >= PAGE_GONE).map_or(0, |i| i + 1);
         // pictures are uploaded before the pass begins
-        let images: Vec<Option<Image>> = placed.iter().map(|p| picture(p, pictures, &mut self.gpu, frame, &mut again)).collect();
+        let top = backdrops.len();
+        let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == top { picture(p, pictures, &mut self.gpu, frame, &mut again) } else { None }).collect();
         let parallax = scene.parallax * scale;
         let done = self.gpu.timed("screen", &mut surface, |c| -> Result<(), String> {
-            let all = skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32);
-            c.clear(Color4f::new(0.0, 0.0, 0.0, 1.0));
             let look = Look { sh, theme, grids, scale, steps: &steps, parallax, tilt: scene.tilt, backdrops: &backdrops };
-            for depth in first..=backdrops.len() {
-                if depth == 0 {
-                    look.sharp(c, 0, all, 1.0, Color::hex(0))?;
-                } else {
-                    let (_, blur, dim) = backdrops[depth - 1];
-                    look.blurred(c, depth, blur, dim, px)?;
-                }
-                for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == depth) {
-                    look.item(c, p, image.as_ref(), lines)?;
-                }
+            look.behind(c, top, px)?;
+            for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == top) {
+                look.item(c, p, image.as_ref(), lines)?;
             }
             Ok(())
         });
@@ -378,63 +365,48 @@ impl Renderer {
         Ok(again)
     }
 
-    /// The page before the backdrop `d`, made again only when it changed.
+    /// Whether the page before the backdrop `d`, which is item `end`, is still the one that was made.
+    fn keeps(&self, scene: &Scene, theme: &Theme, d: usize, end: usize, px: (u32, u32)) -> bool {
+        self.pages.get(d).is_some_and(|p| {
+            // text that flows changes a page without changing its items
+            p.finished && p.items == scene.items[..end] && p.parallax == scene.parallax && p.tilt == scene.tilt && p.px == px && p.size == scene.size && p.theme == *theme
+        })
+    }
+
+    /// Make the page before the backdrop `d`.
     #[allow(clippy::too_many_arguments)]
-    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, end: usize, px: (u32, u32)) -> Result<(), String> {
-        let items = &scene.items[..end];
-        let same = self.pages.get(d).is_some_and(|p| {
-            p.items == items && p.parallax == scene.parallax && p.tilt == scene.tilt && p.px == px && p.size == scene.size && p.theme == *theme
-        });
-        // text that flows changes a page without changing its items; once more when it has arrived
-        let flows = placed.iter().any(|p| p.depth <= d && self.lines.flows(p.text));
-        let same = same && !flows && self.pages[d].finished;
-        if same && self.pages[d].used + 1 >= self.frame {
-            self.pages[d].used = self.frame;
-            return Ok(());
-        }
-        let small = (px.0.div_ceil(PAGE_DIV), px.1.div_ceil(PAGE_DIV));
-        let k = 1.0 / PAGE_DIV as f32;
+    fn page(&mut self, scene: &Scene, theme: &Theme, placed: &[Placed], backdrops: &[(usize, f32, Color)], d: usize, px: (u32, u32), again: &mut Vec<Again>) -> Result<(), String> {
+        let flows = placed.iter().any(|p| p.depth == d && self.lines.flows(p.text));
         let mut later = vec![];
-        let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth <= d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
+        let images: Vec<Option<Image>> = placed.iter().map(|p| if p.depth == d { picture(p, &mut self.pictures, &mut self.gpu, self.frame, &mut later) } else { None }).collect();
         let (sh, lines, grids) = (&self.shaders, &self.lines, &self.grids);
         let steps: Vec<&Steps> = self.back.iter().map(|b| &b.2).chain(self.pages.iter().map(|p| &p.steps)).collect();
         let scale = px.0 as f32 / scene.size.x;
-        let first = backdrops[..d].iter().rposition(|b| b.1 >= PAGE_GONE).map_or(0, |i| i + 1);
-        let sharp = self.gpu.pass("page", (small.0 as i32, small.1 as i32), self.gpu.plain, |c| {
-            c.scale((k, k));
-            let all = skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32);
+        let sharp = self.gpu.pass("page", (px.0 as i32, px.1 as i32), self.gpu.plain, |c| {
             let look = Look { sh, theme, grids, scale, steps: &steps, parallax: scene.parallax * scale, tilt: scene.tilt, backdrops };
-            for depth in first..=d {
-                if depth == 0 {
-                    look.sharp(c, 0, all, 1.0, Color::hex(0))?;
-                } else {
-                    look.blurred(c, depth, backdrops[depth - 1].1, backdrops[depth - 1].2, px)?;
-                }
-                for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == depth) {
-                    look.item(c, p, image.as_ref(), lines)?;
-                }
+            look.behind(c, d, px)?;
+            for (p, image) in placed.iter().zip(&images).filter(|(p, _)| p.depth == d) {
+                look.item(c, p, image.as_ref(), lines)?;
             }
             Ok(())
         })?;
         let steps = Steps::blurred(&mut self.gpu, &self.shaders, sharp, px, TileMode::Clamp)?;
-        self.pages.truncate(d);
         self.pages.push(Page {
-            items: items.to_vec(),
+            items: scene.items[..backdrops[d].0].to_vec(),
             parallax: scene.parallax,
             tilt: scene.tilt,
             size: scene.size,
             px,
             theme: theme.clone(),
             steps,
-            // the screen asks for the same pictures, so it is the one that asks for the next frame
             finished: !flows && later.is_empty(),
-            used: self.frame,
         });
+        again.append(&mut later);
         Ok(())
     }
 
-    /// The items that are seen, in pixels, with what their layers do to them.
-    fn collect<'a>(&self, scene: &'a Scene, px: (u32, u32), scale: f32) -> Vec<Placed<'a>> {
+    /// The items that are seen, in pixels, with what their layers do to them; without those before the `known`th backdrop.
+    fn collect<'a>(&self, scene: &'a Scene, px: (u32, u32), scale: f32, known: usize) -> Vec<Placed<'a>> {
         #[derive(Clone, Copy)]
         struct State {
             scale: f32,
@@ -466,7 +438,7 @@ impl Renderer {
                 }
                 Item::Pop => now = stack.pop().unwrap_or(now),
                 Item::Backdrop { .. } => depth += 1,
-                _ if now.opacity <= 0.002 || now.scale <= 0.0 || now.clip.w <= 0.0 || now.clip.h <= 0.0 => {}
+                _ if depth < known || now.opacity <= 0.002 || now.scale <= 0.0 || now.clip.w <= 0.0 || now.clip.h <= 0.0 => {}
                 _ => {
                     let mut p = Placed { item, scale: now.scale, offset: now.offset, opacity: now.opacity, clip: now.clip, fade: now.fade, depth, under: Color::hex(0), frost: 0.0, text: 0 };
                     let Some(r) = bounds(&p).filter(|r| r.overlaps(now.clip)) else { continue };
@@ -573,54 +545,25 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
-    fn behind(&self, depth: usize) -> Result<[ChildPtr; 4], String> {
+    /// What glass over this page sees.
+    fn through(&self, depth: usize) -> Result<[ChildPtr; 4], String> {
         let s = self.steps.get(depth).ok_or("a page is missing")?;
         s.shaders(if depth == 0 { self.parallax.round() } else { 0.0 })
     }
 
-    /// One of the pictures that fill the screen, as it is.
-    fn sharp(&self, c: &Canvas, depth: usize, all: skia_safe::Rect, opacity: f32, dim: Color) -> Result<(), String> {
-        let [ChildPtr::Shader(s), ..] = self.behind(depth)? else { return Err("no background".into()) };
-        let mut p = if opacity < 1.0 { Paint::default() } else { copy(s.clone()) };
-        p.set_shader(s).set_alpha_f(opacity).set_anti_alias(false);
-        c.draw_rect(all, &p);
-        if dim.a > 0.0 {
-            let mut p = Paint::default();
-            p.set_color4f(Color4f::new(dim.r, dim.g, dim.b, dim.a), None).set_anti_alias(false);
-            c.draw_rect(all, &p);
-        }
-        Ok(())
-    }
-
-    /// A page, blurred and darkened, over the sharp one.
-    fn blurred(&self, c: &Canvas, depth: usize, blur: f32, dim: Color, px: (u32, u32)) -> Result<(), String> {
-        let all = rect(0.0, 0.0, px.0 as f32, px.1 as f32);
-        let t = (blur / PAGE_GONE).clamp(0.0, 1.0);
-        let opacity = t * t * (3.0 - 2.0 * t);
-        if opacity > 0.0 {
-            // the glass's shader, as a pane without thickness
-            let flat = Material {
-                tint: Color::hex(0),
-                frost: blur,
-                thickness: 0.0,
-                bevel: 1.0,
-                dispersion: 0.0,
-                rim: 0.0,
-                gloss: 0.0,
-                saturation: 1.0,
-                glow: Color::hex(0),
-                glow_size: 0.0,
-                shadow: 0.0,
-            };
-            let g = Glass { shapes: vec![crate::scene::Shape { rect: all.grown(64.0), radius: 0.0, tint: Color::hex(0) }], melt: 0.0, material: flat, press: None, fill: None };
-            let p = Placed { item: &Item::Pop, scale: 1.0, offset: vec2(0.0, 0.0), opacity, clip: all, fade: [0.0; 3], depth, under: Color::hex(0), frost: 0.0, text: 0 };
-            self.glass(c, &p, &g, all, dim)?;
-        }
-        if opacity < 1.0 && dim.a > 0.0 {
-            let mut p = Paint::default();
-            p.set_color4f(Color4f::new(dim.r, dim.g, dim.b, dim.a * (1.0 - opacity)), None).set_anti_alias(false);
-            c.draw_rect(sk(all), &p);
-        }
+    /// What lies behind the page `depth`, all over the screen: the background, or the page before, blurred and darkened.
+    fn behind(&self, c: &Canvas, depth: usize, px: (u32, u32)) -> Result<(), String> {
+        let [sharp, .., soft] = self.through(depth)?;
+        let shader = if depth == 0 {
+            let ChildPtr::Shader(s) = sharp else { return Err("no background".into()) };
+            s
+        } else {
+            let (_, blur, dim) = self.backdrops[depth - 1];
+            let mut u = Uniforms::default();
+            u.put(&[blur]).rgba(dim);
+            self.sh.veil.shader(&u, &[sharp, soft])?
+        };
+        c.draw_rect(skia_safe::Rect::from_wh(px.0 as f32, px.1 as f32), &copy(shader));
         Ok(())
     }
 
@@ -741,13 +684,9 @@ impl Look<'_> {
             _ => u.put(&[0.0; 8]),
         };
         u.put(&[s]);
-        fill(c, all, p.clip, self.sh.glass[kind].shader(&u, &self.behind(p.depth)?)?);
+        fill(c, all, p.clip, self.sh.glass[kind].shader(&u, &self.through(p.depth)?)?);
         Ok(())
     }
-}
-
-fn sk(r: Rect) -> skia_safe::Rect {
-    skia_safe::Rect::from_xywh(r.x, r.y, r.w, r.h)
 }
 
 /// `r`, as far as the clip lets it, on whole pixels: shaders do the edges.

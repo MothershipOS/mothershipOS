@@ -59,6 +59,7 @@ impl Uniforms {
 pub struct Shaders {
     pub back: Fx,
     pub down: Fx,
+    pub veil: Fx,
     pub glass: [Fx; SHAPES.len()],
     pub picture: Fx,
     pub solid: Fx,
@@ -91,6 +92,7 @@ impl Shaders {
         Ok(Shaders {
             back: Fx::new("back", include_str!("../../shaders/back.sksl"))?,
             down: Fx::new("down", include_str!("../../shaders/down.sksl"))?,
+            veil: Fx::new("veil", include_str!("../../shaders/veil.sksl"))?,
             glass: [glass(SHAPES[0])?, glass(SHAPES[1])?, glass(SHAPES[2])?, glass(SHAPES[3])?],
             picture: Fx::new("picture", &format!("{fade}{}", include_str!("../../shaders/picture.sksl")))?,
             solid: Fx::new("solid", &format!("{fade}{}", include_str!("../../shaders/solid.sksl")))?,

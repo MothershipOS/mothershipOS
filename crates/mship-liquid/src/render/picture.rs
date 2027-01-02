@@ -1,6 +1,7 @@
 //! Icons and symbols: an SVG becomes a texture once per size.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use resvg::{tiny_skia, usvg};
 use skia_safe::{AlphaType, ColorType, Data, Image, ImageInfo};
@@ -16,6 +17,8 @@ pub struct Pictures {
     kept: HashMap<Id, Kept>,
     /// sizes that were asked for and not there, with the frame: only those of this frame and the last one
     asked: HashMap<Id, u64>,
+    /// photos that are being made smaller beside the drawing: that takes longer than a frame
+    made: HashMap<Id, Receiver<Result<Vec<u8>, String>>>,
 }
 
 /// key and size (px)
@@ -34,16 +37,34 @@ impl Pictures {
         let id = (p.key.clone(), w, h);
         if !self.kept.contains_key(&id) {
             let steady = self.asked.get(&id).is_some_and(|f| f + 1 == frame);
-            let near = self.kept.iter_mut().filter(|(k, v)| k.0 == p.key && v.image.is_some()).min_by_key(|(k, _)| k.1.abs_diff(w));
-            if let Some((_, near)) = near.filter(|_| !steady) {
+            self.asked.retain(|_, f| *f + 1 >= frame);
+            if !steady && let Some(image) = self.near(&p.key, w, frame) {
                 *later = true;
-                near.used = frame;
-                let image = near.image.clone();
-                self.asked.retain(|_, f| *f + 1 >= frame);
                 self.asked.insert(id, frame);
-                return image;
+                return Some(image);
             }
-            let image = draw(&p.data, w, h).and_then(|i| {
+            // pixels take long to decode, and there is another size to show until then; a drawing is quick
+            let pixels = if p.data.starts_with(PNG) && self.kept.keys().any(|k| k.0 == p.key) {
+                let made = self.made.entry(id.clone()).or_insert_with(|| {
+                    let (to, from) = channel();
+                    let data = p.data.clone();
+                    std::thread::spawn(move || to.send(draw(&data, w, h)));
+                    from
+                });
+                match made.try_recv() {
+                    Ok(r) => r,
+                    Err(TryRecvError::Disconnected) => Err("it can't be made".into()),
+                    Err(TryRecvError::Empty) => {
+                        *later = true;
+                        self.asked.insert(id, frame);
+                        return self.near(&p.key, w, frame);
+                    }
+                }
+            } else {
+                draw(&p.data, w, h)
+            };
+            self.made.remove(&id);
+            let image = pixels.and_then(|v| raster(&v, w, h)).and_then(|i| {
                 skia_safe::gpu::images::texture_from_image(&mut gpu.skia, &i, skia_safe::gpu::Mipmapped::No, skia_safe::gpu::Budgeted::No)
                     .ok_or_else(|| "no texture".into())
             });
@@ -54,6 +75,13 @@ impl Pictures {
         let k = self.kept.get_mut(&id)?;
         k.used = frame;
         k.image.clone()
+    }
+
+    /// The same picture in the size that is nearest to `w`.
+    fn near(&mut self, key: &str, w: u32, frame: u64) -> Option<Image> {
+        let (_, near) = self.kept.iter_mut().filter(|(k, v)| k.0 == key && v.image.is_some()).min_by_key(|(k, _)| k.1.abs_diff(w))?;
+        near.used = frame;
+        near.image.clone()
     }
 
     /// What the last frame showed stays, even if that is too much: this one is about to ask for it.
@@ -69,10 +97,12 @@ impl Pictures {
     }
 }
 
-/// Fitted into `w` x `h`, in its middle.
-fn draw(data: &[u8], w: u32, h: u32) -> Result<Image, String> {
+const PNG: &[u8] = b"\x89PNG";
+
+/// Fitted into `w` x `h`, in its middle: its pixels, alpha multiplied in.
+fn draw(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     let mut map = tiny_skia::Pixmap::new(w, h).ok_or("no size")?;
-    if data.starts_with(b"\x89PNG") {
+    if data.starts_with(PNG) {
         let src = tiny_skia::Pixmap::decode_png(data).map_err(|e| e.to_string())?;
         let k = (w as f32 / src.width() as f32).min(h as f32 / src.height() as f32);
         // halves first: a large step would leave pixels out
@@ -95,8 +125,12 @@ fn draw(data: &[u8], w: u32, h: u32) -> Result<Image, String> {
         let (x, y) = ((w as f32 - s.width() * k) / 2.0, (h as f32 - s.height() * k) / 2.0);
         resvg::render(&tree, tiny_skia::Transform::from_row(k, 0.0, 0.0, k, x, y), &mut map.as_mut());
     }
+    Ok(map.take())
+}
+
+fn raster(pixels: &[u8], w: u32, h: u32) -> Result<Image, String> {
     let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-    skia_safe::images::raster_from_data(&info, Data::new_copy(map.data()), w as usize * 4).ok_or_else(|| "no image".into())
+    skia_safe::images::raster_from_data(&info, Data::new_copy(pixels), w as usize * 4).ok_or_else(|| "no image".into())
 }
 
 fn put(to: &mut tiny_skia::Pixmap, from: &tiny_skia::Pixmap, t: tiny_skia::Transform) {

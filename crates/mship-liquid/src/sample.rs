@@ -114,13 +114,13 @@ pub fn home(theme: &Theme, px: (u32, u32), pills: usize, scroll: f32, clock: &st
     Scene { size, parallax: -scroll * theme.background.parallax, tilt: vec2(0.0, 0.0), items }
 }
 
-/// A sheet that is `open` (0..1) over `scene`.
+/// A sheet over `scene`, `open`: how much of it has come up from below (0..1).
 pub fn sheet(theme: &Theme, mut scene: Scene, open: f32) -> Scene {
     let (l, t) = (&theme.layout, &theme.text);
     let size = scene.size;
     scene.items.push(Item::Backdrop { blur: open, dim: Color::hex(0x02080566).alpha(open) });
-    scene.items.push(Item::Push(Layer { offset: vec2(0.0, (1.0 - open) * 200.0), opacity: open, ..Default::default() }));
-    let r = rect(l.margin, size.y * 0.34, size.x - 2.0 * l.margin, size.y * 0.5);
+    let r = rect(l.margin, size.y * 0.5 - l.margin, size.x - 2.0 * l.margin, size.y * 0.5);
+    scene.items.push(Item::Push(Layer { offset: vec2(0.0, (1.0 - open) * (size.y - r.y + 20.0)), ..Default::default() }));
     scene.items.push(Item::Glass(Glass { shapes: vec![Shape { rect: r, radius: l.sheet_radius, tint: Color::hex(0) }], melt: 0.0, material: theme.glass.sheet, press: None, fill: None }));
     scene.items.push(text(&["sheet", "title"], "Remove Ubuntu?", vec2(r.x + 26.0, r.y + 26.0), Face::Bold, 1.8, t.bright, theme));
     for (i, line) in ["Its apps and files are deleted.", "This can't be taken back.", "Memory 4.0 GB   Disk 21 GB"].iter().enumerate() {
@@ -174,5 +174,5 @@ pub fn every_kind(theme: &Theme, px: (u32, u32)) -> Scene {
     }
     s.items.push(Item::Solid(Solid { rect: rect(20.0, 20.0, 40.0, 10.0), radius: 5.0, color: m.tint }));
     s.items.extend(terminal(theme, px, 0).items.pop());
-    sheet(theme, s, 1.0 / 16.0)
+    sheet(theme, s, 0.5)
 }

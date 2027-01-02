@@ -117,6 +117,8 @@ pub struct Motion {
     pub wave_speed: f32,
     pub scroll_friction: f32,
     pub toast_time: f32,
+    pub sheet_up: f32,
+    pub sheet_down: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -348,6 +350,7 @@ section!(Icon { off_saturation: 0.0..1.0, off_opacity: 0.0..1.0, asleep_saturati
 section!(Motion {
     press_scale: 0.5..1.2, press_time: 0.02..2.0, spring_time: 0.05..3.0, spring_damping: 0.1..2.0, state_time: 0.02..5.0,
     melt_distance: 0.0..120.0, wave_height: 0.0..30.0, wave_speed: 0.0..20.0, scroll_friction: 0.1..20.0, toast_time: 0.5..60.0,
+    sheet_up: 0.02..3.0, sheet_down: 0.02..3.0,
 });
 section!(Terminal {
     background, text, cursor, selection, line: 6.0..60.0, black, red, green, yellow, blue, magenta, cyan, white,

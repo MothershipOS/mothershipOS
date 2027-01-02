@@ -27,8 +27,9 @@ pub enum Item {
     /// what follows, until [`Item::Pop`], is clipped, moved and faded as one
     Push(Layer),
     Pop,
-    /// everything before this is the backdrop of the glass after it, blurred and darkened (a sheet over a page). `blur`: 0
-    /// (sharp) .. 1. Outside of layers
+    /// everything before this is the backdrop of what comes after it, blurred and darkened (a sheet over a page). `blur`: how
+    /// much of the blurred picture lies over the sharp one, 0..1. The page below is drawn once and kept until an item on it
+    /// changes: it costs next to nothing as long as it rests. Outside of layers
     Backdrop { blur: f32, dim: Color },
 }
 

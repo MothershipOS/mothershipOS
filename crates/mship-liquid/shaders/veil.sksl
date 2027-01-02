@@ -1,0 +1,15 @@
+// A page that lies under something: its own picture, more and more of its blurred one over it, and darkness.
+uniform shader sharp;
+uniform shader soft;
+uniform half blur;   // 0 .. 1
+uniform half4 dim;   // alpha not multiplied in
+
+half4 main(float2 p) {
+    half3 c = mix(sharp.eval(p).rgb, soft.eval(p).rgb, blur);
+    c = mix(c, dim.rgb, dim.a);
+    // what is blurred has more shades than the screen
+    float3 q = fract(float3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    c += half(fract((q.x + q.y) * q.z) - 0.5) / 255.0 * blur;
+    return half4(saturate(c), 1.0);
+}

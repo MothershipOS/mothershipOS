@@ -131,7 +131,9 @@ fn a_scene_that_rests_asks_for_no_frame_and_is_the_same_again() {
     let mut now = 0.0;
     let home = sample::home(&t, PX, 3, 0.0, "21:07");
     for s in [home.clone(), sample::sheet(&t, home, 1.0)] {
-        assert!(o.draw(&s, &t, now).unwrap(), "new text doesn't flow");
+        o.draw(&s, &t, now).unwrap();
+        // a picture in two sizes needs another frame, text never
+        assert!(o.renderer.stats().again.iter().all(|a| matches!(a, Again::Scaled(_))), "new text isn't there at once");
         let a = rest(&mut o, &s, &t, &mut now);
         now += 7.0;
         assert!(!o.draw(&s, &t, now).unwrap());
@@ -184,7 +186,7 @@ fn a_changed_text_ends_like_a_new_one() {
         rest(&mut o, &sa, &t, &mut now);
         // changed back and again on the way
         now += 0.1;
-        assert!(o.draw(&sb, &t, now).unwrap() || b.is_empty(), "{a} -> {b} doesn't flow");
+        assert!(o.draw(&sb, &t, now).unwrap() || a.is_empty() || b.is_empty(), "{a} -> {b} doesn't flow");
         for s in [&sa, &sb] {
             now += 0.1;
             o.draw(s, &t, now).unwrap();
@@ -210,6 +212,23 @@ fn a_page_below_a_sheet_follows_what_happens_on_it() {
     for (x, y) in [(190.0, 190.0), (60.0, 190.0)] {
         let (r, b) = (at(&red, x, y), at(&blue, x, y));
         assert!(r[0] > r[2] + 40 && b[2] > b[0] + 40, "{x} {y}: {r:?} {b:?}");
+    }
+}
+
+#[test]
+fn a_page_below_a_sheet_is_drawn_once() {
+    let px = (1080, 2160);
+    let Some(mut o) = gpu(px) else { return };
+    let t = Theme::default();
+    o.renderer.warm_up(&t, px).unwrap();
+    let home = || sample::home(&t, px, 3, 0.0, "09:59");
+    o.draw(&home(), &t, 0.0).unwrap();
+    let without = o.renderer.stats().draws;
+    for i in 1..30 {
+        assert!(!o.draw(&sample::sheet(&t, home(), i as f32 / 30.0), &t, i as f64).unwrap(), "the sheet isn't finished in frame {i}");
+        let s = o.renderer.stats();
+        assert_eq!(s.passes.iter().filter(|p| p.name == "page").count(), (i == 1) as usize, "{i}");
+        assert!(i == 1 || s.draws < without, "{i}: {} draws, {without} without a sheet", s.draws);
     }
 }
 
@@ -343,23 +362,14 @@ fn every_reason_for_another_frame_is_named_and_ends() {
     let t = Theme::default();
     let lines = |w: &str| scene((0..30).map(|i| Item::Text(Text { id: i, pos: vec2(10.0, i as f32 * 12.0), ..word(w, 1.0, Face::Small) })).collect());
     let time = t.liquid.flow_time as f64;
-    for (now, w) in [(10.0, "one"), (20.0, "two")] {
-        for at in [0.0, 0.5, 0.99] {
-            let more = o.draw(&lines(w), &t, now + at * time).unwrap();
-            let flow = o.renderer.stats().again.iter().filter(|a| matches!(a, Again::Flows(_))).count();
-            // new text comes faster than changed text
-            assert!(flow == 30 && more || w == "one" && at > 0.5, "{w} {at} {flow}");
-        }
-        // 30 lines, a few a frame, without any time going by
-        let mut left = vec![];
-        while o.draw(&lines(w), &t, now + time).unwrap() {
-            let again = &o.renderer.stats().again;
-            assert!(again.iter().all(|a| matches!(a, Again::Waits(_))), "{again:?}");
-            left.push(again.len());
-            assert!(left.len() < 5, "{left:?}");
-        }
-        assert!(o.renderer.stats().again.is_empty() && left.is_sorted_by(|a, b| a > b), "{left:?}");
+    // new text is there at once, all of it
+    assert!(!o.draw(&lines("one"), &t, 10.0).unwrap());
+    for at in [0.0, 0.5, 0.99] {
+        assert!(o.draw(&lines("two"), &t, 20.0 + at * time).unwrap());
+        let again = &o.renderer.stats().again;
+        assert!(again.len() == 30 && again.iter().all(|a| matches!(a, Again::Flows(_))), "{again:?}");
     }
+    assert!(!o.draw(&lines("two"), &t, 20.0 + time).unwrap());
     let mut now = 30.0;
     rest(&mut o, &scene(vec![sign("a", 20.0, 20.0, 22.0)]), &t, &mut now);
     assert!(o.draw(&scene(vec![sign("a", 20.0, 20.0, 40.0)]), &t, now).unwrap());

@@ -38,9 +38,21 @@ fn films() -> Vec<(&'static str, Film)> {
         (
             "sheet opening",
             Box::new(|t, px, i, _| {
-                let x = (i % 60) as f32 / 30.0;
-                let x = if x > 1.0 { 2.0 - x } else { x };
-                sample::sheet(t, sample::home(t, px, 5, 0.0, "21:07"), x * x * (3.0 - 2.0 * x))
+                // again and again a new one: 0.3 s up, a moment, 0.2 s down, a moment without it
+                let (n, x) = (i / 60, (i % 60) as f32);
+                let open = 1.0 - (1.0 - (x / 27.0).min(1.0)).powi(3) - ((x - 32.0) / 18.0).clamp(0.0, 1.0).powi(2);
+                let home = sample::home(t, px, 5, 0.0, "21:07");
+                if open <= 0.0 {
+                    return home;
+                }
+                let below = home.items.len();
+                let mut s = sample::sheet(t, home, open);
+                for x in &mut s.items[below..] {
+                    if let Item::Text(x) = x {
+                        x.id = x.id.wrapping_add(n as u64);
+                    }
+                }
+                s
             }),
         ),
         (

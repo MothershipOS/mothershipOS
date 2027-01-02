@@ -2,14 +2,13 @@
 // blue and alpha where its surface leans (0.5: flat).
 uniform shader field;
 uniform shader light;
-uniform float4 from;     // our pixel to the field's, our pixel to the light's (after scaling)
 uniform float light_scale;
 uniform float2 amount;   // one over what the fields were scaled with
 uniform float level;
 uniform float soft;      // the edge's width, px
 uniform float dot_;      // a font pixel, px
 
-float2 at(float2 p) { return float2(field.eval(p + from.xy).rg) * amount; }
+float2 at(float2 p) { return float2(field.eval(p).rg) * amount; }
 
 half4 main(float2 p) {
     float2 f = at(p);
@@ -21,6 +20,6 @@ half4 main(float2 p) {
     lean /= max(1.0, f.y);  // where many drops meet it is high, not rough
     // soft towards the steepest, so that an edge still turns
     lean = lean / sqrt(1.0 + dot(lean, lean));
-    half glow = half(saturate(light.eval(p * light_scale + from.zw).r));
+    half glow = half(saturate(light.eval(p * light_scale).r));
     return half4(cover, glow, half2(lean * 0.5 + 0.5));
 }
