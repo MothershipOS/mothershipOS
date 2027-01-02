@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,10 @@ use mship_screen::kms::{Commit, Kms, Planes};
 use super::egl::{Gpu, Losses, Lost};
 use super::evdev::Hands;
 use super::idle::{self, Idle};
+use super::moves::{self, Made, Moves};
 use super::pace::Do;
-use super::{Options, Stage};
+use super::places::Places;
+use super::{Options, Stage, cpu_us};
 use crate::daemon::Daemon;
 
 const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
@@ -93,11 +95,34 @@ impl Drop for Glass {
     }
 }
 
+/// The GPU is through with it: nobody writes into its memory any more.
+fn ready(bo: &BufferObject<()>) -> bool {
+    let Ok(fd) = bo.fd() else { return false };
+    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one descriptor, ours
+    unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLIN != 0 }
+}
+
+/// The clock the kernel tells flips and fences by.
+fn monotonic() -> Duration {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid place for the answer
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
 fn render_node() -> Option<OwnedFd> {
     let mut nodes: Vec<_> = std::fs::read_dir("/dev/dri").ok()?.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("/renderD")).collect();
     nodes.sort();
     let open = |p: &std::path::PathBuf| File::options().read(true).write(true).custom_flags(libc::O_CLOEXEC).open(p).ok();
     nodes.iter().find_map(open).map(Into::into)
+}
+
+struct Picture {
+    bo: BufferObject<()>,
+    fb: framebuffer::Handle,
+    /// for the debug log
+    made: Option<Made>,
 }
 
 /// The panel while we have it.
@@ -107,9 +132,9 @@ struct Loan {
     fbs: HashMap<usize, framebuffer::Handle>,
     /// of a surface that is gone; the last one may still be on the panel
     stale: Vec<framebuffer::Handle>,
-    /// on the panel now, and on its way there
-    shown: Option<BufferObject<()>>,
-    next: Option<BufferObject<()>>,
+    /// the pictures on the panel and before it
+    places: Places<Picture>,
+    moves: Moves,
     /// its first picture since it is ours or lit is to be told
     first: bool,
 }
@@ -146,10 +171,19 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
     r
 }
 
+impl Loan {
+    /// A refresh of the panel (s).
+    fn refresh(&self) -> f64 {
+        1.0 / self.kms.mode.vrefresh().max(1) as f64
+    }
+}
+
 impl Panel {
     fn rounds(&mut self) -> Result<(), String> {
         loop {
             self.news()?;
+            // after the news: switched off meanwhile, it would light the panel again
+            self.send();
             let now = self.stage.now();
             self.wait.take_if(|t| *t <= now);
             if let Some(i) = self.hands.as_mut().and_then(|h| h.keys.repeated(now)) {
@@ -162,14 +196,14 @@ impl Panel {
                     if !self.can() {
                         continue;
                     }
-                    let mut lost = self.picture().err();
+                    let mut lost = self.picture(now).err();
                     while let Some(l) = lost.take() {
                         std::thread::sleep(Duration::from_secs_f64(self.losses.again(l, self.stage.now())?));
                         lost = self.anew().err().map(Lost::ours);
                     }
                 }
                 // no flip tells the next refresh, the clock does
-                Do::Beat => self.wait = self.loan.as_ref().map(|l| self.stage.now() + 1.0 / l.kms.mode.vrefresh().max(1) as f64),
+                Do::Beat => self.wait = self.loan.as_ref().map(|l| self.stage.now() + l.refresh()),
                 Do::Nothing => {}
             }
             self.tell();
@@ -179,7 +213,8 @@ impl Panel {
 
     /// The panel takes a picture.
     fn can(&self) -> bool {
-        self.on && self.wait.is_none() && self.loan.as_ref().is_some_and(|l| l.next.is_none())
+        let free = || self.glass.as_ref().is_some_and(|g| g.surface.has_free_buffers());
+        self.on && self.wait.is_none() && self.loan.as_ref().is_some_and(|l| l.places.can(free))
     }
 
     /// What mship-screen says.
@@ -227,7 +262,7 @@ impl Panel {
             self.glass = None;
         }
         self.stage.resize(kms.size());
-        self.loan = Some(Loan { kms, fbs: HashMap::new(), stale: vec![], shown: None, next: None, first: true });
+        self.loan = Some(Loan { kms, fbs: HashMap::new(), stale: vec![], places: Places::default(), moves: Moves::default(), first: true });
         if self.glass.is_none() {
             self.anew()?;
         }
@@ -241,9 +276,8 @@ impl Panel {
         self.stage.forget();
         if let Some(l) = &mut self.loan {
             l.stale.extend(l.fbs.drain().map(|(_, fb)| fb));
-            l.shown = None;
             // (one on its way tells its flip all the same)
-            l.next = None;
+            l.places.clear();
         }
         self.glass = None;
         let Some(l) = &self.loan else { return Ok(()) };
@@ -278,13 +312,16 @@ impl Panel {
             if let Some(i) = self.hands.take().and_then(|mut h| h.cancel()) {
                 self.stage.input(i, self.stage.now());
             }
+            if let Some(l) = &mut self.loan {
+                l.places.dark();
+            }
             return;
         }
         if let Some(l) = &mut self.loan {
             // the flip that was under way ended with the panel
             l.kms.flips();
             l.kms.flip_pending = false;
-            l.shown = l.next.take().or(l.shown.take());
+            l.places.lit();
             l.first = true;
         }
         self.hands = Some(Hands::open());
@@ -296,9 +333,10 @@ impl Panel {
         self.stage.pace.spoil();
     }
 
-    /// The stage's scene on the panel.
-    fn picture(&mut self) -> Result<(), Lost> {
+    /// The stage's scene on the panel, now or after the one that is on its way. `began`: when the UI was asked for it.
+    fn picture(&mut self, began: f64) -> Result<(), Lost> {
         let (Some(l), Some(g)) = (&mut self.loan, &self.glass) else { return Ok(()) };
+        let (asked, ran) = (self.stage.asked_us, cpu_us());
         self.stage.draw().map_err(Lost::ours)?;
         g.gpu.swap(g.target)?;
         let bo = g.front().map_err(Lost::ours)?;
@@ -307,8 +345,25 @@ impl Panel {
             Some(fb) => *fb,
             None => *l.fbs.entry(key).or_insert(g.framebuffer(&l.kms, &bo).map_err(Lost::ours)?),
         };
-        match l.kms.commit(fb, g.px.0, g.px.1) {
-            Commit::Ok => l.next = Some(bo),
+        let refresh = l.refresh();
+        let done = self.stage.now();
+        l.places.drawn(began, done, refresh);
+        let made = log::log_enabled!(log::Level::Debug)
+            .then(|| Made { began, done, cpu: (asked + cpu_us() - ran) as f64 / 1e6, fence: bo.fd().ok().and_then(|fd| moves::fence(&fd)) });
+        l.places.wait(Picture { bo, fb, made });
+        self.send();
+        Ok(())
+    }
+
+    /// The finished picture to the panel, if that takes one.
+    fn send(&mut self) {
+        if !self.on {
+            return;
+        }
+        let Some(l) = &mut self.loan else { return };
+        let Some(p) = l.places.due() else { return };
+        match l.kms.commit(p.fb, p.bo.width(), p.bo.height()) {
+            Commit::Ok => l.places.sent(p),
             // switched off or taken just now: mship-screen said so before it did it, and that is read first
             Commit::Failed(e) => {
                 log::debug!("a picture was refused: {e}");
@@ -324,7 +379,6 @@ impl Panel {
                 self.screen.anew();
             }
         }
-        Ok(())
     }
 
     /// For mship-screen and mothershipd.
@@ -355,6 +409,12 @@ impl Panel {
         let lit = self.hands.as_ref().map(|h| h.keys.due());
         let more = [screen, self.wait, lit.flatten(), self.idle.as_ref().filter(|_| self.on).and_then(Idle::due)].into_iter().flatten().reduce(f64::min);
         let can = self.can();
+        if let Some(l) = self.loan.as_mut().filter(|l| l.places.idle()) {
+            let refresh = l.refresh();
+            if self.stage.pace.sleep(can, now).is_none_or(|t| t > 3.0 * refresh) {
+                l.moves.rest(refresh);
+            }
+        }
         let mut fds: Vec<(BorrowedFd, i16)> = vec![];
         let (link, kms) = (self.screen.fd(), self.loan.as_ref().map(|l| l.kms.card.as_fd()));
         fds.extend(link.map(|f| (f, libc::POLLIN)));
@@ -368,10 +428,18 @@ impl Panel {
         };
         if flip
             && let Some(l) = &mut self.loan
-            && l.kms.flips() > 0
+            && let Some(at) = l.kms.flipped().last()
         {
+            // when it was, not when we came to read it
+            let (now, late) = (self.stage.now(), monotonic().saturating_sub(*at).as_secs_f64());
+            let at = if late < 1.0 { now - late } else { now };
             l.kms.flip_pending = false;
-            l.shown = l.next.take().or(l.shown.take());
+            let refresh = l.refresh();
+            l.places.flipped(at, refresh, |p| ready(&p.bo));
+            if let Some(m) = l.places.shown().and_then(|p| p.made.as_ref()) {
+                let through = m.fence.as_ref().and_then(moves::through).map(|ns| now - monotonic().saturating_sub(Duration::from_nanos(ns)).as_secs_f64());
+                l.moves.seen(m, through, at, refresh);
+            }
             l.stale.drain(..).for_each(|fb| l.kms.rm_fb(fb));
             if std::mem::take(&mut l.first) {
                 self.screen.shown();

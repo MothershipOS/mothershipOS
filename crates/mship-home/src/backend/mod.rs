@@ -9,7 +9,9 @@ mod evdev;
 mod finger;
 mod idle;
 mod keys;
+mod moves;
 mod pace;
+mod places;
 #[cfg(feature = "window")]
 pub mod wayland;
 
@@ -72,6 +74,9 @@ struct Stage {
     renderer: Option<Renderer>,
     pace: Pace,
     start: Instant,
+    /// a test's own time
+    #[cfg(test)]
+    clock: Option<f64>,
     /// the time the UI knows: only forward
     told: f64,
     scene: Option<Scene>,
@@ -79,6 +84,8 @@ struct Stage {
     /// its shell runs on whatever is on the screen
     term: term::Handle,
     count: Count,
+    /// what the last question took (µs)
+    asked_us: u64,
     said: (f64, Count),
 }
 
@@ -109,15 +116,22 @@ impl Stage {
             renderer: None,
             pace: Pace::new(),
             start: Instant::now(),
+            #[cfg(test)]
+            clock: None,
             told: 0.0,
             scene: None,
             screen: Screen { px: (0, 0), top_inset_px: o.inset },
             count: Count::default(),
+            asked_us: 0,
             said: (0.0, Count::default()),
         }
     }
 
     fn now(&self) -> f64 {
+        #[cfg(test)]
+        if let Some(t) = self.clock {
+            return t;
+        }
         self.start.elapsed().as_secs_f64()
     }
 
@@ -164,12 +178,14 @@ impl Stage {
         }
         self.told = self.told.max(now);
         if self.scene.is_some() && self.pace.glides(can, now) {
+            self.asked_us = 0;
             return Do::Draw;
         }
         self.count.asked += 1;
         let before = cpu_us();
         let f = self.app.frame(self.screen, self.told, wall());
-        self.count.ask_us += cpu_us() - before;
+        self.asked_us = cpu_us() - before;
+        self.count.ask_us += self.asked_us;
         let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
         // None while nobody sees the screen: what comes after it is new, so the first picture on the way back is the right one
         self.scene = f.scene;
@@ -368,7 +384,7 @@ mod tests {
         stage.resize((1080, 2160));
         // the clock is ours: pictures 60 times a second
         let picture = |stage: &mut Stage, t: f64| {
-            stage.start = Instant::now() - Duration::from_secs_f64(t);
+            stage.clock = Some(t);
             let (asked, before) = (stage.count.asked, stage.told);
             let drawn = stage.turn(true) == Do::Draw;
             if drawn {

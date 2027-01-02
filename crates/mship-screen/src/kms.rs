@@ -331,7 +331,13 @@ impl Kms {
 
     /// Page flips done since the last call.
     pub fn flips(&self) -> usize {
-        self.card.receive_events().map(|ev| ev.filter(|e| matches!(e, drm::control::Event::PageFlip(_))).count()).unwrap_or(0)
+        self.flipped().len()
+    }
+
+    /// The same, each with its time by the kernel's monotonic clock.
+    pub fn flipped(&self) -> Vec<std::time::Duration> {
+        let time = |e| if let drm::control::Event::PageFlip(f) = e { Some(f.duration) } else { None };
+        self.card.receive_events().map(|ev| ev.filter_map(time).collect()).unwrap_or_default()
     }
 }
 
