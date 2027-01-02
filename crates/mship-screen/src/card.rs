@@ -32,7 +32,12 @@ pub struct Displays {
     card: Card,
     panel: String,
     pipes: BTreeMap<String, Pipe>,
+    /// the process before us left pictures of its own on the card
+    left: bool,
 }
+
+/// An old process's buffers have the lowest numbers, and there were few of them.
+const OLD_BUFFERS: u32 = 64;
 
 fn e(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
@@ -44,13 +49,46 @@ fn commit(card: &Card, req: atomic::AtomicModeReq) -> std::io::Result<()> {
 }
 
 impl Displays {
-    /// `fd`: the card. It is the master by being the first to open it, or still, when it comes from before a restart.
-    pub fn new(fd: OwnedFd, panel: &str) -> Result<Displays, String> {
+    /// `fd`: the card. It is the master by being the first to open it, or still, when it comes from before a restart (`again`).
+    pub fn new(fd: OwnedFd, panel: &str, again: bool) -> Result<Displays, String> {
         let card = Card(fd);
         card.set_client_capability(ClientCapability::UniversalPlanes, true).map_err(e("planes"))?;
         card.set_client_capability(ClientCapability::Atomic, true).map_err(e("this display controller has no atomic mode setting"))?;
         card.acquire_master_lock().map_err(e("the displays belong to another program"))?;
-        Ok(Displays { card, panel: panel.into(), pipes: BTreeMap::new() })
+        if again {
+            // nothing on this descriptor is ours yet. What is on a display stays there: its framebuffer keeps the memory
+            for h in (1..=OLD_BUFFERS).filter_map(drm::control::from_u32::<drm::buffer::Handle>) {
+                let _ = card.close_buffer(h);
+            }
+        }
+        Ok(Displays { card, panel: panel.into(), pipes: BTreeMap::new(), left: again })
+    }
+
+    /// The framebuffers of the process before us, once none of them is on a display (one that goes while it is shown takes the
+    /// pipe with it).
+    fn clear(&mut self) {
+        if !self.left {
+            return;
+        }
+        let (Ok(all), Ok(planes)) = (self.card.resource_handles(), self.card.plane_handles()) else { return };
+        let shown: Vec<_> = planes.iter().filter_map(|p| self.card.get_plane(*p).ok()?.framebuffer()).collect();
+        let ours = |f: &framebuffer::Handle| self.pipes.values().any(|p| p.own.as_ref().is_some_and(|o| o.1 == *f));
+        let old: Vec<_> = all.framebuffers().iter().filter(|f| !ours(f)).collect();
+        self.left = old.iter().any(|f| shown.contains(f));
+        old.into_iter().filter(|f| !shown.contains(f)).for_each(|f| {
+            let _ = self.card.destroy_framebuffer(*f);
+        });
+    }
+
+    /// A pipe the process before us lit is ours as well, though nobody has asked for it since.
+    fn find(&mut self, output: &str) {
+        let lit = |c: connector::Info| c.current_encoder().and_then(|x| self.card.get_encoder(x).ok()).and_then(|x| x.crtc()).is_some();
+        if !self.pipes.contains_key(output)
+            && self.connector(output).is_ok_and(lit)
+            && let Err(e) = self.pipe(output)
+        {
+            println!("{output}: {e}");
+        }
     }
 
     pub fn card(&self) -> &Card {
@@ -120,6 +158,29 @@ impl Displays {
         info.current_encoder().and_then(|x| self.card.get_encoder(x).ok()).and_then(|x| x.crtc()) == Some(*c)
     }
 
+    /// Black, or `text`, on the display.
+    fn picture(&mut self, output: &str, text: Option<&str>) -> Result<(), String> {
+        self.pipe(output)?;
+        let (card, Some(p)) = (&self.card, self.pipes.get_mut(output)) else { return Ok(()) };
+        let size = (p.mode.size().0 as u32, p.mode.size().1 as u32);
+        if p.own.as_ref().is_none_or(|o| o.2 != text.is_some()) {
+            let (mut b, fb) = kms::dumb(card, size).map_err(e("no memory for a picture of ours"))?;
+            if let Some(t) = text {
+                let pitch = drm::buffer::Buffer::pitch(&b) as usize;
+                let mut m = card.map_dumb_buffer(&mut b).map_err(e("a picture of ours"))?;
+                note::write(m.as_mut(), (size.0 as usize, size.1 as usize), pitch, t);
+            }
+            if let Some((old, old_fb, _)) = p.own.replace((b, fb, text.is_some())) {
+                // after the new one is on the display: a picture that goes while it is shown takes the pipe with it
+                show(card, p)?;
+                let _ = card.destroy_framebuffer(old_fb);
+                let _ = card.destroy_dumb_buffer(old);
+                return Ok(());
+            }
+        }
+        show(card, p)
+    }
+
     fn give_up(&mut self, output: &str) {
         if let Some(p) = self.pipes.remove(output) {
             if let Some((b, fb, _)) = p.own {
@@ -177,28 +238,13 @@ impl Pipes for Displays {
     }
 
     fn own(&mut self, output: &str, text: Option<&str>) -> Result<(), String> {
-        self.pipe(output)?;
-        let (card, Some(p)) = (&self.card, self.pipes.get_mut(output)) else { return Ok(()) };
-        let size = (p.mode.size().0 as u32, p.mode.size().1 as u32);
-        if p.own.as_ref().is_none_or(|o| o.2 != text.is_some()) {
-            let (mut b, fb) = kms::dumb(card, size).map_err(e("no memory for a picture of ours"))?;
-            if let Some(t) = text {
-                let pitch = drm::buffer::Buffer::pitch(&b) as usize;
-                let mut m = card.map_dumb_buffer(&mut b).map_err(e("a picture of ours"))?;
-                note::write(m.as_mut(), (size.0 as usize, size.1 as usize), pitch, t);
-            }
-            if let Some((old, old_fb, _)) = p.own.replace((b, fb, text.is_some())) {
-                // after the new one is on the display: a picture that goes while it is shown takes the pipe with it
-                show(card, p)?;
-                let _ = card.destroy_framebuffer(old_fb);
-                let _ = card.destroy_dumb_buffer(old);
-                return Ok(());
-            }
-        }
-        show(card, p)
+        self.picture(output, text)?;
+        self.clear();
+        Ok(())
     }
 
     fn off(&mut self, output: &str) -> Result<(), String> {
+        self.find(output);
         let Some(p) = self.pipes.get(output) else { return Ok(()) };
         let mut req = atomic::AtomicModeReq::new();
         req.add_property(p.plane, p.props.fb, raw(0));
@@ -232,6 +278,7 @@ impl Pipes for Displays {
     }
 
     fn lit(&mut self, output: &str) -> bool {
+        self.find(output);
         self.pipes.get(output).is_some_and(|p| kms::prop(&self.card, p.crtc, "ACTIVE").is_ok_and(|(_, v)| v == 1))
     }
 }

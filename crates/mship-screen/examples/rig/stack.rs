@@ -247,6 +247,32 @@ pub fn run(built: &Path) {
     until("the power key: home", 20.0, || home_there(&eye));
     say("the power key, with and without mothershipd");
 
+    // it dies while a VM has the panel: the home key works, and the home screen isn't frozen
+    start(SECOND_VM);
+    until("the VM again", 40.0, || eye.now().as_ref() == Some(&red) && frames(SECOND_VM) > 30);
+    sd.kill("mothershipd");
+    std::thread::sleep(Duration::from_secs(9));
+    press(&assist, 217, 3300);
+    until("the home key without mothershipd", 20.0, || home_there(&eye));
+    let ui = sd.running["ui"].id();
+    until("the home screen reads the touchscreen", 5.0, || nodes(ui) > 0);
+    std::thread::sleep(Duration::from_secs(2));
+    let before = eye.now();
+    touch.tap(140, 627);
+    until("what is touched opens", 20.0, || home_there(&eye) && eye.now() != before);
+    // and it goes dark by its timeout
+    std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 6, "sleep": false}).to_string()).unwrap();
+    touch.tap(500, 200);
+    until("the timeout without mothershipd", 20.0, || eye.now().is_none());
+    std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 0, "sleep": false}).to_string()).unwrap();
+    mothershipd(&mut sd);
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(eye.now().is_none() && client::call(Op::ScreenStatus).unwrap() == json!(false), "dark stays dark");
+    press(&power, 116, 100);
+    until("the power key: home", 20.0, || home_there(&eye) && holder() == "host");
+    ask(Op::VmStop { vm: SECOND_VM.into() });
+    say("mothershipd dead while a VM has the panel: home, touch and timeout work");
+
     // the timeout: a touch counts, then nobody touches it
     std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 6, "sleep": false}).to_string()).unwrap();
     let ui = sd.running["ui"].id();

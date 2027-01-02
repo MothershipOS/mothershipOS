@@ -41,6 +41,8 @@ pub enum Out {
     Say(Conn, Say, Option<OwnedFd>),
     /// its process hangs
     Kill(Conn),
+    /// the panel, with its backlight, by an [`Ask::Power`]
+    Dark(String),
 }
 
 /// Who is at the other end of a connection.
@@ -61,6 +63,8 @@ pub const FIRST: f64 = 40.0;
 pub const FAILS: u32 = 3;
 /// the home screen may take so long to come before the note says what to do (s)
 pub const ABSENT: f64 = 60.0;
+/// the note goes dark after (s): there is no home screen whose timeout would do it
+pub const READ: f64 = 180.0;
 /// a lease or a mode the kernel refused is tried again
 const AGAIN: f64 = 1.0;
 
@@ -183,7 +187,8 @@ impl<P: Pipes> Owner<P> {
             front: d.front.clone(),
             lent: d.loan.as_ref().map(|l| l.who.clone()),
             shown: d.shown && d.loan.is_some(),
-            on: d.connected && self.pipes.lit(n),
+            // (the home screen's: not for the moment in which a picture that was on its way lights it)
+            on: d.connected && (d.on || d.loan.as_ref().is_some_and(|l| l.who != UI)) && self.pipes.lit(n),
         });
         State { outputs: outputs.collect(), inside: self.inside }
     }
@@ -229,6 +234,13 @@ impl<P: Pipes> Owner<P> {
                 if let Some(d) = self.displays.get_mut(&output)
                     && let Some(l) = d.loan.as_ref().filter(|l| l.conn == Some(c))
                 {
+                    if l.who == UI && !d.on {
+                        // it was on its way when the panel was switched off, and lit it
+                        if let Err(e) = self.pipes.light(&output, false) {
+                            println!("{output}: {e}");
+                        }
+                        return;
+                    }
                     d.shown = true;
                     if l.who == UI {
                         (d.known, d.fails) = (true, 0);
@@ -240,7 +252,8 @@ impl<P: Pipes> Owner<P> {
                     self.inside = on;
                 }
             }
-            Ask::Front { .. } | Ask::Power { .. } if !peer.root => self.done(c, Err("only root may do that".into())),
+            // (the home screen may switch its panel off: its timeout, while mothershipd is away)
+            Ask::Front { .. } | Ask::Power { .. } if !peer.root && !(peer.home && matches!(ask, Ask::Power { on: false, .. })) => self.done(c, Err("only root may do that".into())),
             Ask::Front { output, who } => {
                 let r = self.front(&output, who, now);
                 self.done(c, r);
@@ -303,6 +316,10 @@ impl<P: Pipes> Owner<P> {
                     Some(l) => {
                         println!("{n}: {} didn't come back for its lease", l.who);
                         self.end(&n, now);
+                    }
+                    None if front == UI && d.note => {
+                        println!("{n}: the note was there for {waited:.0} s: off");
+                        self.out.push(Out::Dark(n.clone()));
                     }
                     None if front == UI => {
                         println!("{n}: no home screen for {waited:.0} s");
@@ -387,6 +404,13 @@ impl<P: Pipes> Owner<P> {
         Ok(())
     }
 
+    /// Before [`Ask::Power`] off is heard: who has the display is told first, so that it draws nothing more.
+    pub fn going_dark(&mut self, output: &str) {
+        if let Some(c) = self.displays.get(output).and_then(|d| d.loan.as_ref()).filter(|l| l.who == UI).and_then(|l| l.conn) {
+            self.out.push(Out::Say(c, Say::Power { output: output.into(), on: false }, None));
+        }
+    }
+
     fn power(&mut self, output: &str, on: bool, now: f64) -> Result<(), String> {
         let d = self.displays.get_mut(output).ok_or_else(|| format!("there is no display {output}"))?;
         if let Some(l) = d.loan.as_ref().filter(|l| l.who != UI && (!on || d.on)) {
@@ -407,7 +431,7 @@ impl<P: Pipes> Owner<P> {
             }
             return self.pipes.light(output, false);
         };
-        // off: told before it is done, so that a picture that fails because of it has its reason already
+        // off: told before it is done as well ([`Owner::going_dark`])
         let say = l.conn.map(|c| Out::Say(c, Say::Power { output: output.into(), on }, None));
         if !on {
             self.out.extend(say);
@@ -494,7 +518,8 @@ impl Display {
             // only the home screen can be started again like that; a guest may take minutes to its first picture
             Some(_) => (ui && self.on && !self.shown).then_some(self.since + if self.known { SHOW } else { FIRST } * slow()),
             // systemd starts the home screen again, however long it takes; the note comes once
-            None if ui => (self.on && !self.note && self.fails < FAILS).then_some(self.since + ABSENT),
+            None if ui && self.note => self.on.then_some(self.since + READ),
+            None if ui => (self.on && self.fails < FAILS).then_some(self.since + ABSENT),
             None => self.panel.then_some(self.since + COME),
         }
     }

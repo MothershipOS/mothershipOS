@@ -431,6 +431,14 @@ fn run(home: Option<(PathBuf, Vec<String>)>) {
     front(PANEL, Some("a"));
     sd.colour("a", "a", "ff4020", &[]);
     until("two VMs on two displays", 5.0, || eye.now().as_ref() == Some(&red) && eye2.now().as_ref() == Some(&green));
+    // an owner that starts anew while it is lent knows it, and can switch it off
+    sd.kill("owner");
+    sd.owner();
+    until("the owner is back", 5.0, || Client::connect().is_ok_and(|mut c| c.state().is_ok_and(|s| s.output(SECOND).is_some_and(|o| o.on))));
+    front(SECOND, None);
+    until("the second display is dark", 5.0, || eye2.now().is_none() && eye.now().as_ref() == Some(&red));
+    front(SECOND, Some("x"));
+    until("the VM once more on the second display", 5.0, || eye2.now().as_ref() == Some(&green));
     sd.kill("x");
     sd.kill("owner");
     sd.owner();

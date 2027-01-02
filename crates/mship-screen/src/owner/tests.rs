@@ -77,11 +77,12 @@ struct Phone {
     has: BTreeMap<Conn, BTreeMap<String, u32>>,
     killed: Vec<Conn>,
     answers: Vec<(Conn, Say)>,
+    dark: Vec<String>,
 }
 
 impl Phone {
     fn new() -> Phone {
-        let mut p = Phone { o: Owner::new(Fake { monitor: true, ..Fake::default() }, P, None, 0.0), t: 0.0, has: BTreeMap::new(), killed: vec![], answers: vec![] };
+        let mut p = Phone { o: Owner::new(Fake { monitor: true, ..Fake::default() }, P, None, 0.0), t: 0.0, has: BTreeMap::new(), killed: vec![], answers: vec![], dark: vec![] };
         p.done();
         p
     }
@@ -98,6 +99,11 @@ impl Phone {
                     self.has.entry(c).or_default().remove(&output);
                 }
                 Out::Say(c, say, _) => self.answers.push((c, say)),
+                // as main.rs does it
+                Out::Dark(o) => {
+                    self.o.hear(0, Ask::Power { output: o.clone(), on: false }, None, ROOT, self.t);
+                    self.dark.push(o);
+                }
                 Out::Kill(c) => {
                     self.killed.push(c);
                     self.has.remove(&c);
@@ -225,7 +231,7 @@ fn the_panel_goes_to_a_vm_and_back() {
 #[test]
 fn only_root_gives_orders_and_only_the_home_screen_is_the_home_screen() {
     let mut p = phone();
-    for (ask, peer) in [(Ask::Front { output: P.into(), who: Some("a".into()) }, VM), (Ask::Power { output: P.into(), on: false }, HOME)] {
+    for (ask, peer) in [(Ask::Front { output: P.into(), who: Some("a".into()) }, VM), (Ask::Power { output: P.into(), on: false }, VM), (Ask::Power { output: P.into(), on: true }, HOME)] {
         p.say(2, ask, peer);
         assert_eq!(p.answers.pop().unwrap(), (2, Say::Done { error: Some("only root may do that".into()) }));
     }
@@ -293,7 +299,7 @@ fn a_home_screen_that_shows_nothing_is_ended_three_times_and_then_there_is_a_not
     p.dies(3);
     p.want(4, UI, P);
     p.later(3600.0);
-    assert!(p.lent(P).is_none() && p.killed.len() == 3 && p.shows(P) == Shows::Note && p.o.due().is_none());
+    assert!(p.lent(P).is_none() && p.killed.len() == 3 && p.shows(P) == Shows::Note);
     // a VM can be shown meanwhile, and the note is there again after it
     p.want(5, "a", P);
     p.front(P, Some("a"));
@@ -326,7 +332,7 @@ fn a_home_screen_that_never_comes_is_told_on_the_panel() {
     p.later(ABSENT - 1.0);
     assert_eq!(p.shows(P), Shows::Black);
     p.later(2.0);
-    assert!(p.shows(P) == Shows::Note && p.o.due().is_none());
+    assert_eq!(p.shows(P), Shows::Note);
     // late is better than never
     p.want(1, UI, P);
     p.show(1, P);
@@ -345,6 +351,49 @@ fn nobody_is_ended_while_the_panel_is_off() {
     // on again it has to show something
     p.later(SHOW + 1.0);
     assert_eq!(p.killed, [1]);
+}
+
+#[test]
+fn a_picture_that_was_on_its_way_leaves_the_panel_dark() {
+    let mut p = phone();
+    p.power(false);
+    p.o.pipes.lit.insert(P.into(), true); // its first commit lights the panel
+    assert!(!p.o.state().output(P).unwrap().on, "nobody hears that it is lit");
+    p.say(1, Ask::Shown { output: P.into() }, HOME);
+    assert!(!p.o.pipes.lit[P] && !p.o.state().output(P).unwrap().shown);
+}
+
+#[test]
+fn the_home_screen_is_told_before_its_panel_goes_dark() {
+    let mut p = phone();
+    p.o.going_dark(P);
+    p.done();
+    assert_eq!(p.answers.pop(), Some((1, Say::Power { output: P.into(), on: false })));
+    assert!(p.o.pipes.lit[P]);
+}
+
+#[test]
+fn the_home_screens_timeout_works_without_mothershipd() {
+    let mut p = phone();
+    p.say(5, Ask::Power { output: P.into(), on: false }, VM);
+    assert!(p.o.pipes.lit[P]);
+    p.say(5, Ask::Power { output: P.into(), on: false }, HOME);
+    assert!(!p.o.pipes.lit[P]);
+    p.say(5, Ask::Power { output: P.into(), on: true }, HOME);
+    assert!(!p.o.pipes.lit[P], "lighting it is not its business");
+}
+
+#[test]
+fn the_note_doesnt_burn_for_ever() {
+    let mut p = Phone::new();
+    p.later(ABSENT + 1.0);
+    assert!(p.shows(P) == Shows::Note && p.dark.is_empty());
+    p.later(READ + 1.0);
+    assert!(p.dark == [P] && !p.o.pipes.lit[P] && p.o.due().is_none());
+    p.later(10.0 * READ);
+    assert_eq!(p.dark.len(), 1);
+    p.power(true);
+    assert_eq!(p.shows(P), Shows::Black);
 }
 
 #[test]

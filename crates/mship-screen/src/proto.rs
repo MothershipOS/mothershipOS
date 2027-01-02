@@ -92,6 +92,8 @@ pub struct Line {
 
 /// a line longer than this is no message of ours
 const LONGEST: usize = 64 << 10;
+/// descriptors nobody asked for are closed at once
+const MOST_FDS: usize = 8;
 
 impl Line {
     pub fn new(stream: UnixStream) -> io::Result<Line> {
@@ -174,7 +176,10 @@ impl Line {
                     let have = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
                     for i in 0..have {
                         let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c).cast::<RawFd>().add(i));
-                        self.fds.push_back(OwnedFd::from_raw_fd(fd));
+                        let fd = OwnedFd::from_raw_fd(fd);
+                        if self.fds.len() < MOST_FDS {
+                            self.fds.push_back(fd);
+                        }
                     }
                 }
                 c = libc::CMSG_NXTHDR(&m, c);
@@ -216,6 +221,18 @@ mod tests {
         Line::new(a).unwrap().send(&Ask::Status, None).unwrap();
         assert_eq!(b.read::<Ask>().unwrap(), [Ask::Status]);
         assert!(b.read::<Ask>().is_err());
+    }
+
+    #[test]
+    fn descriptors_nobody_takes_dont_pile_up() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (a, mut b) = (Line::new(a).unwrap(), Line::new(b).unwrap());
+        let f = std::fs::File::open("/dev/null").unwrap();
+        for _ in 0..3 * MOST_FDS {
+            a.send(&Ask::Status, Some(f.as_raw_fd())).unwrap();
+        }
+        assert_eq!(b.read::<Ask>().unwrap().len(), 3 * MOST_FDS);
+        assert_eq!(b.fds.len(), MOST_FDS);
     }
 
     #[test]

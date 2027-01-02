@@ -21,6 +21,8 @@ use mship_screen::proto::{Ask, Line};
 const USER: &str = "mship";
 /// how long mothershipd may be away before its keys are looked after here: it is back from an update sooner
 const ALONE: Duration = Duration::from_secs(8);
+/// more connections than the phone's programs have
+const MOST: usize = 64;
 
 struct Client {
     line: Line,
@@ -101,6 +103,37 @@ fn listen() -> Result<UnixListener, String> {
     Ok(l)
 }
 
+/// What was decided, to everybody; somebody who can't be told is gone, which decides something again.
+fn tell(owner: &mut Owner<Displays>, clients: &mut BTreeMap<Conn, Client>, now: &dyn Fn() -> f64) {
+    loop {
+        let out = owner.take();
+        if out.is_empty() {
+            break;
+        }
+        for o in out {
+            match o {
+                Out::Say(c, say, fd) => {
+                    if let Some(x) = clients.get(&c)
+                        && x.line.send(&say, fd.as_ref().map(|f| f.as_raw_fd())).is_err()
+                    {
+                        clients.remove(&c);
+                        owner.gone(c, now());
+                    }
+                }
+                Out::Kill(c) => {
+                    if let Some(x) = clients.get(&c).filter(|x| is_home(x.pid)) {
+                        unsafe { libc::kill(x.pid, libc::SIGKILL) };
+                    }
+                }
+                Out::Dark(output) => {
+                    let ask = Ask::Power { output, on: false };
+                    backlight::panel_off(|| owner.hear(0, ask, None, Peer { root: true, home: false }, now()));
+                }
+            }
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let (mut store, mut kept) = fdstore::Store::open();
     let panel = panel()?;
@@ -112,7 +145,7 @@ fn run() -> Result<(), String> {
             (f.into(), false)
         }
     };
-    let displays = Displays::new(card, &panel.output)?;
+    let displays = Displays::new(card, &panel.output, again)?;
     if !again && let Err(e) = store.keep("card", displays.card().0.as_raw_fd()) {
         println!("systemd doesn't keep the displays for us ({e}): a restart of mship-screen takes every picture away");
     }
@@ -131,30 +164,7 @@ fn run() -> Result<(), String> {
     let (mut saved, mut alone, mut keys): (String, Instant, Option<Keys>) = (String::new(), Instant::now(), None);
     let mut followers: Vec<Conn> = vec![];
     loop {
-        // what was decided; somebody who can't be told is gone, which decides something again
-        loop {
-            let out = owner.take();
-            if out.is_empty() {
-                break;
-            }
-            for o in out {
-                match o {
-                    Out::Say(c, say, fd) => {
-                        if let Some(x) = clients.get(&c)
-                            && x.line.send(&say, fd.as_ref().map(|f| f.as_raw_fd())).is_err()
-                        {
-                            clients.remove(&c);
-                            owner.gone(c, now());
-                        }
-                    }
-                    Out::Kill(c) => {
-                        if let Some(x) = clients.get(&c).filter(|x| is_home(x.pid)) {
-                            unsafe { libc::kill(x.pid, libc::SIGKILL) };
-                        }
-                    }
-                }
-            }
-        }
+        tell(&mut owner, &mut clients, &now);
         let text = owner.save();
         if text != saved {
             let new = state_file.with_extension("new");
@@ -193,7 +203,7 @@ fn run() -> Result<(), String> {
             }
         }
         while let Ok((s, _)) = listener.accept() {
-            let Some((peer, pid)) = peer(&s, user) else { continue };
+            let Some((peer, pid)) = peer(&s, user).filter(|_| clients.len() < MOST) else { continue };
             if let Ok(line) = Line::new(s) {
                 clients.insert(next, Client { line, peer, pid });
                 next += 1;
@@ -201,24 +211,36 @@ fn run() -> Result<(), String> {
         }
         for c in clients.iter().filter(|(_, x)| ready.contains(&x.line.stream.as_raw_fd())).map(|(c, _)| *c).collect::<Vec<_>>() {
             let Some(x) = clients.get_mut(&c) else { continue };
-            match x.line.read::<Ask>() {
-                Ok(asks) => {
-                    for ask in asks {
-                        if ask == Ask::Follow {
-                            followers.push(c);
-                        }
-                        let fd = if matches!(ask, Ask::Picture { error: None }) { x.line.fd() } else { None };
-                        owner.hear(c, ask, fd, x.peer, now());
-                    }
+            let peer = x.peer;
+            let Ok(asks) = x.line.read::<Ask>() else {
+                clients.remove(&c);
+                owner.gone(c, now());
+                continue;
+            };
+            for ask in asks {
+                if ask == Ask::Follow {
+                    followers.push(c);
                 }
-                Err(_) => {
-                    clients.remove(&c);
-                    owner.gone(c, now());
+                let takes = matches!(ask, Ask::Picture { error: None });
+                let fd = clients.get_mut(&c).filter(|_| takes).and_then(|x| x.line.fd());
+                let dark = match &ask {
+                    Ask::Power { output, on: false } if peer.root || peer.home => Some(output.clone()),
+                    _ => None,
+                };
+                if let Some(output) = &dark {
+                    owner.going_dark(output);
+                    tell(&mut owner, &mut clients, &now);
+                }
+                // (mothershipd has the backlight itself)
+                if dark.is_some() && !peer.root {
+                    backlight::panel_off(|| owner.hear(c, ask, fd, peer, now()));
+                } else {
+                    owner.hear(c, ask, fd, peer, now());
                 }
             }
         }
         for p in keys.as_mut().map(Keys::read).unwrap_or_default() {
-            pressed(p, &mut owner, &panel.output, now());
+            pressed(p, &mut owner, &mut clients, &panel.output, now());
         }
         let before = turn(&mut owner, &panel.output);
         owner.tick(now());
@@ -237,13 +259,13 @@ fn turn(owner: &mut Owner<Displays>, panel: &str) -> Option<String> {
 fn let_go(vm: Option<String>) {
     let Some(vm) = vm.filter(|v| v != mship_screen::UI && !v.contains('/')) else { return };
     let ctl = PathBuf::from("/var/lib/mothership/vms").join(vm).join("input.ctl");
-    if let Err(e) = std::os::unix::net::UnixDatagram::unbound().and_then(|s| s.send_to(b"display off", &ctl)) {
+    if let Err(e) = std::os::unix::net::UnixDatagram::unbound().and_then(|s| s.set_nonblocking(true).and_then(|()| s.send_to(b"display off", &ctl))) {
         println!("{}: {e}", ctl.display());
     }
 }
 
 /// A key while mothershipd isn't there.
-fn pressed(p: Press, owner: &mut Owner<Displays>, panel: &str, now: f64) {
+fn pressed(p: Press, owner: &mut Owner<Displays>, clients: &mut BTreeMap<Conn, Client>, panel: &str, now: f64) {
     let root = Peer { root: true, home: false };
     println!("{p:?} key");
     match p {
@@ -255,6 +277,8 @@ fn pressed(p: Press, owner: &mut Owner<Displays>, panel: &str, now: f64) {
         Press::Power => {
             let output = panel.to_string();
             if owner.pipes.lit(panel) {
+                owner.going_dark(panel);
+                tell(owner, clients, &|| now);
                 backlight::panel_off(|| owner.hear(0, Ask::Power { output, on: false }, None, root, now));
             } else {
                 backlight::panel_on(|| owner.hear(0, Ask::Power { output, on: true }, None, root, now));
