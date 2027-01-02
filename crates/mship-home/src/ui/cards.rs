@@ -66,7 +66,7 @@ pub fn para(cx: &Cx, out: &mut Out, at: Rect, who: &str, text: &str, color: Colo
 pub fn heading(cx: &Cx, out: &mut Out, at: Rect, text: &str) -> f32 {
     let t = cx.theme;
     let l = Line::new(&cx.m, text, vec2(at.x + 6.0, at.y), Face::Bold, t.text.body_dot);
-    out.line("heading", text, &l, Ink { color: t.text.normal, glow: t.text.glow * 0.5, wet: 1.0 });
+    out.line("heading", text, &l, Ink { color: t.text.normal.mix(t.text.bright, 0.5), glow: t.text.glow * 0.5, wet: 1.0 });
     l.size.y + 8.0
 }
 
