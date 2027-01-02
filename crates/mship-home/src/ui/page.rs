@@ -104,6 +104,8 @@ pub struct Full {
     /// 0: right of the screen, 1: open
     pub open: Spring,
     pub scroll: Scroll,
+    /// where it was scrolled to in the last frame
+    stood: f32,
     pub closing: bool,
     /// the VM's sheet it was opened from: it waits, and is there again after this page
     pub under: Option<Sheet>,
@@ -121,7 +123,7 @@ const FOOT: f32 = 28.0;
 impl Full {
     pub fn new(page: Box<dyn Page>, place: Place, serial: u64, under: Option<Sheet>) -> Full {
         let open = Spring { value: 0.0, velocity: 0.0, target: 1.0 };
-        Full { page, place, serial, open, scroll: Scroll::default(), closing: false, under, room: Rect::default(), aim: Aim::default() }
+        Full { page, place, serial, open, scroll: Scroll::default(), stood: 0.0, closing: false, under, room: Rect::default(), aim: Aim::default() }
     }
 
     /// Nothing below it is seen.
@@ -193,6 +195,11 @@ impl Full {
         round_button(cx, out, l.back, "back", Act::Back);
         if let Some((symbol, act)) = action {
             round_button(cx, out, l.action, symbol, act);
+        }
+        // only a page at rest is kept as a picture
+        let stood = std::mem::replace(&mut self.stood, self.scroll.pos);
+        if moves || self.scroll.moving() || stood != self.scroll.pos {
+            out.mingle();
         }
         if moves {
             out.pop();

@@ -30,6 +30,7 @@ pub mod toast;
 pub mod vmpage;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use mship_core::api::{Op, ShowResult, StoreList, StoreStatus, Topic};
 use mship_core::status::RegionStatus;
@@ -40,6 +41,7 @@ use mship_liquid::theme::Theme;
 use serde_json::Value;
 
 use crate::daemon::{Daemon, Incoming, Ticket};
+use crate::gauge::Gauges;
 use crate::input::{Input, Key};
 use crate::keep::Keep;
 use crate::model::{Feed, Model, State, blocked, way_back};
@@ -214,6 +216,8 @@ pub struct App {
     serial: u64,
     /// what the open page subscribed to
     topics: Vec<Topic>,
+    /// what is being measured, and whether a curve of it is seen
+    gauge: Option<(Arc<Gauges>, bool)>,
     /// over pages and sheets
     keyboard: Keyboard,
     /// it was shown just now, and has not been told what stands before the caret
@@ -291,6 +295,7 @@ impl App {
             sheet: None,
             serial: 0,
             topics: vec![],
+            gauge: None,
             keyboard,
             fresh: false,
             secret: false,
@@ -896,6 +901,18 @@ impl App {
         self.apply(fx, serial, now);
     }
 
+    /// What the last frame needs measured.
+    fn gauge(&mut self, what: Option<(Arc<Gauges>, bool)>, now: f64) {
+        let same = match (&self.gauge, &what) {
+            (Some((a, seen)), Some((b, sees))) => Arc::ptr_eq(a, b) && seen == sees,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            self.daemon.gauge(what.as_ref().map(|(g, seen)| (g, *seen)), now);
+            self.gauge = what;
+        }
+    }
+
     /// The open page's own topics, while somebody looks.
     fn subscribe(&mut self) {
         let want = match self.top().filter(|_| self.model.seen) {
@@ -1068,6 +1085,7 @@ impl App {
             self.moving = false;
             self.presses.clear();
             self.hits.clear();
+            self.gauge(None, now);
             return Frame { scene: None, next: Next::Idle };
         }
 
@@ -1135,6 +1153,8 @@ impl App {
                 Some(f) => self.pages[f].draw(&still, &mut o),
                 None => self.home.draw(&still, &mut o),
             }
+            // kept with everything else: a curve stands still there
+            o.mingle();
             self.below = Some(Below { items: o.items, hits: o.hits, of: (screen, first) });
         }
         if let Some(b) = &self.below {
@@ -1167,14 +1187,26 @@ impl App {
             out.items.extend(aside.map(Item::Push));
             let m = if self.pages[i].page.fixed() { &fixed } else { &low };
             self.pages[i].draw(m, &mut out);
+            if aside.is_some() {
+                out.mingle();
+            }
             out.items.extend(aside.map(|_| Item::Pop));
             if top != Some(i) {
                 out.hits.truncate(hits);
             }
         }
+        if !out.moving.is_empty() {
+            out.items.push(Item::Still);
+            out.mingle();
+        }
         if let Some(s) = self.sheet.as_mut().filter(|_| spot == Some(n)) {
             s.draw(&low, &mut out);
+            if !out.moving.is_empty() {
+                out.items.push(Item::Still);
+                out.mingle();
+            }
         }
+        let gauge = out.gauge.take();
         self.home.status(&cx, &mut out, wall, self.sheet.as_ref().is_none_or(|s| s.closing));
         let unders = self.pages.iter_mut().map(|p| &mut p.under);
         let gone: Vec<Sheet> = unders.chain([&mut self.sheet]).filter_map(|s| s.take_if(|s| s.gone())).collect();
@@ -1198,6 +1230,7 @@ impl App {
             t.draw(&low, &mut out);
         }
         self.toast.take_if(|t| t.gone());
+        self.gauge(gauge, now);
 
         for s in gone {
             self.bury(s.closed());

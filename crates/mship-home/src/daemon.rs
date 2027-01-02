@@ -2,10 +2,12 @@
 //! [`Incoming`], read once per turn of the event loop.
 
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 
 use mship_core::api::{Op, Topic};
 use serde_json::Value;
 
+use crate::gauge::Gauges;
 use crate::sample::{Reading, Want};
 
 /// Which request an answer belongs to.
@@ -48,4 +50,8 @@ pub trait Daemon {
     fn sample(&mut self, _want: Want) -> Option<Reading> {
         None
     }
+
+    /// What is to be measured from now on, and whether one of its graphs is seen or only the page; None: nothing. `now`: the
+    /// program's clock. Said when it changes.
+    fn gauge(&mut self, _what: Option<(&Arc<Gauges>, bool)>, _now: f64) {}
 }

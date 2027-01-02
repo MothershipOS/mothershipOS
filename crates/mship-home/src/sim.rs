@@ -26,6 +26,7 @@ mod wifi;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 
 use mship_core::api::*;
 use mship_core::vmconf::check_name;
@@ -33,6 +34,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::daemon::{Daemon, Incoming, Ticket};
+use crate::gauge::Gauges;
 
 const SLOW_S: f64 = 3.0;
 const START_S: f64 = 4.0;
@@ -149,6 +151,9 @@ pub struct Sim {
     store: store::Store,
     menus: u64,
     region: region::Region,
+    measured: Option<sample::Measured>,
+    /// a mothershipd from before the topic `meter`
+    old: bool,
 }
 
 impl Sim {
@@ -220,6 +225,8 @@ impl Sim {
             store: store::Store::new(scene == "offline", scene == "many"),
             menus: 0,
             region: region::Region::new(),
+            measured: None,
+            old: scene == "old",
         };
         sim.lend_at_start();
         sim
@@ -561,6 +568,14 @@ impl Daemon for Sim {
         Some(self.reading(want))
     }
 
+    fn gauge(&mut self, what: Option<(&Arc<Gauges>, bool)>, now: f64) {
+        self.measured = what.map(|(g, graphs)| match self.measured.take() {
+            Some(m) if Arc::ptr_eq(m.of(), g) => m.seen(graphs, now),
+            _ => sample::Measured::new(g.clone(), graphs, now),
+        });
+        self.measure(now);
+    }
+
     fn request(&mut self, op: Op) -> Ticket {
         self.next += 1;
         self.asked.push((self.next, op));
@@ -569,6 +584,7 @@ impl Daemon for Sim {
 
     fn poll(&mut self, now: f64) -> Vec<Incoming> {
         let until = self.now.max(now);
+        self.measure(until);
         if self.down {
             self.now = until;
             for (t, _) in std::mem::take(&mut self.asked) {

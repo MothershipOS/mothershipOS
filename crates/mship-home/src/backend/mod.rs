@@ -49,6 +49,20 @@ struct Count {
     /// questions to the UI
     asked: u64,
     drawn: u64,
+    /// the CPU time that questions and pictures took (µs)
+    ask_us: u64,
+    draw_us: u64,
+}
+
+/// The CPU time of this thread (µs); only for who reads the log.
+fn cpu_us() -> u64 {
+    if !log::log_enabled!(log::Level::Debug) {
+        return 0;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid place for the answer
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
 }
 
 struct Stage {
@@ -149,8 +163,13 @@ impl Stage {
             return Do::Nothing;
         }
         self.told = self.told.max(now);
+        if self.scene.is_some() && self.pace.glides(can, now) {
+            return Do::Draw;
+        }
         self.count.asked += 1;
+        let before = cpu_us();
         let f = self.app.frame(self.screen, self.told, wall());
+        self.count.ask_us += cpu_us() - before;
         let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
         // None while nobody sees the screen: what comes after it is new, so the first picture on the way back is the right one
         self.scene = f.scene;
@@ -161,7 +180,9 @@ impl Stage {
     /// The last scene into the current surface.
     fn draw(&mut self) -> Result<(), String> {
         let (Some(r), Some(s)) = (self.renderer.as_mut(), self.scene.as_ref()) else { return Ok(()) };
+        let before = cpu_us();
         let flowing = r.draw(s, &self.theme, 0, self.screen.px, self.told)?;
+        self.count.draw_us += cpu_us() - before;
         self.pace.drawn(flowing);
         self.app.drew();
         self.count.drawn += 1;
@@ -224,16 +245,18 @@ impl Stage {
         Ok(given.iter().map(ready).collect())
     }
 
-    /// Before a longer sleep: what was done since the last one.
+    /// Before a longer sleep, and now and then while something moves: what was done since the last time.
     fn say(&mut self, now: f64, left: Option<f64>) {
-        if log::log_enabled!(log::Level::Debug) && left.is_none_or(|t| t > 0.1) && self.count != self.said.1 {
+        if log::log_enabled!(log::Level::Debug) && (left.is_none_or(|t| t > 0.1) || now - self.said.0 >= 5.0) && self.count != self.said.1 {
             let (t, c) = self.said;
             let sleep = left.map_or("until something comes".into(), |t| format!("{t:.1} s"));
+            let (asked, drawn) = (self.count.asked - c.asked, self.count.drawn - c.drawn);
+            let each = |us: u64, n: u64| us as f64 / 1000.0 / n.max(1) as f64;
             log::debug!(
-                "{now:.2}: {} turns, {} questions, {} pictures in {:.2} s; sleeping {sleep}",
+                "{now:.2}: {} turns, {asked} questions ({:.2} ms each), {drawn} pictures ({:.2} ms each) in {:.2} s; sleeping {sleep}",
                 self.count.turns - c.turns,
-                self.count.asked - c.asked,
-                self.count.drawn - c.drawn,
+                each(self.count.ask_us - c.ask_us, asked),
+                each(self.count.draw_us - c.draw_us, drawn),
                 now - t
             );
             self.said = (now, self.count);
@@ -289,6 +312,7 @@ mod tests {
     use crate::ui::kit::Act;
     use crate::ui::place::Place;
     use std::process::Command;
+    use std::time::Duration;
 
     /// The event loop without a surface, every picture through at once, for `s` seconds or until `f` says so (true). `can`: the
     /// screen takes any.
@@ -301,11 +325,11 @@ mod tests {
             }
             stage.sleep(can, Some(end), &[]).unwrap();
             let c = stage.count;
-            if f(Count { turns: c.turns - before.turns, asked: c.asked - before.asked, drawn: c.drawn - before.drawn }) {
+            if f(Count { turns: c.turns - before.turns, asked: c.asked - before.asked, drawn: c.drawn - before.drawn, ..c }) {
                 return true;
             }
             // a refresh
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(2));
         }
         false
     }
@@ -334,5 +358,57 @@ mod tests {
         stage.input(Input::Key(crate::input::Key::Enter), stage.now());
         assert!(run(&mut stage, false, 30.0, |c| c.turns > 40 && c.asked * 4 < c.turns), "{:?}", stage.count);
         assert!(run(&mut stage, true, 30.0, |c| c.drawn > 5), "{:?}", stage.count);
+    }
+
+    #[test]
+    fn a_curve_glides_without_questions_and_what_comes_reaches_the_ui_in_the_next_picture() {
+        let o = Options { theme: None, size: (1080, 2160), inset: 0, timeout: false, keep: None };
+        let mut stage = Stage::new(Box::new(Sim::new("3")), &o);
+        stage.resize((1080, 2160));
+        // the clock is ours: pictures 60 times a second
+        let picture = |stage: &mut Stage, t: f64| {
+            stage.start = Instant::now() - Duration::from_secs_f64(t);
+            let (asked, before) = (stage.count.asked, stage.told);
+            let drawn = stage.turn(true) == Do::Draw;
+            if drawn {
+                let curve = stage.scene.as_ref().is_some_and(|s| s.items.contains(&mship_liquid::scene::Item::Still));
+                stage.pace.drawn(curve);
+            }
+            (drawn && stage.told > before, stage.count.asked - asked)
+        };
+        let mut t = 1.0;
+        let mut pass = |stage: &mut Stage, s: f64| {
+            let end = t + s;
+            let (mut drawn, mut asked) = (0, 0);
+            while t < end {
+                t += 1.0 / 60.0;
+                let p = picture(stage, t);
+                drawn += p.0 as u64;
+                asked += p.1;
+            }
+            (drawn, asked)
+        };
+        pass(&mut stage, 1.0);
+        stage.app.act(Act::Go(Place::Performance), stage.now());
+        stage.pace.wake();
+        pass(&mut stage, 3.0);
+        let (drawn, asked) = pass(&mut stage, 2.0);
+        assert!(drawn >= 118, "every picture: {drawn}");
+        assert!((6..=14).contains(&asked), "four times a second for the numbers: {asked}");
+        // a finger, a key: the very next picture knows it
+        let at = mship_liquid::geom::vec2(20.0, 20.0);
+        for i in [Input::Down(at), Input::Cancel, Input::Key(crate::input::Key::Enter)] {
+            stage.input(i, stage.now());
+            assert!(!stage.pace.glides(true, stage.told));
+            assert_eq!(pass(&mut stage, 0.001).1, 1);
+        }
+        // a sheet is asked for in each picture as long as it moves, and then nothing is
+        stage.app.act(Act::Of("governor", "policy4".into()), stage.now());
+        stage.pace.wake();
+        let (drawn, asked) = pass(&mut stage, 0.2);
+        assert!(drawn >= 11 && asked >= 11, "{drawn} {asked}");
+        pass(&mut stage, 2.0);
+        let (drawn, _) = pass(&mut stage, 1.0);
+        assert!(drawn < 3, "below a sheet the curves stand still: {drawn}");
     }
 }

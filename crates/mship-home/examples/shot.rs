@@ -22,6 +22,7 @@ use mship_home::ui::{App, Screen, Wall};
 use mship_liquid::font::measure;
 use mship_liquid::geom::{Rect, vec2};
 use mship_liquid::offscreen::Offscreen;
+use mship_liquid::render::Again;
 use mship_liquid::scene::{Item, Layer, Scene};
 use mship_liquid::theme::Theme;
 
@@ -248,14 +249,23 @@ fn run(a: &Args, sim: Sim, plan: Vec<(f64, Do)>, end: f64, mut each: impl FnMut(
 /// `clock`: the renderer's time goes on from scene to scene.
 fn shot(a: &Args, name: &str, out: &Path, gpu: &mut Offscreen, clock: &mut f64) -> Result<(), String> {
     let Shot { sim, plan, end, .. } = scene(name).ok_or(format!("no scene {name}: {}", names().join(" ")))?;
-    let begin = *clock;
-    let mut last = Scene::default();
+    // the letters only flow in frames that are drawn: the last second is enough
+    let mut drawn = vec![];
     run(a, sim, plan, end, |s, now| {
-        last = s.clone();
-        *clock = begin + now;
-        // the letters only flow in frames that are drawn: the last second is enough
-        if now < end - 1.0 { Ok(()) } else { gpu.draw(s, &Theme::default(), *clock).map(|_| ()) }
+        if now >= end - 1.0 {
+            drawn.push((s.clone(), now));
+        }
+        Ok(())
     })?;
+    // a curve is where its time is: a renderer of its own, its clock is the scene's
+    let mut own = if *clock > 0.0 && drawn.iter().any(|(s, _)| s.items.iter().any(|i| matches!(i, Item::Graph(_)))) { Some((Offscreen::new(a.px)?, 0.0)) } else { None };
+    let (gpu, clock) = own.as_mut().map_or((gpu, clock), |(g, c)| (g, c));
+    let begin = *clock;
+    for (s, now) in &drawn {
+        *clock = begin + now;
+        gpu.draw(s, &Theme::default(), *clock)?;
+    }
+    let last = drawn.pop().map(|d| d.0).unwrap_or_default();
     settle(gpu, &last, clock).map_err(|e| format!("{name}: {e}"))?;
     gpu.save(out)?;
     let bad = contrast(a, name, gpu, last, clock)?;
@@ -267,7 +277,8 @@ const REST: u32 = 180;
 
 fn settle(gpu: &mut Offscreen, s: &Scene, now: &mut f64) -> Result<(), String> {
     for _ in 0..REST {
-        if !gpu.draw(s, &Theme::default(), *now)? {
+        // curves never rest: where they are is as good as anywhere
+        if !gpu.draw(s, &Theme::default(), *now)? || gpu.renderer.stats().again == [Again::Glides] {
             return Ok(());
         }
         *now += 1.0 / 60.0;

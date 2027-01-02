@@ -48,6 +48,9 @@ impl Daemon for Spy {
     fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
         self.0.sample(want)
     }
+    fn gauge(&mut self, what: Option<(&std::sync::Arc<crate::gauge::Gauges>, bool)>, now: f64) {
+        self.0.gauge(what, now)
+    }
 }
 
 /// The App, its time and its finger.

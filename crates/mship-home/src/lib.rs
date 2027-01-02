@@ -14,6 +14,7 @@ pub mod args;
 pub mod backend;
 pub mod broker;
 pub mod daemon;
+pub mod gauge;
 pub mod icons;
 pub mod input;
 pub mod keep;

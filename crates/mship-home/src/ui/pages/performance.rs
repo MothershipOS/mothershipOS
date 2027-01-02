@@ -1,14 +1,17 @@
 //! How busy the phone is and its CPU mode, with each cluster's governor and clock behind "Details"; and (Votes, for finding
 //! faults) who wants the phone awake and how fast.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use mship_core::api::{Op, PowerState, SleepStats, Topic, Vote, VoteState};
 use mship_core::status::{CpuPolicy, CpuStatus, Resources};
 use mship_liquid::geom::{Color, Rect, rect, vec2};
 use mship_liquid::scene::{Face, Ink};
+use mship_liquid::series::Series;
 use serde_json::Value;
 
+use crate::gauge::{Busy, Gauges, SELDOM, SLOW, Slow};
 use crate::sample::{self, Cluster, Reading, Want};
 use crate::ui::cards::{GAP, Moves, PAD, Row, Tail, busy, calm, card, choice, hair, heading, para, row, rows, slider};
 use crate::ui::kit::{self, Act, Cx, Fx, Out, Tone, button};
@@ -17,14 +20,8 @@ use crate::ui::page::Page;
 use crate::ui::place::Place;
 use crate::ui::shots::{Do, Shot};
 
-/// the phone is read this often (s), as long as the page is seen
+/// the votes are asked for this often (s), as long as their page is seen
 const EVERY: f64 = 2.0;
-/// readings further apart than this have nothing between them: no rate, and a hole in the graphs
-const GAP_S: f64 = 5.0;
-/// what a graph holds: two minutes
-const KEPT: usize = 60;
-/// how many of the busiest processes are listed
-const BUSIEST: usize = 6;
 const PROFILES: &[(&str, &str)] = &[("cool", "Cool"), ("balanced", "Balanced"), ("performance", "Fast")];
 
 fn mhz(khz: u64) -> String {
@@ -50,95 +47,17 @@ fn gb(kb: u64) -> String {
     format!("{:.1}", kb as f64 / 1_048_576.0)
 }
 
-/// The values of the last two minutes, the newest last; NaN where nobody looked.
+/// What stands beside the curves. It changes with every [`SLOW`], not with every measurement: it is to be read.
 #[derive(Default)]
-struct Trace {
-    values: VecDeque<f32>,
-    /// when the last one was read
-    at: f64,
-}
-
-impl Trace {
-    fn push(&mut self, t: f64, value: f32) {
-        if !self.values.is_empty() && t - self.at > GAP_S {
-            let missed = (((t - self.at) / EVERY).round() as usize).saturating_sub(1).min(KEPT);
-            self.values.extend(std::iter::repeat_n(f32::NAN, missed));
-        }
-        self.values.push_back(value);
-        self.at = t;
-        while self.values.len() > KEPT {
-            self.values.pop_front();
-        }
-    }
-
-    /// The top of a graph that has its own scale: never so low that noise fills it.
-    fn top(&self, floor: f32) -> f32 {
-        self.values.iter().copied().fold(floor, f32::max)
-    }
-
-    /// Columns, the newest at the right; nothing where nothing was read.
-    fn draw(&self, cx: &Cx, out: &mut Out, r: Rect, top: f32) {
-        let step = r.w / KEPT as f32;
-        let w = (step * 0.62).max(1.0);
-        let color = cx.theme.text.normal;
-        for (i, v) in self.values.iter().rev().enumerate().filter(|(_, v)| !v.is_nan()) {
-            let h = (r.h * (v / top).clamp(0.0, 1.0)).max(w);
-            out.solid(rect(r.right() - step * (i as f32 + 1.0), r.bottom() - h, w, h), w / 2.0, color.alpha(0.85 - 0.5 * i as f32 / KEPT as f32));
-        }
-        out.solid(rect(r.x, r.bottom() + 2.0, r.w, 1.0), 0.5, cx.theme.text.bright.alpha(0.12));
-    }
-}
-
-struct Busy {
-    pid: u32,
-    name: String,
-    /// of one core
-    percent: f64,
-}
-
-/// What two readings say.
-#[derive(Default)]
-struct Rates {
+struct Shown {
     cpu: Option<f32>,
-    cores: BTreeMap<u32, f32>,
-    /// received and sent, read and written: bytes a second
-    net: Option<(f64, f64)>,
-    disk: Option<(f64, f64)>,
-    busiest: Vec<Busy>,
+    gpu: Option<f32>,
+    slow: Option<Arc<Slow>>,
 }
 
-fn rates(old: &Reading, new: &Reading) -> Rates {
-    let dt = (new.t - old.t).max(1e-3);
-    let mut r = Rates::default();
-    for n in &new.cpus {
-        let Some(o) = old.cpus.iter().find(|o| o.cpu == n.cpu) else { continue };
-        let load = (100.0 * n.busy.saturating_sub(o.busy) as f32 / n.total.saturating_sub(o.total).max(1) as f32).min(100.0);
-        match n.cpu {
-            None => r.cpu = Some(load),
-            Some(c) => {
-                r.cores.insert(c, load);
-            }
-        }
-    }
-    let per_second = |n: (u64, u64), o: (u64, u64)| (n.0.saturating_sub(o.0) as f64 / dt, n.1.saturating_sub(o.1) as f64 / dt);
-    r.net = Some(per_second(new.net, old.net));
-    r.disk = Some(per_second(new.disk, old.disk));
-    let before: HashMap<u32, (&str, u64)> = old.processes.iter().map(|p| (p.pid, (p.name.as_str(), p.ticks))).collect();
-    let tick = new.ticks_per_s.max(1) as f64;
-    r.busiest = new
-        .processes
-        .iter()
-        .filter_map(|p| {
-            // a pid that went to another program starts anew
-            let (_, ticks) = before.get(&p.pid).filter(|(name, _)| *name == p.name)?;
-            let percent = 100.0 * p.ticks.saturating_sub(*ticks) as f64 / tick / dt;
-            Some(Busy { pid: p.pid, name: p.name.clone(), percent })
-        })
-        .collect();
-    r.busiest.sort_by(|a, b| b.percent.total_cmp(&a.percent));
-    r.busiest.truncate(BUSIEST);
-    r
-}
+/// A curve: what was measured, the value at its upper edge, and how far behind now it runs (s), so that the next measurement is
+/// there before it is seen.
+type Curve<'a> = (&'a Arc<Series>, f32, f64);
 
 /// "cpu7-thermal" as "CPU 7": the zones of one thing together, the warmest of them; the CPU's first.
 fn sensors(temps: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
@@ -153,6 +72,20 @@ fn sensors(temps: &BTreeMap<String, f64>) -> Vec<(String, f64)> {
         e.1 = e.1.max(c);
     }
     all.into_values().collect()
+}
+
+/// How far its curve runs behind: mothershipd counts at another moment than we do, and an older one only says it now and then.
+fn gpu_behind(g: &Gauges) -> f64 {
+    g.counted().map_or(SELDOM + 0.3, |hz| 3.0 * g.gpu.step().max(1.0 / hz as f64) + 0.05)
+}
+
+/// How often the GPU's work is counted, if that is less often than the CPU's.
+fn often(counted: Option<f32>, hz: f32) -> Option<String> {
+    match counted {
+        None => Some(format!("measured every {SELDOM:.0} s")),
+        Some(n) if n < 0.8 * hz.min(30.0) => Some(format!("measured {n:.0} times a second")),
+        _ => None,
+    }
 }
 
 /// What a governor does, said shortly.
@@ -170,17 +103,12 @@ fn governor_says(g: &str) -> &'static str {
 
 #[derive(Default)]
 pub struct Performance {
-    last: Option<Reading>,
-    rates: Rates,
-    cpu: Trace,
-    memory: Trace,
-    gpu: Trace,
-    watts: Trace,
-    net: Trace,
-    disk: Trace,
-    /// mothershipd's counter: (t, ns)
+    gauges: Option<Arc<Gauges>>,
+    shown: Shown,
+    /// the GPU's counter as a mothershipd says it that doesn't count for the curves: (t, ns)
     gpu_ns: Option<(f64, u64)>,
-    gpu_load: Option<f32>,
+    /// when it is asked again
+    ask: f64,
     venus_hz: Option<u64>,
     venus_seen: bool,
     next: f64,
@@ -236,7 +164,7 @@ impl Performance {
     }
 
     fn cluster_name(&self, policy: &str) -> String {
-        let found = self.last.as_ref().and_then(|r| r.clusters.iter().find(|c: &&Cluster| c.policy == policy));
+        let found = self.shown.slow.as_ref().and_then(|r| r.clusters.iter().find(|c: &&Cluster| c.policy == policy));
         found.map_or(policy.into(), |c| c.label.clone())
     }
 
@@ -252,42 +180,30 @@ impl Performance {
         fx.ask(Op::CpuSet { policy: policy.into(), governor, max_khz: max }, "set");
     }
 
-    fn take(&mut self, r: Reading) {
-        match self.last.take() {
-            Some(old) if r.t - old.t <= GAP_S => {
-                self.rates = rates(&old, &r);
-                if let Some(c) = self.rates.cpu {
-                    self.cpu.push(r.t, c);
-                }
-                if let Some((rx, tx)) = self.rates.net {
-                    self.net.push(r.t, (rx + tx) as f32);
-                }
-                if let Some((rd, wr)) = self.rates.disk {
-                    self.disk.push(r.t, (rd + wr) as f32);
-                }
-            }
-            // too long ago to say anything about now
-            _ => self.rates = Rates::default(),
-        }
-        let m = &r.memory;
-        self.memory.push(r.t, m.total_kb.saturating_sub(m.available_kb) as f32);
-        if let Some(p) = r.power {
-            self.watts.push(r.t, p.watts);
-        }
-        self.last = Some(r);
-    }
-
+    /// What mothershipd says when it doesn't count for the curves: a point every two seconds.
     fn resources(&mut self, r: Resources) {
-        self.gpu_load = self.gpu_ns.and_then(|(t, ns)| {
-            let dt = r.t - t;
-            (dt > 0.0 && dt <= GAP_S).then(|| (100.0 * r.gpu_ns.saturating_sub(ns) as f64 / (dt * 1e9)).min(100.0) as f32)
-        });
-        if let Some(load) = self.gpu_load {
-            self.gpu.push(r.t, load);
+        let Some(g) = &self.gauges else { return };
+        if let Some((t, ns)) = self.gpu_ns.filter(|(t, _)| r.t > *t && r.t - t < 2.5 * SELDOM) {
+            g.seldom(g.time(r.t), (100.0 * r.gpu_ns.saturating_sub(ns) as f64 / ((r.t - t) * 1e9)).min(100.0) as f32);
         }
         self.gpu_ns = Some((r.t, r.gpu_ns));
-        self.venus_hz = Some(r.venus_hz);
-        self.venus_seen |= r.venus_hz != 0;
+        self.venus(r.venus_hz);
+    }
+
+    fn venus(&mut self, hz: u64) {
+        self.venus_hz = Some(hz);
+        self.venus_seen |= hz != 0;
+    }
+
+    /// The numbers, anew.
+    fn read(&mut self, now: f64) {
+        let Some(g) = self.gauges.clone() else { return };
+        let counted = g.counted().is_some();
+        if counted {
+            self.venus(g.video());
+        }
+        let over = if counted { SLOW } else { 1.5 * SELDOM };
+        self.shown = Shown { cpu: Gauges::calm(&g.cpu, now, SLOW), gpu: Gauges::calm(&g.gpu, now, over), slow: g.slow() };
     }
 
     // ------------------------------------------------ drawing
@@ -342,7 +258,7 @@ impl Performance {
     /// A small vessel for each core, the clusters apart, their names below.
     fn cores(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         let t = cx.theme;
-        let Some(r) = self.last.as_ref().filter(|r| !r.clusters.is_empty()) else { return 0.0 };
+        let Some(r) = self.shown.slow.as_ref().filter(|r| !r.clusters.is_empty()) else { return 0.0 };
         let all: usize = r.clusters.iter().map(|c| c.cpus.len()).sum();
         let apart = 12.0;
         let col = (at.w - apart * (r.clusters.len() - 1) as f32) / all.max(1) as f32;
@@ -359,14 +275,16 @@ impl Performance {
                 let mid = x + col / 2.0;
                 let trough = rect(mid - 7.0, at.y, 14.0, tall);
                 out.solid(trough, 7.0, t.text.bright.alpha(0.10));
-                let load = self.rates.cores.get(&cpu).copied();
-                if let Some(l) = load.filter(|l| *l > 0.5) {
-                    // low loads stay apart from each other: a flat puddle, not a whole drop
-                    let h = (tall * l / 100.0).max(3.0);
-                    out.solid(rect(trough.x, trough.bottom() - h, trough.w, h), (h / 2.0).min(7.0), t.text.normal.alpha(0.85));
-                }
-                let number = load.map_or("–".into(), |l| format!("{l:.0}"));
-                centred(out, &format!("load/{cpu}"), &number, mid, at.y + tall + 4.0, t.text.bright);
+                let load = r.cores.get(&cpu).copied();
+                out.moving(|out| {
+                    if let Some(l) = load.filter(|l| *l > 0.5) {
+                        // low loads stay apart from each other: a flat puddle, not a whole drop
+                        let h = (tall * l / 100.0).max(3.0);
+                        out.solid(rect(trough.x, trough.bottom() - h, trough.w, h), (h / 2.0).min(7.0), t.text.normal.alpha(0.85));
+                    }
+                    let number = load.map_or("–".into(), |l| format!("{l:.0}"));
+                    centred(out, &format!("load/{cpu}/{number}"), &number, mid, at.y + tall + 4.0, t.text.bright);
+                });
                 x += col;
             }
             let width = col * cluster.cpus.len() as f32;
@@ -376,9 +294,10 @@ impl Performance {
         tall + 4.0 + 2.0 * line
     }
 
-    /// A card with a value, its graph and what else is to be said about it.
+    /// A card with a value, its curve and what else is to be said about it. What changes all the time is named after what it says:
+    /// it is there at once, and doesn't flow.
     #[allow(clippy::too_many_arguments)]
-    fn metric(cx: &Cx, out: &mut Out, at: Rect, symbol: &str, name: &str, value: &str, sub: &str, graph: (&Trace, f32), below: impl FnOnce(&mut Out, Rect) -> f32) -> f32 {
+    fn metric(&self, cx: &Cx, out: &mut Out, at: Rect, symbol: &str, name: &str, value: &str, sub: &str, curve: Option<Curve>, below: impl FnOnce(&mut Out, Rect) -> f32) -> f32 {
         let t = cx.theme;
         card(cx, out, at, |out, at| {
             let mid = at.y + 24.0;
@@ -386,11 +305,18 @@ impl Performance {
             let l = Line::new(&cx.m, name, vec2(0.0, 0.0), Face::Bold, t.text.body_dot);
             out.line("metric", name, &Line { pos: vec2(at.x + 36.0, mid - l.size.y / 2.0), ..l }, cx.ink(t.text.normal));
             let v = Line::new(&cx.m, value, vec2(0.0, 0.0), Face::Bold, t.text.name_dot);
-            out.line("metric-value", name, &Line { pos: vec2(at.right() - v.size.x, mid - v.size.y / 2.0), ..v }, cx.ink(t.text.bright));
-            graph.0.draw(cx, out, rect(at.x, at.y + 50.0, at.w, 42.0), graph.1);
+            let v = Line { pos: vec2(at.right() - v.size.x, mid - v.size.y / 2.0), ..v };
+            out.moving(|out| out.line("metric-value", &format!("{name}/{value}"), &v, cx.ink(t.text.bright)));
+            let r = rect(at.x, at.y + 50.0, at.w, 42.0);
+            if let (Some(g), Some(curve)) = (&self.gauges, curve) {
+                out.graph(cx, g, r, curve);
+            }
+            out.solid(rect(r.x, r.bottom() + 2.0, r.w, 1.0), 0.5, t.text.bright.alpha(0.12));
             let mut y = at.y + 100.0;
             if !sub.is_empty() {
-                y += para(cx, out, rect(at.x, y, at.w, 0.0), name, sub, t.text.dim, 3);
+                let mut h = 0.0;
+                out.moving(|out| h = para(cx, out, rect(at.x, y, at.w, 0.0), &format!("{name}/{sub}"), sub, t.text.dim, 3));
+                y += h;
             }
             let h = below(out, rect(at.x, y + 10.0, at.w, 0.0));
             if h > 0.0 {
@@ -403,12 +329,16 @@ impl Performance {
     fn metrics(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         let at_y = |y: f32| rect(at.x, y, at.w, 0.0);
         let mut y = at.y;
-        let r = self.last.as_ref();
+        let r = self.shown.slow.as_deref();
+        let g = self.gauges.as_deref();
+        fn of(s: &Arc<Series>, top: f32, behind: f64) -> Option<Curve<'_>> {
+            Some((s, top, behind))
+        }
         let clocks = r.map_or(String::new(), |r| {
             r.clusters.iter().filter(|c| c.khz > 0).map(|c| format!("{} {}", c.short, mhz(c.khz))).collect::<Vec<_>>().join(" · ")
         });
-        let cpu = percent(self.rates.cpu);
-        y += Self::metric(cx, out, at_y(y), "cpu", "CPU", &cpu, &clocks, (&self.cpu, 100.0), |out, at| self.cores(cx, out, at));
+        let cpu = percent(self.shown.cpu);
+        y += self.metric(cx, out, at_y(y), "cpu", "CPU", &cpu, &clocks, g.and_then(|g| of(&g.cpu, 100.0, 3.0 * g.cpu.step())), |out, at| self.cores(cx, out, at));
 
         let m = r.map(|r| r.memory.clone()).unwrap_or_default();
         let used = m.total_kb.saturating_sub(m.available_kb);
@@ -422,7 +352,7 @@ impl Performance {
                 format!("of {} GB, {} GB available, {swap}", gb(total), gb(m.available_kb))
             }
         };
-        y += Self::metric(cx, out, at_y(y), "memory", "Memory", &value, &sub, (&self.memory, m.total_kb.max(1) as f32), |_, _| 0.0);
+        y += self.metric(cx, out, at_y(y), "memory", "Memory", &value, &sub, g.and_then(|g| of(&g.memory, m.total_kb.max(1) as f32, 3.0 * g.memory.step())), |_, _| 0.0);
 
         let mut gpu: Vec<String> = vec![];
         if let Some(r) = r {
@@ -434,42 +364,46 @@ impl Performance {
             }
         }
         // its load is mothershipd's to say
-        let load = if cx.model.connected { percent(self.gpu_load) } else { "–".into() };
-        y += Self::metric(cx, out, at_y(y), "gpu", "GPU", &load, &gpu.join(" · "), (&self.gpu, 100.0), |_, _| 0.0);
+        let load = if cx.model.connected { percent(self.shown.gpu) } else { "–".into() };
+        if let Some(often) = often(g.and_then(Gauges::counted), cx.theme.graph.hz).filter(|_| cx.model.connected) {
+            gpu.push(often);
+        }
+        y += self.metric(cx, out, at_y(y), "gpu", "GPU", &load, &gpu.join(" · "), g.and_then(|g| of(&g.gpu, 100.0, gpu_behind(g))), |_, _| 0.0);
 
         if let Some(p) = r.and_then(|r| r.power) {
             let sub = if p.charging { "into the battery: charging" } else { "from the battery" };
             let value = format!("{:.1} W", p.watts);
-            y += Self::metric(cx, out, at_y(y), "bolt", "Power", &value, sub, (&self.watts, self.watts.top(3.0)), |_, _| 0.0);
+            y += self.metric(cx, out, at_y(y), "bolt", "Power", &value, sub, g.and_then(|g| of(&g.watts, g.top(&g.watts, 3.0), 3.0 * SLOW)), |_, _| 0.0);
         }
 
         let warm = r.map(|r| sample::warmest(&r.temps)).unwrap_or_default();
         let values: Vec<String> = warm.iter().map(|(_, c)| format!("{c:.0} °C")).collect();
+        let names: Vec<String> = warm.iter().zip(&values).map(|((name, _), value)| format!("{name}/{value}")).collect();
         let list: Vec<(&str, Row)> = warm
             .iter()
-            .zip(&values)
-            .map(|(&(name, _), value)| {
+            .zip(names.iter().zip(&values))
+            .map(|(&(name, _), (who, value))| {
                 let symbol = match name {
                     "CPU" => "cpu",
                     "GPU" => "gpu",
                     "Video" => "video",
                     _ => "battery",
                 };
-                (name, Row { symbol, title: name, tail: Tail::Value(value), ..Row::default() })
+                (who.as_str(), Row { symbol, title: name, tail: Tail::Value(value), ..Row::default() })
             })
             .collect();
         y += rows(cx, out, at_y(y), "Temperature", &list);
 
-        let (value, sub) = match self.rates.net {
+        let (value, sub) = match r.and_then(|r| r.net) {
             Some((rx, tx)) => (rate(rx + tx), format!("↓ {} · ↑ {}", rate(rx), rate(tx))),
             None => ("…".into(), String::new()),
         };
-        y += Self::metric(cx, out, at_y(y), "network", "Network", &value, &sub, (&self.net, self.net.top(50e3)), |_, _| 0.0);
-        let (value, sub) = match self.rates.disk {
+        y += self.metric(cx, out, at_y(y), "network", "Network", &value, &sub, g.and_then(|g| of(&g.net, g.top(&g.net, 50e3), 3.0 * SLOW)), |_, _| 0.0);
+        let (value, sub) = match r.and_then(|r| r.disk) {
             Some((rd, wr)) => (rate(rd + wr), format!("read {}, write {}", rate(rd), rate(wr))),
             None => ("…".into(), String::new()),
         };
-        y += Self::metric(cx, out, at_y(y), "disk", "Storage", &value, &sub, (&self.disk, self.disk.top(500e3)), |_, _| 0.0);
+        y += self.metric(cx, out, at_y(y), "disk", "Storage", &value, &sub, g.and_then(|g| of(&g.disk, g.top(&g.disk, 500e3), 3.0 * SLOW)), |_, _| 0.0);
 
         // a phone without a video decoder has no row for it
         let listed = cx.model.handles.as_ref().is_some_and(|l| l.handles.iter().any(|h| h.handle.class() == "video" && h.handle.present));
@@ -482,11 +416,12 @@ impl Performance {
     }
 
     fn busiest(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
-        let texts: Vec<(String, String, String)> =
-            self.rates.busiest.iter().enumerate().map(|(i, b)| (i.to_string(), format!("pid {}", b.pid), format!("{:.0} %", b.percent))).collect();
+        let all = self.shown.slow.as_ref().map_or(&[][..], |s| &s.busiest);
+        let text = |(i, b): (usize, &Busy)| (format!("{i}/{}/{:.0}", b.pid, b.percent), format!("pid {}", b.pid), format!("{:.0} %", b.percent));
+        let texts: Vec<(String, String, String)> = all.iter().enumerate().map(text).collect();
         let list: Vec<(&str, Row)> = texts
             .iter()
-            .zip(&self.rates.busiest)
+            .zip(all)
             .map(|((who, sub, value), b)| (who.as_str(), Row { title: &b.name, sub, tail: Tail::Value(value), calm: true, ..Row::default() }))
             .collect();
         rows(cx, out, at, "Busiest, % of one core", &list)
@@ -518,7 +453,7 @@ impl Performance {
         y += card(cx, out, rect(at.x, y, at.w, 0.0), |out, at| {
             let w = |y: f32| rect(at.x, y, at.w, 0.0);
             let mut y = at.y;
-            y += row(cx, out, w(y), &format!("{}/now", p.policy), &Row { title: "Clock now", sub: &range, tail: Tail::Value(&now), ..Row::default() });
+            y += row(cx, out, w(y), &format!("{}/now/{now}", p.policy), &Row { title: "Clock now", sub: &range, tail: Tail::Value(&now), ..Row::default() });
             hair(cx, out, w(y));
             let tail = if asked { Tail::Busy } else { Tail::ValueGo(governor) };
             let gov = Row { title: "Governor", tail, act: Some(&pick), dead: chosen.is_none(), ..Row::default() };
@@ -562,10 +497,11 @@ impl Performance {
         }
         let zones = sensors(&s.temps);
         let values: Vec<String> = zones.iter().map(|(_, c)| format!("{c:.0} °C")).collect();
+        let names: Vec<String> = zones.iter().zip(&values).map(|((name, _), value)| format!("{name}/{value}")).collect();
         let list: Vec<(&str, Row)> = zones
             .iter()
-            .zip(&values)
-            .map(|((name, _), value)| (name.as_str(), Row { title: name, tail: Tail::Value(value), calm: true, ..Row::default() }))
+            .zip(names.iter().zip(&values))
+            .map(|((name, _), (who, value))| (who.as_str(), Row { title: name, tail: Tail::Value(value), calm: true, ..Row::default() }))
             .collect();
         y += rows(cx, out, rect(at.x, y, at.w, 0.0), "Sensors", &list);
         y - at.y
@@ -584,13 +520,18 @@ impl Page for Performance {
     fn draw(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         let t = cx.theme;
         let at_y = |y: f32| rect(at.x, y, at.w, 0.0);
+        // it is measured as long as this is drawn; what changes fast only while one of the curves is seen
+        out.gauge(self.gauges.as_ref(), false);
         let mut y = at.y;
         y += self.mode(cx, out, at_y(y));
         y += self.metrics(cx, out, at_y(y));
         y += self.busiest(cx, out, at_y(y));
         y += self.details(cx, out, at_y(y));
-        let note = "Read every 2 s while you look; the graphs show the last 2 minutes. What one VM uses is on its page.";
-        y += para(cx, out, rect(at.x + 6.0, y, at.w - 12.0, 0.0), "note", note, t.text.dim, 4);
+        let note = format!(
+            "While you look, CPU and GPU are measured {:.0} times a second, the rest less often. The curves show the last {:.0} s. What one VM uses is on its page.",
+            t.graph.hz, t.graph.seconds
+        );
+        y += para(cx, out, rect(at.x + 6.0, y, at.w - 12.0, 0.0), "note", &note, t.text.dim, 5);
         y - at.y
     }
 
@@ -605,17 +546,27 @@ impl Page for Performance {
                 self.learn(s);
             }
         }
-        if cx.now >= self.next {
-            if self.next > 0.0 && self.status.is_none() && cx.model.connected {
+        let t = &cx.theme.graph;
+        let fits = |g: &Arc<Gauges>| (g.cpu.step() * t.hz as f64 - 1.0).abs() < 1e-3 && g.seconds == t.seconds;
+        if !self.gauges.as_ref().is_some_and(fits) {
+            self.gauges = Some(Arc::new(Gauges::new(cx.now, t.hz, t.seconds, None)));
+            // whether mothershipd counts by itself shows in a moment
+            (self.gpu_ns, self.ask) = (None, cx.now + 1.0);
+        }
+        if cx.now >= self.ask {
+            self.ask = cx.now + SELDOM;
+            if self.status.is_none() && cx.model.connected {
                 fx.ask(Op::CpuStatus, "status");
             }
-            self.next = cx.now + EVERY;
-            fx.sample = Some(Want::All);
-            if cx.model.connected {
+            if cx.model.connected && self.gauges.as_ref().is_some_and(|g| g.counted().is_none()) {
                 fx.ask(Op::Resources, "resources");
             }
         }
-        Some(self.next)
+        if cx.now >= self.next {
+            self.next = cx.now + SLOW;
+            self.read(cx.now);
+        }
+        Some(self.next.min(self.ask))
     }
 
     fn act(&mut self, cx: &Cx, a: &Act, fx: &mut Fx) {
@@ -661,11 +612,6 @@ impl Page for Performance {
             serde_json::from_value(r?).map_err(|_| "mothershipd's answer can't be read".into())
         }
         match name {
-            "sample" => {
-                if let Ok(r) = of::<Reading>(r) {
-                    self.take(r);
-                }
-            }
             "resources" => {
                 if let Ok(r) = of::<Resources>(r) {
                     self.resources(r);
@@ -961,13 +907,14 @@ impl Page for Votes {
 pub fn shots() -> Vec<Shot> {
     use crate::sim::Sim;
     let up = || Do::Swipe(vec2(150.0, 640.0), vec2(0.0, -600.0), 0.1);
-    // long enough for the graphs to fill: the sampling starts with the page
-    let perf = |name| Shot::new(name, Place::Performance).end(80.0);
+    // long enough for the curves to fill: the measuring starts with the page
+    let perf = |name| Shot::new(name, Place::Performance).end(20.0);
     vec![
         perf("page-performance"),
-        perf("page-performance-more").then(74.0, Do::Swipe(vec2(150.0, 640.0), vec2(0.0, -420.0), 0.4)).end(80.0),
-        perf("page-performance-end").then(74.0, up()).then(75.0, up()).then(76.0, up()).end(80.0),
+        perf("page-performance-more").then(14.0, Do::Swipe(vec2(150.0, 640.0), vec2(0.0, -420.0), 0.4)).end(20.0),
+        perf("page-performance-end").then(14.0, up()).then(15.0, up()).then(16.0, up()).end(20.0),
         perf("page-performance-hot").sim(Sim::new("states")),
+        perf("page-performance-old").sim(Sim::new("old")),
         Shot::new("page-performance-details", Place::Performance)
             .then(2.0, Do::Act(Act::Page("details")))
             .then(2.5, up())
@@ -990,6 +937,7 @@ mod tests {
     use super::*;
     use crate::sim::Sim;
     use crate::ui::tests::{NIO, Run};
+    use mship_liquid::scene::{Graph, Item};
 
     fn sets(r: &Run) -> usize {
         r.asked_for(|o| matches!(o, Op::CpuSet { .. }))
@@ -1063,69 +1011,101 @@ mod tests {
         assert!(!r.says("Switching…") && r.says("above 70 °C"));
     }
 
-    #[test]
-    fn graphs_fill_and_the_rates_need_two_readings() {
-        let mut r = Run::new("3");
-        r.act(Act::Go(Place::Performance));
-        r.pass(0.5);
-        assert!(r.says("…"), "one reading says nothing about rates");
-        r.pass(4.0);
-        assert!(r.says("KB/s") && r.says(" W") && r.says("available") && r.says("Adreno 650"));
-        assert!(r.says("A55 ") && r.says("prime"), "each cluster's clock");
-        assert!(r.says("crosvm") && r.says("pid 900"), "the busiest processes");
-        assert!(r.asked_for(|o| *o == Op::Resources) >= 2);
+    /// What is kept as a picture in the last frame, and what moves over it.
+    fn parts(r: &mut Run) -> (Vec<Item>, Vec<Item>) {
+        let mut items = r.frame().scene.unwrap().items;
+        let moving = items.iter().position(|i| *i == Item::Still).map_or(vec![], |n| items.split_off(n));
+        (items, moving)
+    }
+
+    fn curves(items: &[Item]) -> Vec<Graph> {
+        items.iter().filter_map(|i| if let Item::Graph(g) = i { Some(g.clone()) } else { None }).collect()
     }
 
     #[test]
-    fn it_is_read_only_while_the_page_is_seen() {
+    fn curves_fill_at_once_and_rates_need_two_readings() {
+        let mut r = Run::new("3");
+        r.act(Act::Go(Place::Performance));
+        r.pass(0.05);
+        assert!(r.says("…"), "one reading says nothing about rates");
+        r.pass(3.0);
+        assert!(r.says("KB/s") && r.says(" W") && r.says("available") && r.says("Adreno 650"));
+        assert!(r.says("A55 ") && r.says("prime"), "each cluster's clock");
+        assert!(r.says("crosvm") && r.says("pid 900"), "the busiest processes");
+        assert_eq!(r.asked_for(|o| *o == Op::Resources), 0, "mothershipd counts by itself");
+        let (kept, moving) = parts(&mut r);
+        let graphs = curves(&moving);
+        assert!(graphs.len() >= 2 && curves(&kept).is_empty());
+        let cpu = &graphs[0].series;
+        assert!(cpu.newest().0 > 80 && cpu.known(5..=80).count() == 76, "30 a second");
+    }
+
+    #[test]
+    fn the_numbers_change_four_times_a_second_and_the_page_below_them_rests() {
         let mut r = open("3");
-        let reads = |r: &Run| r.asked_for(|o| *o == Op::Resources);
-        let before = reads(&r);
-        r.pass(6.0);
-        assert!(reads(&r) >= before + 2);
-        r.tap(Act::Back);
-        r.pass(1.0);
-        let left = reads(&r);
+        r.pass(3.0);
+        let (mut below, mut numbers) = (vec![], vec![]);
+        for _ in 0..120 {
+            r.pass(1.0 / 60.0);
+            let (kept, moving) = parts(&mut r);
+            below.push(kept);
+            numbers.push(moving.iter().filter_map(|i| if let Item::Text(t) = i { Some(t.text.clone()) } else { None }).collect::<Vec<_>>());
+        }
+        below.dedup();
+        numbers.dedup();
+        let other = |w: &[Vec<Item>]| w[0].iter().zip(&w[1]).find(|(a, b)| a != b).map(|(a, b)| format!("{a:?}\n{b:?}"));
+        assert!(below.len() <= 3, "the page itself was another one {} times:\n{}", below.len(), below.windows(2).filter_map(other).collect::<Vec<_>>().join("\n\n"));
+        assert!((6..=10).contains(&numbers.len()), "{}", numbers.len());
+    }
+
+    #[test]
+    fn an_older_mothershipd_is_asked_for_the_gpu_and_the_page_says_how_often() {
+        let mut r = open("old");
         r.pass(8.0);
-        assert_eq!(reads(&r), left);
+        assert!((3..=5).contains(&r.asked_for(|o| *o == Op::Resources)));
+        assert!(r.says("measured every 2 s"));
+        let gpu = r.app.gauge.as_ref().unwrap().0.gpu.clone();
+        let (n, v) = gpu.newest();
+        assert!(n > 100 && v.is_finite());
+        // a straight line between two that were said
+        let (a, b, c) = (gpu.get(n), gpu.get(n - 20), gpu.get(n - 40));
+        assert!((a - b - (b - c)).abs() < 0.01, "{a} {b} {c}");
+    }
+
+    #[test]
+    fn it_is_measured_only_while_a_curve_is_seen() {
+        let mut r = open("3");
+        r.pass(1.0);
+        let measured = |r: &Run| r.app.gauge.as_ref().map(|g| g.1);
+        assert_eq!(measured(&r), Some(true));
+        details(&mut r);
+        for _ in 0..8 {
+            r.touch(vec2(150.0, 640.0), vec2(0.0, -600.0));
+            r.pass(1.0);
+        }
+        assert_eq!(measured(&r), Some(false), "the page is open, but its curves are out of sight");
+        for _ in 0..12 {
+            r.touch(vec2(150.0, 200.0), vec2(0.0, 500.0));
+            r.pass(1.0);
+        }
+        assert_eq!(measured(&r), Some(true));
+        r.act(Act::Of("governor", "policy4".into()));
+        r.pass(1.0);
+        assert_eq!(measured(&r), None, "a sheet covers the page");
+        r.act(Act::Back);
+        r.pass(1.0);
+        assert_eq!(measured(&r), Some(true));
+        r.act(Act::Back);
+        r.pass(1.0);
+        assert_eq!(measured(&r), None);
         assert_eq!(asked(&r, &Op::Unsubscribe { topics: vec![Topic::Cpu] }), 1);
     }
 
     #[test]
-    fn a_gap_in_time_is_a_hole_in_the_graph() {
-        let mut t = Trace::default();
-        for i in 0..3 {
-            t.push(2.0 * i as f64, 1.0);
-        }
-        t.push(14.0, 2.0);
-        let holes: Vec<bool> = t.values.iter().map(|v| v.is_nan()).collect();
-        assert_eq!(holes, [false, false, false, true, true, true, true, false]);
-        t.push(10_000.0, 3.0);
-        assert_eq!((t.values.len(), t.top(1.0)), (KEPT, 3.0));
-        assert_eq!(Trace::default().top(5.0), 5.0);
-    }
-
-    #[test]
-    fn readings_far_apart_give_no_rate() {
-        let mut p = Performance::new();
-        let reading = |t: f64, busy| Reading { t, cpus: vec![sample::Jiffies { cpu: None, busy, total: (t * 100.0) as u64 }], ..Reading::default() };
-        p.take(reading(10.0, 100));
-        p.take(reading(12.0, 200));
-        assert_eq!(p.rates.cpu, Some(50.0));
-        p.take(reading(100.0, 300));
-        assert_eq!(p.rates.cpu, None);
-        p.take(reading(102.0, 320));
-        assert_eq!(p.rates.cpu, Some(10.0));
-        assert!(p.cpu.values.iter().filter(|v| v.is_nan()).count() > 30);
-    }
-
-    #[test]
-    fn the_busiest_come_first_and_a_reused_pid_is_not_counted() {
-        let proc = |pid, name: &str, ticks| sample::Process { pid, name: name.into(), ticks };
-        let old = Reading { t: 0.0, ticks_per_s: 100, processes: vec![proc(1, "a", 100), proc(2, "b", 100), proc(3, "c", 500)], ..Reading::default() };
-        let new = Reading { t: 2.0, ticks_per_s: 100, processes: vec![proc(1, "a", 200), proc(2, "b", 500), proc(3, "other", 900)], ..Reading::default() };
-        let r = rates(&old, &new);
-        assert_eq!(r.busiest.iter().map(|b| (b.name.as_str(), b.percent)).collect::<Vec<_>>(), [("b", 200.0), ("a", 50.0)]);
+    fn how_often_is_only_said_when_it_is_less_than_promised() {
+        assert_eq!((often(Some(30.0), 30.0), often(Some(29.0), 60.0)), (None, None));
+        assert_eq!(often(Some(10.0), 30.0).as_deref(), Some("measured 10 times a second"));
+        assert_eq!(often(None, 30.0).as_deref(), Some("measured every 2 s"));
     }
 
     #[test]

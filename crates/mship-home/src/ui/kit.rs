@@ -1,16 +1,20 @@
 //! What every screen is made of: what it knows ([`Cx`]), what it draws and where it can be touched ([`Out`]), what it
 //! wants done ([`Fx`]), and a few pieces: lines, buttons, drops.
 
+use std::sync::Arc;
+
 use mship_core::api::Op;
 use mship_liquid::anim::Spring;
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
-use mship_liquid::scene::{Face, Glass, Ink, Item, Layer, Material, Next, Picture, Shape, Solid, Text, id};
+use mship_liquid::scene::{Face, Glass, Graph, Ink, Item, Layer, Material, Next, Picture, Shape, Solid, Text, id};
+use mship_liquid::series::Series;
 use mship_liquid::theme::Theme;
 
 use super::Wish;
 use super::layout::{Line, Metrics, height};
 use super::page::Page;
 use super::place::Place;
+use crate::gauge::Gauges;
 use crate::icons;
 use crate::keep::Size;
 use crate::model::Model;
@@ -116,7 +120,14 @@ impl Cx<'_> {
 pub struct Out {
     pub items: Vec<Item>,
     pub hits: Vec<Hit>,
+    /// what is another one in every picture or nearly (curves, and the numbers beside them), while the page under it is kept as a
+    /// picture. Who draws a page puts it behind [`Item::Still`], or into `items`
+    pub moving: Vec<Item>,
+    /// what has to be measured for what is drawn, and whether a curve of it is seen
+    pub gauge: Option<(Arc<Gauges>, bool)>,
     clips: Vec<Option<Rect>>,
+    /// the layers that are open, and how much was in `moving` before each
+    layers: Vec<(Layer, usize)>,
     /// where something is typed: it is scrolled into sight
     pub focus: Option<Rect>,
     /// what stands before the caret there, for the keyboard's capital; not of a password
@@ -164,12 +175,49 @@ impl Out {
             (a, b) => b.or(a),
         };
         self.clips.push(clip);
+        self.layers.push((l, self.moving.len()));
         self.items.push(Item::Push(l));
     }
 
     pub fn pop(&mut self) {
         self.clips.pop();
         self.items.push(Item::Pop);
+        // what moves is in the same layer
+        if let Some((l, from)) = self.layers.pop().filter(|(_, from)| *from < self.moving.len()) {
+            self.moving.insert(from, Item::Push(l));
+            self.moving.push(Item::Pop);
+        }
+    }
+
+    /// What `f` draws goes to what moves.
+    pub fn moving(&mut self, f: impl FnOnce(&mut Out)) {
+        let from = self.items.len();
+        f(self);
+        self.moving.extend(self.items.drain(from..));
+    }
+
+    /// Nothing of this rests: what moves goes with everything else.
+    pub fn mingle(&mut self) {
+        self.items.append(&mut self.moving);
+    }
+
+    /// This is to be measured. `seen`: one of its curves can be seen.
+    pub fn gauge(&mut self, g: Option<&Arc<Gauges>>, seen: bool) {
+        if let Some(g) = g {
+            let before = self.gauge.as_ref().is_some_and(|(of, seen)| *seen && Arc::ptr_eq(of, g));
+            self.gauge = Some((g.clone(), seen || before));
+        }
+    }
+
+    /// A curve through what is measured: (the values, the one at the upper edge, how long ago the right edge is).
+    pub fn graph(&mut self, cx: &Cx, g: &Arc<Gauges>, r: Rect, (series, top, delay): (&Arc<Series>, f32, f64)) {
+        if !self.sees(r) {
+            return;
+        }
+        self.gauge(Some(g), true);
+        let (color, line) = (cx.theme.text.normal, cx.theme.graph.line);
+        let (delay, seen) = (delay as f32, series.newest().0);
+        self.moving.push(Item::Graph(Graph { rect: r, series: series.clone(), span: g.seconds, delay, top, seen, color, line }));
     }
 
     pub fn hit(&mut self, rect: Rect, round: bool, act: Act) {

@@ -49,6 +49,11 @@ impl Pace {
         self.woken || can && (self.stirred || self.owed || self.flowing || !matches!(self.next, Next::Idle) && self.left(now) == Some(0.0))
     }
 
+    /// The renderer's own motion is all there is: the last scene is drawn once more, at a later time, and the UI isn't asked.
+    pub fn glides(&self, can: bool, now: f64) -> bool {
+        can && self.flowing && !self.woken && !self.stirred && !self.owed && self.left(now) != Some(0.0)
+    }
+
     /// The UI was asked. `changed`: its scene isn't the last one's.
     pub fn asked(&mut self, can: bool, changed: bool, next: Next, now: f64) -> Do {
         (self.woken, self.stirred) = (false, false);
@@ -125,6 +130,32 @@ mod tests {
         assert_eq!(p.asked(true, false, Next::Idle, 0.02), Do::Draw);
         p.drawn(false);
         assert_eq!(p.sleep(true, 0.02), None);
+    }
+
+    #[test]
+    fn what_only_flows_is_drawn_without_a_question_until_something_comes() {
+        let mut p = Pace::new();
+        p.asked(true, true, Next::At(5.0), 0.0);
+        p.drawn(true);
+        assert!(p.due(true, 0.02) && p.glides(true, 0.02));
+        // the last picture isn't through yet
+        assert!(!p.glides(false, 0.02) && p.sleep(false, 0.02).is_none());
+        // the clock's minute, a touch or mothershipd, the terminal, another theme: all of them ask in the same turn
+        assert!(!p.glides(true, 5.0));
+        for come in [Pace::wake, Pace::stir, Pace::spoil] {
+            come(&mut p);
+            assert!(p.due(true, 1.0) && !p.glides(true, 1.0));
+            assert_eq!(p.asked(true, false, Next::At(5.0), 1.0), Do::Draw);
+            p.drawn(true);
+            assert!(p.glides(true, 1.0));
+        }
+        // the UI moves something itself: a sheet
+        p.asked(true, true, Next::Now, 1.0);
+        p.drawn(true);
+        assert!(!p.glides(true, 1.0));
+        p.asked(true, true, Next::Idle, 1.1);
+        p.drawn(false);
+        assert!(!p.due(true, 1.2) && !p.glides(true, 1.2));
     }
 
     #[test]

@@ -6,11 +6,13 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use mship_core::api::{Message, Op, Request, Topic};
 use serde_json::Value;
 
 use crate::daemon::{Daemon, Incoming, Ticket};
+use crate::gauge::{Gauges, Running};
 
 /// what the home shows
 const TOPICS: &[Topic] = &[Topic::Power, Topic::Vms, Topic::Handover, Topic::Host, Topic::Handles, Topic::Keys];
@@ -36,6 +38,10 @@ pub struct Broker {
     /// requests made while there was no connection
     refused: Vec<Ticket>,
     seen: bool,
+    /// what is being measured
+    gauge: Option<Running>,
+    /// mothershipd counts for it
+    counts: bool,
     now: f64,
     retry: f64,
 }
@@ -54,6 +60,8 @@ impl Broker {
             open: BTreeSet::new(),
             refused: vec![],
             seen: true,
+            gauge: None,
+            counts: false,
             now: 0.0,
             retry: 0.0,
         };
@@ -70,11 +78,24 @@ impl Broker {
                 let topics = TOPICS.iter().copied().filter(|t| self.seen || !READ.contains(t)).collect();
                 self.next += 1;
                 self.send(self.next, Op::Subscribe { topics });
+                if std::mem::take(&mut self.counts) {
+                    self.count(true);
+                }
             }
             Err(e) => {
                 log::debug!("{}: {e}", self.path.display());
                 self.retry = self.now + RETRY_S;
             }
+        }
+    }
+
+    /// Have mothershipd count what only root sees, or stop it. On its own: one that doesn't know this refuses the whole line, and
+    /// nobody waits for its answer.
+    fn count(&mut self, on: bool) {
+        if std::mem::replace(&mut self.counts, on) != on && self.stream.is_some() {
+            let topics = vec![Topic::Meter];
+            self.next += 1;
+            self.send(self.next, if on { Op::Subscribe { topics } } else { Op::Unsubscribe { topics } });
         }
     }
 
@@ -171,6 +192,15 @@ fn line(line: &[u8], open: &mut BTreeSet<Ticket>) -> Option<Incoming> {
 impl Daemon for Broker {
     fn sample(&mut self, want: crate::sample::Want) -> Option<crate::sample::Reading> {
         Some(crate::sample::read(want))
+    }
+
+    fn gauge(&mut self, what: Option<(&Arc<Gauges>, bool)>, now: f64) {
+        match (what, &self.gauge) {
+            (Some((g, graphs)), Some(r)) if Arc::ptr_eq(g, r.of()) => r.graphs(graphs),
+            (Some((g, graphs)), _) => self.gauge = Some(Running::start(g.clone(), graphs, now)),
+            (None, _) => self.gauge = None,
+        }
+        self.count(what.is_some_and(|w| w.1));
     }
 
     fn request(&mut self, op: Op) -> Ticket {
@@ -348,6 +378,43 @@ mod tests {
         assert_eq!(b.poll(14.0), [Incoming::Connected]);
         let Op::Subscribe { topics } = server.accept().request().op else { panic!() };
         assert!(!topics.contains(&Topic::Host), "still unseen");
+    }
+
+    #[test]
+    fn mothershipd_counts_while_a_curve_is_seen_and_is_asked_anew_after_its_restart() {
+        let meter = || vec![Topic::Meter];
+        let server = Server::new("meter");
+        let mut b = Broker::new(&server.path);
+        let mut c = server.accept();
+        c.request();
+        b.poll(0.0);
+        let g = Arc::new(Gauges::new(0.0, 30.0, 10.0, None));
+        b.gauge(Some((&g, false)), 0.0);
+        b.gauge(Some((&g, true)), 0.0);
+        b.gauge(Some((&g, true)), 0.1);
+        assert_eq!(c.request().op, Op::Subscribe { topics: meter() });
+        // the curves are scrolled away, and back
+        b.gauge(Some((&g, false)), 0.2);
+        assert_eq!(c.request().op, Op::Unsubscribe { topics: meter() });
+        b.gauge(Some((&g, true)), 0.3);
+        assert_eq!(c.request().op, Op::Subscribe { topics: meter() });
+        // one that doesn't know it: nothing of it reaches the UI
+        c.write("{\"id\": 0, \"ok\": false, \"error\": \"unknown variant `meter`\"}\n");
+        assert!(b.poll(0.4).is_empty());
+
+        drop(c);
+        while b.fd().is_some() {
+            b.poll(1.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        b.poll(b.due().unwrap());
+        let mut c = server.accept();
+        assert!(matches!(c.request().op, Op::Subscribe { topics } if topics.contains(&Topic::Vms)));
+        assert_eq!(c.request().op, Op::Subscribe { topics: meter() });
+        // the page is closed
+        b.gauge(None, 9.0);
+        assert_eq!(c.request().op, Op::Unsubscribe { topics: meter() });
+        assert!(b.gauge.is_none());
     }
 
     #[test]

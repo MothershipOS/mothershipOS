@@ -1,13 +1,14 @@
-//! What the Performance page reads from the phone itself: what mothershipd doesn't report (the GPU's busy time and the video
-//! decoder's clock it does, `resources`). [`read`] reads the files; the parsing is apart from it. A simulation gives its own
-//! [`Reading`] ([`crate::daemon::Daemon::sample`]).
+//! What the Performance page reads from the phone itself, a few times a second at most ([`crate::gauge`] asks, and measures what
+//! changes faster); the GPU's work and the video decoder's clock come from mothershipd. [`Phone`] reads the files; the parsing
+//! is apart from it. A simulation gives its own [`Reading`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mship_core::device;
+use mship_core::meter::Source;
 use serde::{Deserialize, Serialize};
 
 /// What is asked for.
@@ -24,6 +25,9 @@ pub struct Jiffies {
     pub cpu: Option<u32>,
     pub busy: u64,
     pub total: u64,
+    /// of what isn't busy: for the disk
+    #[serde(default)]
+    pub waiting: u64,
 }
 
 /// A core cluster and the clock its first core runs at.
@@ -98,8 +102,9 @@ pub fn parse_stat(text: &str) -> Vec<Jiffies> {
             let v: Vec<u64> = words.take(8).filter_map(|x| x.parse().ok()).collect();
             let total: u64 = v.iter().sum();
             // idle and waiting for the disk
-            let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
-            Some(Jiffies { cpu: name.strip_prefix("cpu").and_then(|n| n.parse().ok()), busy: total - idle, total })
+            let waiting = v.get(4).copied().unwrap_or(0);
+            let idle = v.get(3).copied().unwrap_or(0) + waiting;
+            Some(Jiffies { cpu: name.strip_prefix("cpu").and_then(|n| n.parse().ok()), busy: total - idle, total, waiting })
         })
         .collect()
 }
@@ -165,15 +170,34 @@ pub fn warmest(temps: &BTreeMap<String, f64>) -> Vec<(&'static str, f64)> {
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-fn text(path: impl AsRef<Path>) -> String {
-    std::fs::read_to_string(path).unwrap_or_default()
+fn number(s: &Source) -> Option<i64> {
+    std::str::from_utf8(s.read(&mut [0; 32])?).ok()?.trim().parse().ok()
 }
 
-fn number(path: impl AsRef<Path>) -> Option<i64> {
-    text(path).trim().parse().ok()
+/// All of a file, "" without it.
+fn text<'a>(s: &Option<Source>, buf: &'a mut [u8]) -> Cow<'a, str> {
+    s.as_ref().and_then(|s| s.all(buf)).map_or(Cow::Borrowed(""), String::from_utf8_lossy)
 }
 
-fn clusters() -> Vec<Cluster> {
+/// The phone's files, open for as long as somebody looks.
+pub struct Phone {
+    stat: Option<Source>,
+    meminfo: Option<Source>,
+    net: Option<Source>,
+    disks: Option<Source>,
+    /// each cluster, and where its clock stands
+    clusters: Vec<(Cluster, Option<Source>)>,
+    gpu_name: String,
+    gpu_hz: Option<Source>,
+    /// power, current, voltage; None: no battery
+    battery: Option<[Option<Source>; 3]>,
+    /// each sensor's name and value
+    zones: Vec<(String, Source)>,
+    wifi: Option<String>,
+    buf: Box<[u8]>,
+}
+
+fn clusters() -> Vec<(Cluster, Option<Source>)> {
     let found = device::clusters();
     let n = found.len();
     (0..n)
@@ -181,22 +205,25 @@ fn clusters() -> Vec<Cluster> {
             let c = &found[i];
             let prime = n >= 3 && i == n - 1 && c.cpus.len() <= 2;
             let first = c.cpus.first().copied().unwrap_or(0);
-            Cluster {
+            let cluster = Cluster {
                 policy: c.policy.clone(),
                 cpus: c.cpus.clone(),
                 label: device::cluster_label(&found, i),
                 short: if prime { "prime".into() } else { c.core.clone() },
-                khz: number(format!("/sys/devices/system/cpu/cpu{first}/cpufreq/scaling_cur_freq")).unwrap_or(0).max(0) as u64,
-            }
+                khz: 0,
+            };
+            (cluster, Source::open(format!("/sys/devices/system/cpu/cpu{first}/cpufreq/scaling_cur_freq")))
         })
         .collect()
 }
 
-fn temps() -> BTreeMap<String, f64> {
-    let zones = std::fs::read_dir("/sys/class/thermal").into_iter().flatten().flatten();
-    zones
-        .filter(|z| z.file_name().to_string_lossy().starts_with("thermal_zone"))
-        .filter_map(|z| Some((text(z.path().join("type")).trim().to_string(), number(z.path().join("temp"))? as f64 / 1000.0)))
+fn zones() -> Vec<(String, Source)> {
+    let all = std::fs::read_dir("/sys/class/thermal").into_iter().flatten().flatten();
+    all.filter(|z| z.file_name().to_string_lossy().starts_with("thermal_zone"))
+        .filter_map(|z| {
+            let name = std::fs::read_to_string(z.path().join("type")).unwrap_or_default();
+            Some((name.trim().to_string(), Source::open(z.path().join("temp"))?))
+        })
         .collect()
 }
 
@@ -204,38 +231,77 @@ fn processes() -> Vec<Process> {
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     all.filter_map(|e| {
         let pid = e.file_name().to_str()?.parse().ok()?;
-        let (name, ticks) = parse_process(&text(e.path().join("stat")))?;
+        let (name, ticks) = parse_process(&std::fs::read_to_string(e.path().join("stat")).ok()?)?;
         Some(Process { pid, name, ticks })
     })
     .collect()
 }
 
+fn clocks() -> (f64, f64) {
+    (START.elapsed().as_secs_f64(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()))
+}
+
+impl Phone {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Phone {
+        let battery = device::power_supply("Battery");
+        Phone {
+            stat: Source::open("/proc/stat"),
+            meminfo: Source::open("/proc/meminfo"),
+            net: Source::open("/proc/net/dev"),
+            disks: Source::open("/proc/diskstats"),
+            clusters: clusters(),
+            gpu_name: device::gpu_name(),
+            gpu_hz: device::gpu_devfreq().and_then(|g| Source::open(g.join("cur_freq"))),
+            battery: battery.map(|b| ["power_now", "current_now", "voltage_now"].map(|f| Source::open(b.join(f)))),
+            zones: zones(),
+            wifi: device::wifi_iface(),
+            buf: vec![0; 1 << 16].into(),
+        }
+    }
+
+    /// The phone as it is now. `deep`: also its sensors and every process.
+    pub fn read(&mut self, deep: bool) -> Reading {
+        let (t, unix) = clocks();
+        if deep && self.wifi.is_none() {
+            self.wifi = device::wifi_iface();
+        }
+        let uplinks: Vec<&str> = self.wifi.iter().map(String::as_str).chain(["usb0"]).collect();
+        let clusters = self.clusters.iter().map(|(c, clock)| {
+            let khz = clock.as_ref().and_then(Source::number).unwrap_or(0);
+            Cluster { khz, ..c.clone() }
+        });
+        let power = self.battery.as_ref().map(|b| {
+            let [p, i, u] = b.each_ref().map(|s| s.as_ref().and_then(number));
+            power_of(p, i, u)
+        });
+        Reading {
+            t,
+            unix,
+            clusters: clusters.collect(),
+            cpus: parse_stat(&text(&self.stat, &mut self.buf)),
+            memory: parse_meminfo(&text(&self.meminfo, &mut self.buf)),
+            gpu_name: self.gpu_name.clone(),
+            gpu_hz: self.gpu_hz.as_ref().and_then(Source::number).unwrap_or(0),
+            power,
+            temps: self.zones.iter().filter(|_| deep).filter_map(|(z, s)| Some((z.clone(), number(s)? as f64 / 1000.0))).collect(),
+            net: parse_net(&text(&self.net, &mut self.buf), &uplinks),
+            disk: parse_disks(&text(&self.disks, &mut self.buf)),
+            // SAFETY: asks the C library a constant
+            ticks_per_s: unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64,
+            processes: if deep { processes() } else { vec![] },
+        }
+    }
+}
+
 /// The phone as it is now.
 pub fn read(want: Want) -> Reading {
-    let t = START.elapsed().as_secs_f64();
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    if want == Want::Time {
-        return Reading { t, unix, ..Reading::default() };
-    }
-    let wifi = device::wifi_iface();
-    let uplinks: Vec<&str> = wifi.iter().map(String::as_str).chain(["usb0"]).collect();
-    let battery = device::power_supply("Battery");
-    let power = battery.map(|b| power_of(number(b.join("power_now")), number(b.join("current_now")), number(b.join("voltage_now"))));
-    Reading {
-        t,
-        unix,
-        cpus: parse_stat(&text("/proc/stat")),
-        clusters: clusters(),
-        memory: parse_meminfo(&text("/proc/meminfo")),
-        gpu_name: device::gpu_name(),
-        gpu_hz: device::gpu_devfreq().and_then(|g| number(g.join("cur_freq"))).unwrap_or(0).max(0) as u64,
-        power,
-        temps: temps(),
-        net: parse_net(&text("/proc/net/dev"), &uplinks),
-        disk: parse_disks(&text("/proc/diskstats")),
-        // SAFETY: asks the C library a constant
-        ticks_per_s: unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64,
-        processes: processes(),
+    match want {
+        Want::All => Phone::new().read(true),
+        Want::Time => {
+            let (t, unix) = clocks();
+            Reading { t, unix, ..Reading::default() }
+        }
     }
 }
 
@@ -260,8 +326,8 @@ mod tests {
     #[test]
     fn the_processor_counters_of_all_and_of_each_core() {
         let v = parse_stat("cpu  100 0 50 800 50 0 0 0 40 0\ncpu0 60 0 20 400 20 0 0 0 30 0\ncpu3 40 0 30 400 30 0 0 0 10 0\nintr 12345\n");
-        assert_eq!(v[0], Jiffies { cpu: None, busy: 150, total: 1000 }, "the guest's time is in `user` already");
-        assert_eq!(v[1], Jiffies { cpu: Some(0), busy: 80, total: 500 });
+        assert_eq!(v[0], Jiffies { cpu: None, busy: 150, total: 1000, waiting: 50 }, "the guest's time is in `user` already");
+        assert_eq!(v[1], Jiffies { cpu: Some(0), busy: 80, total: 500, waiting: 20 });
         assert_eq!((v.len(), v[2].cpu), (3, Some(3)), "a core that is off has no line");
         assert!(parse_stat("").is_empty());
     }
