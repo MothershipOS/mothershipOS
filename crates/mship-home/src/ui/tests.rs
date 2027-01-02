@@ -602,37 +602,47 @@ fn a_flick_hands_its_speed_to_the_sheet() {
 fn a_sheet_is_caught_on_its_way_and_goes_on_from_there() {
     for closes in [false, true] {
         let mut r = Run::new("3");
-        if closes {
-            r.edit("pixelos");
+        r.edit("pixelos");
+        r.pass(1.0);
+        let top = r.app.sheet.as_ref().unwrap().at;
+        r.app.input(Input::Key(Key::Back), r.now);
+        if !closes {
             r.pass(1.0);
-            r.app.input(Input::Key(Key::Back), r.now);
-        } else {
             r.act(Act::Edit("pixelos".into()));
             r.frame();
         }
-        edges(&mut r, 0.09);
-        let at = r.app.sheet.as_ref().unwrap().at;
-        let p = vec2(200.0, at.y + 30.0);
+        edges(&mut r, 0.07);
+        let p = vec2(200.0, r.app.sheet.as_ref().unwrap().at.y + 60.0);
         r.app.input(Input::Down(p), r.now);
-        let still = edges(&mut r, 0.2);
-        assert!(still.iter().all(|y| *y == at.y), "the finger has it");
-        // upwards: it comes, also one that was on its way out
-        r.app.input(Input::Move(p - vec2(0.0, 30.0)), r.now);
+        r.app.input(Input::Move(p - vec2(0.0, 4.0)), r.now);
         r.frame();
-        assert!((r.app.sheet.as_ref().unwrap().at.y - (at.y - 30.0).max(r.app.metrics.size.y - at.h)).abs() < 0.1);
-        edges(&mut r, 0.2);
-        r.app.input(Input::Up(p - vec2(0.0, 30.0)), r.now);
+        let at = r.app.sheet.as_ref().unwrap().at.y;
+        assert!(edges(&mut r, 0.2).iter().all(|y| (*y - at).abs() < 0.01), "the finger has it");
+        r.app.input(Input::Move(p - vec2(0.0, 24.0)), r.now);
+        r.frame();
+        assert!((r.app.sheet.as_ref().unwrap().at.y - (at - 20.0).max(top.y)).abs() < 0.1);
+        // upwards with a flick: it comes, also one that was on its way out
+        for i in 1..=5 {
+            r.now += 1.0 / 60.0;
+            r.app.input(Input::Move(p - vec2(0.0, 24.0 + 20.0 * i as f32)), r.now);
+            r.frame();
+        }
+        r.app.input(Input::Up(p - vec2(0.0, 124.0)), r.now);
         r.pass(0.5);
-        let up = r.app.sheet.as_ref().is_some_and(|s| s.up());
-        assert!(up || at.y + at.h / 3.0 > 0.0 && r.app.sheet.is_none());
-        // only touched: where it was going
-        let mut r = Run::vm("3", "pixelos");
-        r.app.input(Input::Key(Key::Back), r.now);
-        edges(&mut r, 0.05);
-        r.touch_at(vec2(200.0, 780.0));
-        r.pass(0.5);
-        assert!(r.app.sheet.is_none());
+        assert!(r.app.sheet.as_ref().is_some_and(|s| s.up()), "{closes}");
     }
+}
+
+#[test]
+fn a_touch_alone_stops_no_sheet_on_its_way() {
+    let (mut a, mut b) = (Run::new("3"), Run::new("3"));
+    for r in [&mut a, &mut b] {
+        r.act(Act::Edit("pixelos".into()));
+        r.frame();
+        edges(r, 0.1);
+    }
+    b.app.input(Input::Down(vec2(200.0, 780.0)), b.now);
+    assert_eq!(edges(&mut a, 0.1), edges(&mut b, 0.1));
 }
 
 #[test]
@@ -668,9 +678,28 @@ fn from_sheet_to_sheet_the_sheet_stays() {
 }
 
 #[test]
+fn a_question_in_a_sheet_fades_in_and_its_height_flows() {
+    let mut r = Run::vm("3", "sailfish");
+    let old = r.app.sheet.as_ref().unwrap().at;
+    r.act(Act::Page("remove"));
+    let mut last = old.y;
+    for i in 0..22 {
+        r.now += 1.0 / 60.0;
+        let all = r.frame().scene.unwrap().items;
+        let y = r.app.sheet.as_ref().unwrap().at.y;
+        assert!(y >= last - 0.01 && y - last < 60.0, "{last} {y}");
+        last = y;
+        let has = |s: &str| all.iter().any(|i| matches!(i, Item::Text(t) if t.text.contains(s)));
+        assert!(has("Hardware") == (i < 8) && has("Remove Sailfish"), "frame {i}: what was there fades");
+    }
+    assert!(last > old.y + 40.0);
+}
+
+#[test]
 fn the_keyboard_lifts_the_sheet_on_its_own_curve() {
     let mut r = Run::vm("3", "sailfish");
     let low = r.app.sheet.as_ref().unwrap().at.bottom();
+    let mut top = r.app.sheet.as_ref().unwrap().at.y;
     r.act(Act::Page("name"));
     let mut last = low;
     for _ in 0..25 {
@@ -678,6 +707,9 @@ fn the_keyboard_lifts_the_sheet_on_its_own_curve() {
         r.frame();
         let b = r.app.sheet.as_ref().unwrap().at.bottom();
         assert!(b <= last + 0.01 && last - b < 90.0, "{last} {b}");
+        let y = r.app.sheet.as_ref().unwrap().at.y;
+        assert!(y >= top - 0.01, "the sheet gets lower, so its upper edge only goes down: {top} {y}");
+        top = y;
         last = b;
     }
     assert_eq!(r.app.keyboard(), Some(Kind::Text));

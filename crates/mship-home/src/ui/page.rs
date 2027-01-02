@@ -56,6 +56,10 @@ pub trait Page {
     fn topics(&self) -> &'static [Topic] {
         &[]
     }
+    /// Which of its contents a page in a sheet shows now (a question instead of the rest): another number fades in.
+    fn view(&self) -> u32 {
+        0
+    }
     /// It fills the screen below the bar and doesn't scroll: `at` has a height, and [`Page::finger`] gets what touches it.
     fn fixed(&self) -> bool {
         false

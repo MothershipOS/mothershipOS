@@ -114,6 +114,12 @@ struct Usage {
     levels: [Option<Spring>; 3],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asks {
+    Remove,
+    Repair,
+}
+
 pub struct VmPage {
     id: String,
     edit: Option<Field>,
@@ -129,9 +135,11 @@ pub struct VmPage {
     changed: bool,
     /// what a VM without a limit gets (MB)
     most: u64,
-    /// "Remove?" is what the page shows
-    asking: bool,
+    /// "Remove?" or "Repair?" is what the page shows
+    asking: Option<Asks>,
     size: Option<u64>,
+    /// it is being measured
+    sizing: bool,
     usage: Usage,
 }
 
@@ -175,7 +183,7 @@ fn stepped(now: Option<u64>, up: bool, most: u64) -> Option<u64> {
 
 impl VmPage {
     pub fn new(id: &str) -> VmPage {
-        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, own: pool::memory_limit(id).is_some(), changed: false, most: pool::vm_size_mb(pool::host_total_mb(), None), asking: false, size: None, usage: Usage::default() }
+        VmPage { id: id.into(), edit: None, refused: None, renamed: None, limit: None, own: pool::memory_limit(id).is_some(), changed: false, most: pool::vm_size_mb(pool::host_total_mb(), None), asking: None, size: None, sizing: false, usage: Usage::default() }
     }
 
     fn name<'a>(&'a self, v: &'a Vm) -> &'a str {
@@ -411,22 +419,35 @@ impl VmPage {
         h
     }
 
-    fn question(&self, cx: &Cx, out: &mut Out, v: &Vm, at: Rect) -> f32 {
+    fn question(&self, cx: &Cx, out: &mut Out, v: &Vm, asks: Asks, at: Rect) -> f32 {
         let t = cx.theme;
+        let (symbol, word, yes, color, tone) = match asks {
+            Asks::Remove => ("remove", "Remove", "remove-yes", t.text.error, Tone::Danger),
+            Asks::Repair => ("repair", "Repair", "repair-yes", t.text.warn, Tone::Main),
+        };
         let mut y = at.y + 4.0;
-        card(cx, out, rect(at.center().x - 32.0, y, 64.0, 64.0), Some(t.text.error.alpha(0.16)));
-        out.symbol("remove", rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), t.text.error, 1.0);
+        card(cx, out, rect(at.center().x - 32.0, y, 64.0, 64.0), Some(color.alpha(0.16)));
+        out.symbol(symbol, rect(at.center().x - 16.0, y + 16.0, 32.0, 32.0), color, 1.0);
         y += 64.0 + 16.0;
-        let title = format!("Remove {}?", self.name(v));
+        let title = format!("{word} {}?", self.name(v));
         let inner = |y: f32| rect(at.x + 8.0, y, at.w - 16.0, 0.0);
         y += centred(cx, out, "remove-title", &title, inner(y), Face::Bold, t.text.name_dot, t.text.bright, 6) + 12.0;
-        let what = "It is deleted for good, with its apps, files and accounts. This can't be undone.";
+        let what = match asks {
+            Asks::Remove => "It is deleted for good, with its apps, files and accounts. This can't be undone.",
+            Asks::Repair => "Its disk and its own files are made again as its package says. Your data stays. It can take minutes.",
+        };
         y += centred(cx, out, "remove-what", what, inner(y), Face::Regular, t.text.body_dot, t.text.dim, 5) + 16.0;
-        let free = self.size.map_or("…".to_string(), |b| format!("Frees {}", size_text(b)));
-        y += centred(cx, out, "remove-free", &free, inner(y), Face::Bold, t.text.body_dot, t.text.normal, 1) + 24.0;
+        match self.size {
+            _ if asks == Asks::Repair => {}
+            Some(b) => y += centred(cx, out, "remove-free", &format!("Frees {}", size_text(b)), inner(y), Face::Bold, t.text.body_dot, t.text.normal, 1) + 16.0,
+            // nobody knows: the room is kept while it is asked only
+            None if self.sizing => y += layout::height(&cx.m, Face::Bold, t.text.body_dot) + 16.0,
+            None => {}
+        }
+        y += 8.0;
         let w = (at.w - 12.0) / 2.0;
         button(cx, out, rect(at.x, y, w, 56.0), "", "Cancel", Tone::Plain, Act::Page("keep"));
-        button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), "remove", "Remove", Tone::Danger, Act::Page("remove-yes"));
+        button(cx, out, rect(at.x + w + 12.0, y, w, 56.0), symbol, word, tone, Act::Page(yes));
         y + 56.0 + 4.0 - at.y
     }
 
@@ -462,11 +483,11 @@ impl Page for VmPage {
             self.limit = None;
         }
         // it was started from elsewhere: nothing to remove now
-        if self.asking && !is_off(v) {
-            self.asking = false;
+        if !is_off(v) && v.intact {
+            self.asking = None;
         }
-        if self.asking {
-            return self.question(cx, out, v, at);
+        if let Some(what) = self.asking {
+            return self.question(cx, out, v, what, at);
         }
 
         let mut y = at.y + 4.0;
@@ -518,6 +539,13 @@ impl Page for VmPage {
         y + 4.0 - at.y
     }
 
+    fn view(&self) -> u32 {
+        match self.asking {
+            Some(a) => 2 + a as u32,
+            None => self.edit.is_some() as u32,
+        }
+    }
+
     fn act(&mut self, cx: &Cx, a: &Act, fx: &mut Fx) {
         let Some(v) = cx.model.vm(&self.id) else { return };
         let id = self.id.clone();
@@ -543,16 +571,21 @@ impl Page for VmPage {
                 fx.ask(Op::VmMemory { vm: vm(), mb }, "memory");
             }
             Act::Page("repair") if is_off(v) => {
+                self.stop_editing(fx);
+                self.asking = Some(Asks::Repair);
+            }
+            Act::Page("repair-yes") if self.asking == Some(Asks::Repair) => {
+                self.asking = None;
                 fx.tells.push((Op::VmRepair { vm: vm() }, format!("{} is repaired", self.name(v))));
                 fx.say(format!("Repairing {}: this can take minutes…", self.name(v)));
             }
             Act::Page("remove") if is_off(v) || !v.intact => {
                 self.stop_editing(fx);
-                (self.asking, self.size) = (true, None);
+                (self.asking, self.size, self.sizing) = (Some(Asks::Remove), None, true);
                 fx.ask(Op::VmSize { vm: vm() }, "size");
             }
-            Act::Page("keep") => self.asking = false,
-            Act::Page("remove-yes") if self.asking => {
+            Act::Page("keep") => self.asking = None,
+            Act::Page("remove-yes") if self.asking == Some(Asks::Remove) => {
                 fx.tells.push((Op::VmRemove { vm: vm() }, format!("{} is removed", self.name(v))));
                 fx.say(format!("Removing {}…", self.name(v)));
                 fx.close = true;
@@ -577,8 +610,7 @@ impl Page for VmPage {
     }
 
     fn back(&mut self, _cx: &Cx, fx: &mut Fx) -> bool {
-        if self.asking {
-            self.asking = false;
+        if self.asking.take().is_some() {
             return true;
         }
         let editing = self.edit.is_some();
@@ -603,7 +635,7 @@ impl Page for VmPage {
                 (self.limit, self.own) = (None, pool::memory_limit(&self.id).is_some());
                 fx.error(e);
             }
-            ("size", Ok(v)) => self.size = serde_json::from_value::<VmSize>(v).ok().map(|s| s.bytes),
+            ("size", r) => (self.size, self.sizing) = (r.ok().and_then(|v| serde_json::from_value::<VmSize>(v).ok()).map(|s| s.bytes), false),
             // the store's state is read again: the install shows at once
             ("update", Ok(_)) => fx.ask(Op::StoreStatus, ""),
             ("update", Err(e)) => fx.error(e),
@@ -795,6 +827,8 @@ mod tests {
         r.pass(1.0);
         assert!(r.place().is_none() && r.app.sheet.is_some(), "its sheet is there again");
         r.tap(Act::Page("repair"));
+        assert!(r.says("Repair") && r.says("Your data stays") && r.asked_for(|o| matches!(o, Op::VmRepair { .. })) == 0);
+        r.tap(Act::Page("repair-yes"));
         r.pass(0.5);
         assert!(r.says("repairing") && r.says("One moment") && !r.has(Act::Page("remove")));
         r.pass(4.0);

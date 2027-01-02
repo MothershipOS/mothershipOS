@@ -45,7 +45,7 @@ use crate::model::{Feed, Model, State, blocked, way_back};
 use crate::term;
 use home::Home;
 pub use keyboard::Kind;
-use keyboard::Keyboard;
+use keyboard::{Keyboard, Lang};
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
 use page::{Full, Page};
@@ -127,6 +127,8 @@ enum Mode {
     /// may still become a tap
     Tap,
     Scroll,
+    /// came down on the sheet while that moves: takes it when it moves itself
+    Catch,
     /// the sheet hangs on it
     Pull,
     /// the full page hangs on it: a swipe from the left edge
@@ -151,6 +153,8 @@ struct Finger {
 
 /// this far (dp) and a tap is a scroll
 const SLOP: f32 = 9.0;
+/// this far (dp), and a sheet on its way is the finger's
+const CATCH: f32 = 3.0;
 /// a swipe to the right from here (dp from the left edge) goes back
 const EDGE: f32 = 20.0;
 const LONG_PRESS_S: f64 = 0.5;
@@ -248,6 +252,7 @@ macro_rules! cx {
 impl App {
     pub fn new(daemon: Box<dyn Daemon>, theme: Theme) -> App {
         let metrics = Metrics::new(Screen { px: (1080, 2160), top_inset_px: 0 }, &theme);
+        let keyboard = Keyboard::new();
         App {
             daemon,
             theme,
@@ -262,7 +267,7 @@ impl App {
             sheet: None,
             serial: 0,
             topics: vec![],
-            keyboard: Keyboard::new(),
+            keyboard,
             fresh: false,
             secret: false,
             below: None,
@@ -426,8 +431,8 @@ impl App {
     }
 
     fn down(&mut self, p: Vec2, now: f64) {
-        if self.sheet.as_mut().is_some_and(|s| s.grab(p)) {
-            self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Pull, track: [(now, p)].into() });
+        if self.sheet.as_ref().is_some_and(|s| s.flies(p)) {
+            self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Catch, track: [(now, p)].into() });
             return;
         }
         let caught = self.scroll().hold();
@@ -489,6 +494,9 @@ impl App {
                 self.finger_to(Input::Cancel, now);
             }
             f.mode = mode;
+        }
+        if f.mode == Mode::Catch && way.len() > CATCH {
+            f.mode = if self.sheet.is_some() { Mode::Pull } else { Mode::Done };
         }
         match f.mode {
             Mode::Scroll => self.scroll().drag(d),
@@ -776,6 +784,11 @@ impl App {
         if fx.clock {
             self.request(Op::RegionStatus, Ask::Region);
         }
+        if let Some(size) = fx.size {
+            self.keep.set_size(size);
+            self.model.size = size;
+            self.resize();
+        }
         if let Some(r) = fx.sample.and_then(|want| self.daemon.sample(want)) {
             let r = serde_json::to_value(r).map_err(|e| e.to_string());
             self.answer(Ask::Page(serial, "sample"), r, now);
@@ -944,6 +957,7 @@ impl App {
         if std::mem::take(&mut self.dirty) {
             let seen = self.model.seen;
             self.model = self.feed.model();
+            self.model.size = self.keep.size();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;

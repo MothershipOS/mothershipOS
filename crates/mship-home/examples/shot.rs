@@ -2,6 +2,7 @@
 //!
 //! - `shot --scene home-3 --size 1080x2160 [--inset 60] --out x.png`; `--scene all --out folder`: every scene
 //!   It measures the texts' contrast too, and fails when one is hard to read.
+//!   `--text small|large`: any of them at another size of text and buttons
 //! - `shot --record tour --fps 60 --size .. --out folder`: numbered PNGs; `--out -`: raw RGBA for
 //!   `ffmpeg -f rawvideo -pix_fmt rgba -s 1080x2160 -r 60 -i - tour.mp4`
 //!
@@ -150,19 +151,25 @@ fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "sheet" => (
             "3",
             vec![
-                (0.3, Do::Tap(Act::Edit("pixelos".into()))),
-                // a slow finger by its handle: a little, then far
-                (1.3, Do::Swipe(vec2(196.0, 330.0), vec2(0.0, 90.0), 0.5)),
-                (2.4, Do::Swipe(vec2(196.0, 330.0), vec2(0.0, 300.0), 0.7)),
+                (0.4, Do::Tap(Act::Edit("pixelos".into()))),
+                (1.5, Do::Key(Key::Back)),
+                (2.2, Do::Tap(Act::Edit("sailfish".into()))),
+                // slowly down by its handle and let go, then a flick
+                (3.3, Do::Swipe(vec2(196.0, 370.0), vec2(0.0, 110.0), 1.0)),
+                (5.0, Do::Swipe(vec2(196.0, 370.0), vec2(0.0, 130.0), 0.10)),
+                (5.9, Do::Tap(Act::Edit("sailfish".into()))),
+                (6.9, Do::Tap(Act::Page("name"))),
+                (7.8, Do::Type(" two")),
+                (8.8, Do::Key(Key::Enter)),
+                (9.9, Do::Tap(Act::Page("remove"))),
+                (11.2, Do::Key(Key::Back)),
                 // two quick taps
-                (3.8, Do::Tap(Act::Add)),
-                (3.9, Do::Tap(Act::Add)),
-                (5.0, Do::Tap(Act::Page("field"))),
-                (6.2, Do::Key(Key::Back)),
-                (7.0, Do::Key(Key::Back)),
-                (7.1, Do::Tap(Act::Edit("ubuntu".into()))),
+                (12.1, Do::Key(Key::Back)),
+                (12.8, Do::Tap(Act::Add)),
+                (12.95, Do::Tap(Act::Add)),
+                (14.2, Do::Key(Key::Back)),
             ],
-            8.2,
+            15.0,
         ),
         "stop" => ("3", [vec![(0.4, Do::Tap(Act::AskStop("ubuntu".into())))], stop("pixelos", 1.6)].into_iter().flatten().collect(), 7.5),
         "pages" => (
@@ -189,12 +196,13 @@ struct Args {
     record: Option<String>,
     px: (u32, u32),
     inset: u32,
+    text: Size,
     fps: u32,
     out: String,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { scene: None, record: None, px: (1080, 2160), inset: 0, fps: 60, out: "shot.png".into() };
+    let mut a = Args { scene: None, record: None, px: (1080, 2160), inset: 0, text: Size::Normal, fps: 60, out: "shot.png".into() };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let v = it.next().ok_or(format!("{k}: a value is missing"))?;
@@ -207,6 +215,7 @@ fn args() -> Result<Args, String> {
                 a.px = (n(w)?, n(h)?);
             }
             "--inset" => a.inset = n(&v)?,
+            "--text" => a.text = Size::named(&v).ok_or(format!("--text {v}: small, normal or large"))?,
             "--fps" => a.fps = n(&v)?.max(1),
             "--out" => a.out = v,
             _ => return Err(format!("{k}: unknown")),

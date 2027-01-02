@@ -32,10 +32,11 @@ pub struct Sheet {
     /// the page's height
     height: Option<Glide>,
     pub closing: bool,
-    /// a finger has it, and moved it
+    /// a finger has it
     held: bool,
-    moved: bool,
-    /// the page before this one: its picture from the sheet's corner on, and how long it has been fading
+    /// what it showed in the last frame, from its corner on, and which view that was
+    last: (Vec<Item>, u32),
+    /// what was there before: it fades, for so long already
     old: Option<(Vec<Item>, f32)>,
     /// the full page it was opened from and lies under, while that one leaves
     pub below: Option<u64>,
@@ -66,7 +67,7 @@ impl Sheet {
             height: None,
             closing: false,
             held: false,
-            moved: false,
+            last: (vec![], 0),
             old: None,
             below: None,
             aim: Aim::default(),
@@ -76,15 +77,8 @@ impl Sheet {
 
     /// Another page in it: the same sheet stays. The page that was there comes back, for its end.
     pub fn turn(&mut self, page: Box<dyn Page>, of: Of, serial: u64, cx: &Cx) -> Box<dyn Page> {
-        let mut o = Out::default();
-        self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut o, rect(SIDE, HEAD - self.scroll.pos, wide(cx), 0.0));
-        for i in &mut o.items {
-            // the next page may have a line of the same name: it must not flow out of this one
-            if let Item::Text(t) = i {
-                t.id ^= 0x5ee7_0ff5_5ee7_0ff5;
-            }
-        }
-        self.old = self.height.is_some().then_some((o.items, 0.0));
+        // the new page's first frame is another view, whatever its number
+        self.last.1 = u32::MAX;
         (self.of, self.serial, self.scroll, self.aim, self.below) = (of, serial, Scroll::default(), Aim::default(), None);
         if std::mem::take(&mut self.closing)
             && let Some(d) = &mut self.down
@@ -119,14 +113,9 @@ impl Sheet {
     }
 
     // ------------------------------------------------ the finger
-    /// Caught while it moves.
-    pub fn grab(&mut self, p: Vec2) -> bool {
-        let moves = self.down.is_some_and(|d| !d.resting()) && self.at.contains(p);
-        if moves {
-            self.hold();
-            self.moved = false;
-        }
-        moves
+    /// It is on its way under `p`. A touch alone doesn't stop it (it may be the second of two taps), a move takes it.
+    pub fn flies(&self, p: Vec2) -> bool {
+        self.down.is_some_and(|d| !d.resting()) && self.at.contains(p)
     }
 
     fn hold(&mut self) {
@@ -142,7 +131,6 @@ impl Sheet {
     /// It follows the finger, never higher than it stands.
     pub fn pull(&mut self, by: f32) {
         self.hold();
-        self.moved |= by != 0.0;
         if let Some(d) = &mut self.down {
             *d = Glide::at((d.value + by / self.at.h.max(1.0)).clamp(0.0, 1.0));
         }
@@ -152,11 +140,10 @@ impl Sheet {
     pub fn leave(&mut self, speed: f32, (up, down): (f32, f32)) -> bool {
         self.held = false;
         let Some(d) = &mut self.down else { return self.closing };
-        // only caught, not moved: on its way again
-        let goes = if self.moved { speed > FLICK || (d.value > 1.0 / 3.0 && speed > -FLICK) } else { self.closing };
+        let goes = speed > FLICK || (d.value > 1.0 / 3.0 && speed > -FLICK);
         let (to, time) = if goes { (1.0, down) } else { (0.0, up) };
-        if self.moved { d.toss(to, time, speed / self.at.h.max(1.0)) } else { d.go(to, time) }
-        (self.closing, self.moved) = (goes, false);
+        d.toss(to, time, speed / self.at.h.max(1.0));
+        self.closing = goes;
         goes
     }
 
@@ -168,10 +155,21 @@ impl Sheet {
             out.due(Next::Now);
         }
         let wide = wide(cx);
-        let height = self.height.get_or_insert_with(|| {
-            // drawn once for nobody, to know how high it is
-            Glide::at(self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut Out::default(), rect(SIDE, 0.0, wide, 0.0)))
-        });
+        let view = self.page.view();
+        if self.height.is_none() || self.last.1 != view {
+            // drawn once for nobody, to know how high it is: its height and the keyboard below it move from the same frame on
+            let h = self.page.draw(&Cx { dt: 0.0, ..*cx }, &mut Out::default(), rect(SIDE, 0.0, wide, 0.0));
+            match &mut self.height {
+                None => self.height = Some(Glide::at(h)),
+                Some(g) => {
+                    g.go(h, t.motion.sheet_up);
+                    self.old = Some((std::mem::take(&mut self.last.0), 0.0));
+                    self.scroll = Scroll::default();
+                }
+            }
+            self.last.1 = view;
+        }
+        let height = self.height.get_or_insert(Glide::at(0.0));
         let tall = height.step(cx, out);
         let full = layout::sheet(m, tall + HEAD + TAIL);
         let end = height.target() + HEAD + TAIL;
@@ -197,10 +195,12 @@ impl Sheet {
         let radius = t.layout.sheet_radius;
         out.glass(Rect { h: r.h + 2.0 * radius, ..r }, radius, CLEAR, t.glass.sheet, None);
 
+        // one goes before the other comes: two texts over each other are none
         let k = self.old.as_ref().map_or(1.0, |(_, s)| (s / FADE_S).min(1.0));
+        let (goes, comes) = ((1.0 - k / 0.6).max(0.0), ((k - 0.4) / 0.6).clamp(0.0, 1.0));
         let layer = |opacity: f32| Layer { clip: Some(Rect { y: r.y + 2.0, h: (r.h - 2.0).max(0.0), ..r }), feather: 20.0, opacity, ..Layer::default() };
         if let Some((items, s)) = &mut self.old {
-            out.push(layer(1.0 - k));
+            out.push(layer(goes));
             out.push(Layer { offset: vec2(r.x, r.y), ..Layer::default() });
             out.items.extend(items.iter().cloned());
             out.pop();
@@ -209,8 +209,8 @@ impl Sheet {
             out.due(Next::Now);
         }
         self.old.take_if(|(_, s)| *s > FADE_S);
-        out.push(layer(k));
-        let hits = out.hits.len();
+        out.push(layer(comes));
+        let (hits, items) = (out.hits.len(), out.items.len());
         let h = self.page.draw(cx, out, rect(r.x + SIDE, r.y + HEAD - self.scroll.pos, wide, 0.0));
         if up {
             self.aim.look(cx, out, &mut self.scroll, (r.y + HEAD, r.bottom() - TAIL));
@@ -218,6 +218,18 @@ impl Sheet {
             out.hits.truncate(hits);
         }
         out.focus = None;
+        // a line of the same name elsewhere (below, in the view before) must not flow into this one
+        let own = (self.serial << 32 | view as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for i in &mut out.items[items..] {
+            if let Item::Text(t) = i {
+                t.id ^= own;
+            }
+        }
+        // kept as it lies in the sheet
+        self.last.0.clear();
+        self.last.0.push(Item::Push(Layer { offset: vec2(-r.x, -r.y), ..Layer::default() }));
+        self.last.0.extend_from_slice(&out.items[items..]);
+        self.last.0.push(Item::Pop);
         out.pop();
         if let Some(s) = &mut self.height
             && (s.target() - h).abs() > 0.01
