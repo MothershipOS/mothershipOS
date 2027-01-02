@@ -32,6 +32,9 @@ const PLATFORM_GBM: khronos_egl::Enum = 0x31D7;
 const FORMAT: DrmFourcc = DrmFourcc::Argb8888;
 /// a picture the display controller refused: tried again after (s)
 const RETRY: f64 = 0.05;
+/// after this many flips in a row that never came, one try in this time (s)
+const LOSSES: u32 = 3;
+const LOSSES_RETRY: f64 = 1.0;
 
 /// What is drawn with and into.
 struct Glass {
@@ -134,6 +137,9 @@ struct Loan {
     stale: Vec<framebuffer::Handle>,
     /// the pictures on the panel and before it
     places: Places<Picture>,
+    /// which lease since the start, and whether its last commit set the mode
+    number: u32,
+    modeset: bool,
     moves: Moves,
     /// its first picture since it is ours or lit is to be told
     first: bool,
@@ -153,6 +159,9 @@ struct Panel {
     /// mship-screen knows whether something lies over the home screen
     inside: Option<bool>,
     losses: Losses,
+    /// since the start: leases, and flips that never came
+    leases: u32,
+    unsaid: u32,
 }
 
 pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
@@ -163,7 +172,7 @@ pub fn run(daemon: Box<dyn Daemon>, o: &Options) -> Result<(), String> {
     // until the lease says it; what comes from the daemon is taken from the start
     stage.resize(mship_core::device::panel().map_or((1080, 2160), |p| (p.width, p.height)));
     let idle = o.timeout.then(|| Idle::new(idle::setting));
-    let mut p = Panel { stage, screen, loan: None, on: false, glass: None, hands: None, idle, wait: None, inside: None, losses: Losses::default() };
+    let mut p = Panel { stage, screen, loan: None, on: false, glass: None, hands: None, idle, wait: None, inside: None, losses: Losses::default(), leases: 0, unsaid: 0 };
     let r = p.rounds();
     // what was drawn with the context goes first
     p.loan = None;
@@ -262,7 +271,8 @@ impl Panel {
             self.glass = None;
         }
         self.stage.resize(kms.size());
-        self.loan = Some(Loan { kms, fbs: HashMap::new(), stale: vec![], places: Places::default(), moves: Moves::default(), first: true });
+        self.leases += 1;
+        self.loan = Some(Loan { number: self.leases, modeset: false, kms, fbs: HashMap::new(), stale: vec![], places: Places::default(), moves: Moves::default(), first: true });
         if self.glass.is_none() {
             self.anew()?;
         }
@@ -362,8 +372,9 @@ impl Panel {
         }
         let Some(l) = &mut self.loan else { return };
         let Some(p) = l.places.due() else { return };
+        l.modeset = l.kms.sets_mode();
         match l.kms.commit(p.fb, p.bo.width(), p.bo.height()) {
-            Commit::Ok => l.places.sent(p),
+            Commit::Ok => l.places.sent(p, self.stage.now()),
             // switched off or taken just now: mship-screen said so before it did it, and that is read first
             Commit::Failed(e) => {
                 log::debug!("a picture was refused: {e}");
@@ -407,7 +418,8 @@ impl Panel {
         let (now, at) = (self.stage.now(), Instant::now());
         let screen = self.screen.due().map(|t| now + t.saturating_duration_since(at).as_secs_f64());
         let lit = self.hands.as_ref().map(|h| h.keys.due());
-        let more = [screen, self.wait, lit.flatten(), self.idle.as_ref().filter(|_| self.on).and_then(Idle::due)].into_iter().flatten().reduce(f64::min);
+        let flip = self.loan.as_ref().filter(|_| self.on).and_then(|l| l.places.overdue());
+        let more = [screen, self.wait, flip, lit.flatten(), self.idle.as_ref().filter(|_| self.on).and_then(Idle::due)].into_iter().flatten().reduce(f64::min);
         let can = self.can();
         if let Some(l) = self.loan.as_mut().filter(|l| l.places.idle()) {
             let refresh = l.refresh();
@@ -426,12 +438,12 @@ impl Panel {
             let ready = self.stage.sleep(can, more, &fds)?;
             (kms.is_some() && ready[flip], ready[hands..].contains(&true))
         };
-        if flip
-            && let Some(l) = &mut self.loan
-            && let Some(at) = l.kms.flipped().last()
+        let told = self.loan.as_ref().filter(|_| flip).and_then(|l| l.kms.flipped().last().copied());
+        if let Some(l) = &mut self.loan
+            && let Some(at) = told
         {
             // when it was, not when we came to read it
-            let (now, late) = (self.stage.now(), monotonic().saturating_sub(*at).as_secs_f64());
+            let (now, late) = (self.stage.now(), monotonic().saturating_sub(at).as_secs_f64());
             let at = if late < 1.0 { now - late } else { now };
             l.kms.flip_pending = false;
             let refresh = l.refresh();
@@ -444,6 +456,31 @@ impl Panel {
             if std::mem::take(&mut l.first) {
                 self.screen.shown();
             }
+        } else if self.on
+            && let Some(l) = &mut self.loan
+            && let Some(lost) = l.places.lost(self.stage.now(), |p| ready(&p.bo))
+        {
+            self.unsaid += 1;
+            let many = lost.row >= LOSSES;
+            if !many || lost.row == LOSSES || lost.row.is_multiple_of(100) {
+                let yes = |b, what| if b { what } else { "" };
+                log::error!(
+                    "no flip for {:.2} s after a commit: the picture is drawn anew. The panel is lit, lease {}{}{}{}; {} in a row, {} since the start",
+                    lost.long,
+                    l.number,
+                    yes(lost.first, ", the first picture since then"),
+                    yes(l.modeset, ", with the mode"),
+                    yes(lost.early, ", drawn ahead"),
+                    lost.row,
+                    self.unsaid
+                );
+            }
+            if many {
+                self.wait = Some(self.stage.now() + LOSSES_RETRY);
+            }
+            l.kms.flip_pending = false;
+            self.stage.app.owe();
+            self.stage.pace.spoil();
         }
         if touched && let Some(h) = &mut self.hands {
             let now = self.stage.now();

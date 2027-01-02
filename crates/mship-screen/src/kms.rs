@@ -201,6 +201,11 @@ impl Kms {
         Ok(Kms { card, conn, crtc, plane, mode, mode_blob, props, dumb: vec![], next: 0, flip_pending: false, modeset_done: false, fails: 0 })
     }
 
+    /// The next commit sets the mode too.
+    pub fn sets_mode(&self) -> bool {
+        !self.modeset_done
+    }
+
     pub fn size(&self) -> (u32, u32) {
         let (w, h) = self.mode.size();
         (w as u32, h as u32)
