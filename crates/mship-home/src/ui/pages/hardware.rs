@@ -396,11 +396,15 @@ pub struct VmHardware {
     mover: Mover,
     /// the switch's way: as long as its groups move
     phone: Option<bool>,
+    /// the tile that was touched last, and when
+    touched: Option<(String, f64)>,
     moves: Moves,
     /// what is known of this VM on this phone
     tested: String,
 }
 
+/// how long after one tile the others take a quick tap, s
+const QUICK_S: f64 = 2.0;
 /// between tiles
 const APART: f32 = 10.0;
 const TILE: f32 = 64.0;
@@ -414,7 +418,7 @@ impl VmHardware {
             Some((a, b)) => format!("{a}: {}", b.split(", ").map(name).collect::<Vec<_>>().join(", ")),
             None => label,
         };
-        VmHardware { id: id.into(), mover: Mover::default(), phone: None, moves: Moves::default(), tested }
+        VmHardware { id: id.into(), mover: Mover::default(), phone: None, touched: None, moves: Moves::default(), tested }
     }
 
     /// Why this VM can't have it, as far as its vm.json is known.
@@ -494,6 +498,7 @@ impl VmHardware {
             out.lines("phone", "sub", &down(sub, below), calm(t.text.dim));
             switch(cx, out, vec2(at.right() - SWITCH.x, at.y + 38.0 - SWITCH.y / 2.0), k, dead);
             if !dead {
+                out.sure(&PHONE);
                 out.hit(rect(at.x - PAD, at.y - 4.0, at.w + 2.0 * PAD, 84.0), false, PHONE);
             }
             76.0
@@ -505,6 +510,10 @@ impl VmHardware {
         let act = tile_act(&g.name);
         let lit = self.moves.to(cx, out, &g.name, l.lit);
         if !l.dead {
+            // who goes from tile to tile may be quick; any other fast tap was for what was here before
+            if !self.touched.as_ref().is_some_and(|(of, t)| *of != g.name && cx.now - t < QUICK_S) {
+                out.sure(&act);
+            }
             out.hit(r, false, act.clone());
         }
         if !out.sees(r) {
@@ -628,7 +637,10 @@ impl Page for VmHardware {
                         tone: Tone::Main,
                         act: Act::Of("back", g.clone()),
                     }),
-                    _ => self.mover.send(g, if mine { "host" } else { &self.id }, fx),
+                    _ => {
+                        self.touched = Some((g.clone(), cx.now));
+                        self.mover.send(g, if mine { "host" } else { &self.id }, fx);
+                    }
                 }
             }
             Act::Of("take", g) => self.mover.send(g, &self.id, fx),
@@ -770,6 +782,78 @@ mod tests {
         r.tap(Act::Page("yes"));
         r.pass(8.0);
         assert!(moved(&r).len() > before && of(&r, "pixelos").is_empty(), "{:?}", of(&r, "pixelos"));
+    }
+
+    /// Three taps at one place, `gap` s from one to the next.
+    fn three(r: &mut Run, p: Vec2, gap: f64) {
+        for _ in 0..3 {
+            r.app.input(crate::input::Input::Down(p), r.now);
+            r.pass(0.03);
+            r.app.input(crate::input::Input::Up(p), r.now);
+            r.pass(gap - 0.03);
+        }
+        r.pass(1.5);
+    }
+
+    const GAPS: [f64; 5] = [0.05, 0.1, 0.2, 0.3, 0.5];
+
+    #[test]
+    fn taps_that_open_the_page_move_nothing_on_it() {
+        for a in [tile_act("internet"), PHONE] {
+            for gap in GAPS {
+                let mut r = vm("3", "sailfish");
+                // as it lies when the page opens
+                let Some(p) = r.find(&a).map(|h| h.rect.center()) else { panic!("{a:?}") };
+                r.key(crate::input::Key::Back);
+                r.pass(1.5);
+                r.act(Act::Go(Place::VmHardware("sailfish".into())));
+                r.frame();
+                three(&mut r, p, gap);
+                assert!(moved(&r).is_empty(), "{a:?}, every {gap} s: {:?}", moved(&r));
+                assert!(!r.sheet(), "{a:?}, every {gap} s: {:?}", r.texts());
+            }
+        }
+    }
+
+    #[test]
+    fn three_taps_on_a_tile_are_one_and_another_tile_may_be_touched_right_behind_it() {
+        for gap in GAPS {
+            let mut r = vm("3", "sailfish");
+            let p = r.at(&tile_act("internet")).center();
+            r.pass(1.0);
+            three(&mut r, p, gap);
+            assert_eq!(moved(&r), [("internet".to_string(), "sailfish".to_string())], "every {gap} s");
+        }
+        let mut r = vm("3", "sailfish");
+        let a = r.at(&tile_act("usb")).center();
+        r.pass(1.0);
+        let b = r.find(&tile_act("internet")).unwrap().rect.center();
+        for p in [a, b] {
+            r.app.input(crate::input::Input::Down(p), r.now);
+            r.pass(0.03);
+            r.app.input(crate::input::Input::Up(p), r.now);
+            r.pass(0.15);
+        }
+        r.pass(1.0);
+        assert_eq!(moved(&r).len(), 2);
+    }
+
+    #[test]
+    fn taps_on_what_asks_first_take_nothing() {
+        for gap in GAPS {
+            let mut r = overview("3");
+            let p = r.at(&EVERYTHING).center();
+            r.pass(1.0);
+            three(&mut r, p, gap);
+            assert!(moved(&r).is_empty(), "everything, every {gap} s");
+            for a in [PHONE, tile_act("speaker")] {
+                let mut r = vm("3", "sailfish");
+                let p = r.at(&a).center();
+                r.pass(1.0);
+                three(&mut r, p, gap);
+                assert!(moved(&r).is_empty(), "{a:?}, every {gap} s");
+            }
+        }
     }
 
     #[test]

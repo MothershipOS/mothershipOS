@@ -16,7 +16,7 @@ use crate::icons;
 use crate::input::{Input, Key};
 use crate::sample::{Reading, Want};
 use crate::ui::{Kind, Wish};
-use crate::ui::cards::{GAP, Moves, PAD, RADIUS, Row, Tail, busy, calm, card, card_glass, entry, hair, heading, para, rows};
+use crate::ui::cards::{GAP, Moves, PAD, Question, RADIUS, Row, Tail, busy, calm, card, card_glass, entry, hair, heading, para, rows};
 use crate::ui::field::Field;
 use crate::ui::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, scaled};
 use crate::ui::layout::{Line, lines};
@@ -30,6 +30,7 @@ const SEARCH: Act = Act::Page("search");
 const CLEAR_SEARCH: Act = Act::Page("clear");
 const RELOAD: Act = Act::Page("reload");
 const ADDRESS: Act = Act::Page("address");
+const STOP: Act = Act::Page("stop");
 
 fn install(id: &str) -> Act {
     Act::Of("install", id.into())
@@ -357,6 +358,7 @@ fn work(cx: &Cx, out: &mut Out, moves: &mut Moves, at: Rect, s: &Show, act: Opti
     let ink = if failed { calm(s.color) } else { Ink { glow: 0.2, ..cx.ink(t.text.bright) } };
     out.lines("store-words", &v.id, &down(sub, below), ink);
     if let Some(word) = s.verb {
+        out.sure(&install(&v.id));
         button(cx, out, rect(at.right() - PAD - b + 10.0, mid - 20.0, b - 10.0, 40.0), "", word, Tone::Main, install(&v.id));
     } else if waits {
         busy(cx, out, vec2(at.right() - PAD - 14.0, mid));
@@ -390,7 +392,10 @@ fn item(cx: &Cx, out: &mut Out, at: Rect, s: &Show) -> f32 {
     out.lines("store-name", &v.id, &down(name, y), cx.ink(t.text.bright));
     out.lines("store-words", &v.id, &down(sub, below), calm(s.color));
     match s.verb {
-        Some(word) => button(cx, out, rect(at.right() - b + 10.0, mid - 20.0, b - 10.0, 40.0), "", word, Tone::Main, install(&v.id)),
+        Some(word) => {
+            out.sure(&install(&v.id));
+            button(cx, out, rect(at.right() - b + 10.0, mid - 20.0, b - 10.0, 40.0), "", word, Tone::Main, install(&v.id));
+        }
         None if s.w.at_work() => busy(cx, out, vec2(at.right() - 12.0, mid)),
         None => out.symbol("go", rect(at.right() - 16.0, mid - 8.0, 16.0, 16.0), t.text.dim, 0.9),
     }
@@ -727,11 +732,12 @@ impl Page for StoreVm {
         // what gets it on first, then the way to the VM itself
         let mut all: Vec<(&str, &str, Tone, Act)> = vec![];
         if let Some(word) = verb {
+            out.sure(&install(&v.id));
             all.push((if word == "Retry" { "refresh" } else { "download" }, word, Tone::Main, install(&v.id)));
         }
         if let Some(m) = here {
             if runs && matches!(w, What::Update(_) | What::Failed(_)) {
-                all.push(("stop", "Stop it", Tone::Danger, Act::Stop(m.id.clone())));
+                all.push(("stop", "Stop it", Tone::Danger, STOP));
             }
             all.push(("show", "Open", if all.is_empty() { Tone::Main } else { Tone::Plain }, Act::Edit(m.id.clone())));
         }
@@ -758,6 +764,18 @@ impl Page for StoreVm {
             a if *a == RELOAD => self.desk.load(fx),
             a if *a == ADDRESS => fx.sheet(Address::new(cx.model.store.as_ref().map_or("", |s| &s.url))),
             Act::Of("install", id) => self.desk.install(id, fx),
+            a if *a == STOP => {
+                let name = self.title(cx);
+                fx.sheet(Question {
+                    symbol: "stop",
+                    title: format!("Stop {name}?"),
+                    text: "Everything that is open in it is closed. Then it can be updated.".into(),
+                    verb: "Stop",
+                    tone: Tone::Danger,
+                    act: Act::Page("stop-yes"),
+                });
+            }
+            Act::Page("stop-yes") => fx.acts.push(Act::Stop(self.id.clone())),
             _ => {}
         }
     }
@@ -1013,6 +1031,74 @@ mod tests {
         assert_eq!(about("pixelos is running: stop it first", "pixelos", "PixelOS"), "PixelOS is running: stop it first.");
     }
 
+    /// Three taps at one place, `gap` s from one to the next.
+    fn three(r: &mut Run, p: Vec2, gap: f64) {
+        for _ in 0..3 {
+            r.app.input(Input::Down(p), r.now);
+            r.pass(0.03);
+            r.app.input(Input::Up(p), r.now);
+            r.pass(gap - 0.03);
+        }
+        r.pass(1.5);
+    }
+
+    const GAPS: [f64; 5] = [0.05, 0.1, 0.2, 0.3, 0.5];
+
+    #[test]
+    fn taps_that_open_a_page_install_nothing_on_it() {
+        for place in [Place::Store, Place::StoreVm("debian".into())] {
+            for gap in GAPS {
+                let mut r = Run::new("3");
+                r.go(place.clone());
+                let p = r.at(&install("debian")).center();
+                r.key(Key::Back);
+                r.pass(1.5);
+                // the button lies where the finger opened the page
+                r.act(Act::Go(place.clone()));
+                r.frame();
+                three(&mut r, p, gap);
+                assert!(installs(&r).is_empty(), "{place:?}, every {gap} s");
+                r.tap(install("debian"));
+                assert_eq!(installs(&r), ["debian"], "a tap that is meant counts: {place:?}, {gap} s, {:?}", r.place());
+            }
+        }
+    }
+
+    #[test]
+    fn three_taps_on_install_update_or_retry_are_one() {
+        for gap in GAPS {
+            for (scene, id, wait) in [("3", "debian", 0.0), ("states", "sailfish", 0.0), ("3", "alpine", 8.0)] {
+                let mut r = open(scene);
+                if wait > 0.0 {
+                    r.tap(install(id));
+                    r.pass(wait);
+                    assert!(r.says("Retry"), "{:?}", r.texts());
+                }
+                let before = installs(&r).len();
+                let p = r.at(&install(id)).center();
+                r.pass(1.0);
+                three(&mut r, p, gap);
+                assert_eq!(installs(&r).len(), before + 1, "{id}, every {gap} s");
+            }
+        }
+    }
+
+    #[test]
+    fn taps_on_stop_it_only_open_its_question() {
+        for gap in GAPS {
+            let mut r = vm("states", "pixelos");
+            let mut st = r.app.model.store.clone().unwrap();
+            st.updates.push("pixelos".into());
+            r.app.feed.store(st);
+            r.app.dirty = true;
+            r.pass(1.0);
+            let p = r.at(&STOP).center();
+            r.pass(1.0);
+            three(&mut r, p, gap);
+            assert!(!r.sent().iter().any(|o| matches!(o, Op::VmStop { .. })), "every {gap} s");
+        }
+    }
+
     #[test]
     fn two_installs_are_asked_one_after_the_other() {
         let mut r = open("slow");
@@ -1037,7 +1123,10 @@ mod tests {
         r.pass(0.5);
         assert!(r.says("stop it first") && !r.has(install("pixelos")), "{:?}", r.texts());
         targets(&r, "a VM with an update that runs");
-        r.tap(Act::Stop("pixelos".into()));
+        r.tap(STOP);
+        r.pass(1.0);
+        assert!(r.sheet() && !r.sent().contains(&Op::VmStop { vm: "pixelos".into() }), "a question first");
+        r.tap(Act::Page("yes"));
         assert!(r.sent().contains(&Op::VmStop { vm: "pixelos".into() }));
         r.pass(4.0);
         assert!(r.has(Act::Edit("pixelos".into())));
