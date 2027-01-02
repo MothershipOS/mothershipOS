@@ -203,7 +203,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] "The rest", folded with counts: `Can't tell (N)` `only trying it shows`, `Not on this phone (N)` `nothing to repair`, `In order (N)` | `state` unknown / not_here / ok | selfcheck.rs:191 | empty ones left out; new: ui/pages/check.rs
 - [x] Opened: each item's title, with its area (and for the first two, what was found) | `area title`, `detail` | selfcheck.rs:86 | new: ui/pages/check.rs
 - [ ] "Needs attention" on a VM's page: a row per problem, tap opens Self check | `check.run`: blocking items of area `run` with no `vms`, plus missing items naming the VM | selfcheck.rs:210 | hidden when none or on error; asked once per page; `check::Notice` is there (ui/pages/check.rs), the page doesn't draw it yet
-- [ ] "Needs attention" in the store, likewise | blocking items of area `install` | selfcheck.rs:219 | `check::Notice` is there (ui/pages/check.rs), the page doesn't draw it yet
+- [x] "Needs attention" in the store, likewise | blocking items of area `install` | selfcheck.rs:219 | new: ui/pages/store.rs `attention`, check::Notice; grows in above the list, not while searching
 
 ## About
 
@@ -312,7 +312,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 - [x] Toasts, 4 s | - | main.rs:100 | new: ui/toast.rs: 4 s and a little more for a long one
 - [x] A refused request is a toast with mothershipd's sentence | `{ok:false,error}` | main.rs:104,117 | many polls swallow errors instead (noted per line); new: ui/mod.rs; pages also say it where it was touched
 - [x] `mothershipd is not running` / `mothershipd restarted` / `unexpected answer: …` | - | broker.rs:91,192,207 | requests have no timeout; new: broker.rs; an answer that can't be read is only logged
-- [ ] "Needs attention" on the store and a VM's page | `check.run` | selfcheck.rs:210 |
+- [ ] "Needs attention" on the store and a VM's page | `check.run` | selfcheck.rs:210 | the store: new: ui/pages/store.rs `attention`
 - [x] Anything mothershipd changes shows at once on the open page | `subscribe topics=["power","vms","handover","host","handles","keys"]`, `cpu` while its page is open | main.rs:578; broker.rs:62 | new: broker.rs, ui/mod.rs; `cpu` while a page that wants it is open
 
 ## Behaviour everywhere: reconnecting and resting

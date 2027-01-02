@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use mship_core::api::{Op, StoreJob, StoreList, StoreStatus, StoreVm as Entry};
 use mship_core::vmdata::size_text;
 use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
-use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Material, Next, Picture, Shape};
+use mship_liquid::scene::{Face, Fill, Glass, Ink, Item, Layer, Material, Next, Picture, Shape};
 use serde_json::Value;
 
 use crate::icons;
@@ -18,7 +18,7 @@ use crate::sample::{Reading, Want};
 use crate::ui::{Kind, Wish};
 use crate::ui::cards::{GAP, Moves, PAD, Question, RADIUS, Row, Tail, busy, calm, card, card_glass, entry, hair, heading, para, rows};
 use crate::ui::field::Field;
-use crate::ui::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, scaled};
+use crate::ui::kit::{Act, CLEAR, Cx, Fx, Out, Tone, button, round_button, scaled, smooth};
 use crate::ui::layout::{Line, lines};
 use crate::ui::page::Page;
 use crate::ui::pages::check::Notice;
@@ -450,6 +450,8 @@ enum Part {
     Has,
 }
 
+/// how long the self check's notice grows, s
+const GROWS_S: f64 = 0.4;
 /// letters in the search
 const LONG: usize = 60;
 
@@ -460,12 +462,14 @@ pub struct Store {
     parts: BTreeMap<String, Part>,
     /// what of the phone stands in the way of an install
     check: Notice,
+    /// when that came
+    told: f64,
     moves: Moves,
 }
 
 impl Store {
     pub fn new(search: &str) -> Store {
-        Store { search: Field::new(search, LONG), typing: false, desk: Desk::default(), parts: BTreeMap::new(), check: Notice::of_install(), moves: Moves::default() }
+        Store { search: Field::new(search, LONG), typing: false, desk: Desk::default(), parts: BTreeMap::new(), check: Notice::of_install(), told: 0.0, moves: Moves::default() }
     }
 
     fn stop_typing(&mut self, fx: &mut Fx) {
@@ -541,6 +545,22 @@ impl Store {
         y - at.y
     }
 
+    /// What the self check says comes a moment after the list: it grows in above it, no leap under the finger.
+    fn attention(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        let k = smooth(((cx.now - self.told) / GROWS_S).clamp(0.0, 1.0) as f32);
+        if k >= 1.0 {
+            return self.check.draw(cx, out, at);
+        }
+        let h = self.check.draw(cx, &mut Out::default(), at) * k;
+        if h > 0.0 {
+            out.due(Next::Now);
+            out.push(Layer { clip: Some(rect(0.0, at.y, cx.m.size.x, h)), feather: 12.0, opacity: k, ..Layer::default() });
+            self.check.draw(cx, out, at);
+            out.pop();
+        }
+        h
+    }
+
     fn foot(&self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         let st = cx.model.store.as_ref();
         let url = st.map(|s| s.url.as_str()).or(cx.model.shop.as_ref().map(|s| s.url.as_str()));
@@ -574,7 +594,7 @@ impl Page for Store {
         y += self.search(cx, out, at);
         y += trouble(cx, out, Rect { y, ..at }, &self.desk);
         if self.search.text().trim().is_empty() {
-            y += self.check.draw(cx, out, Rect { y, ..at });
+            y += self.attention(cx, out, Rect { y, ..at });
         }
         // without a list there may still be something at work
         let none = StoreList { error: Some(String::new()), ..StoreList::default() };
@@ -622,7 +642,9 @@ impl Page for Store {
     }
 
     fn answer(&mut self, cx: &Cx, name: &'static str, r: Result<Value, String>, fx: &mut Fx) {
-        if !self.check.answer(name, &r) && self.desk.answer(cx, name, r, fx) {
+        if self.check.answer(name, &r) {
+            self.told = cx.now;
+        } else if self.desk.answer(cx, name, r, fx) {
             self.parts.clear();
         }
     }
@@ -1144,6 +1166,35 @@ mod tests {
         assert!(r.sent().contains(&Op::VmStop { vm: "pixelos".into() }));
         r.pass(4.0);
         assert!(r.has(Act::Edit("pixelos".into())));
+    }
+
+    #[test]
+    fn what_blocks_an_install_grows_in_above_the_list_and_leads_to_the_self_check() {
+        let mut r = Run::new("3");
+        r.act(Act::Go(Place::Store));
+        let (mut last, mut way) = (None::<f32>, 0.0);
+        for _ in 0..300 {
+            r.now += 1.0 / 60.0;
+            r.frame();
+            let y = r.find(&SEARCH).map(|h| h.rect.y).and_then(|top| Some(r.find(&install("debian"))?.rect.y - top));
+            if let (Some(y), Some(l)) = (y, last) {
+                assert!((y - l).abs() < 16.0, "a leap from {l} to {y}");
+                way += y - l;
+            }
+            last = y.or(last);
+        }
+        assert!(r.says("Needs attention") && r.says("can't be") && way > 40.0, "{way} {:?}", r.texts());
+        assert!(!r.says("Running VMs") && !r.says("can't start"), "only what concerns installs");
+        r.tap(SEARCH);
+        r.write("deb");
+        r.pass(0.5);
+        assert!(!r.says("Needs attention"), "not in the way of what was searched for");
+        r.tap(CLEAR_SEARCH);
+        r.key(Key::Back);
+        r.pass(0.5);
+        r.tap(Act::Go(Place::Check));
+        r.pass(1.0);
+        assert_eq!(r.place(), Some(Place::Check));
     }
 
     #[test]
