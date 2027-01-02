@@ -1,7 +1,20 @@
 //! A mothershipd that only pretends: for the PC, pictures and tests. It speaks the same types as JSON, and it is exact:
 //! only the time given to [`Daemon::poll`] counts (no clock, no threads, no chance), so a run can be repeated.
+//!
+//! Here: the VMs and the time. What the other pages ask about is in `sim/`.
+//!
+//! Scenes ([`Sim::new`]) are so many VMs (`0`, `1`, `3`, `8`), `long` names, `states` (every state at once), and hard cases:
+//!
+//! - `down`: mothershipd isn't running
+//! - `offline`: no Wi-Fi network in the air, the store can't be reached
+//! - `bare`: a phone whose device.json says it has no modem, NFC, Bluetooth, battery, ... ([`hardware`])
+//! - `slow`: every request waits 3 s before anything happens
+//! - `errors`: every change is refused
+//! - `many`: 60 networks, 30 Bluetooth devices, 40 VMs in the store
 
-use std::collections::BTreeMap;
+mod wifi;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::BorrowedFd;
 
 use mship_core::api::*;
@@ -14,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::daemon::{Daemon, Incoming, Ticket};
 
+const SLOW_S: f64 = 3.0;
 const START_S: f64 = 4.0;
 const STOP_S: f64 = 3.0;
 /// how long a VM "has the display" before the simulation takes it back, so that a PC window isn't stuck
@@ -62,6 +76,9 @@ enum Do {
     Repaired(String, Ticket),
     Removed(String, Ticket),
     Installed(String),
+    /// a request that had to wait (scene `slow`)
+    Handle(Ticket, Op),
+    Wifi(wifi::Later),
 }
 
 #[derive(Debug, Clone)]
@@ -122,7 +139,11 @@ struct Install {
 }
 
 pub struct Sim {
-    offline: bool,
+    down: bool,
+    slow: bool,
+    /// topic `cpu` is read only for who asks
+    subscribed: BTreeSet<Topic>,
+    wifi: wifi::Wifi,
     now: f64,
     connected: bool,
     seen: bool,
@@ -147,13 +168,13 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// `scene`: "0", "1", "3" (also anything unknown), "8", "long", "states", "offline".
+    /// `scene`: see the module; anything unknown is "3".
     pub fn new(scene: &str) -> Sim {
         let pixel = || Vm::new("pixelos", "PixelOS");
         let ubuntu = || Vm::new("ubuntu", "Ubuntu");
         let sailfish = || Vm::new("sailfish", "Sailfish OS");
         let vms = match scene {
-            "0" | "offline" => vec![],
+            "0" | "down" => vec![],
             "1" => vec![pixel().running()],
             "8" => vec![
                 pixel().running(),
@@ -189,7 +210,10 @@ impl Sim {
             _ => vec![pixel().running(), ubuntu().asleep(), sailfish()],
         };
         Sim {
-            offline: scene == "offline",
+            down: scene == "down",
+            slow: scene == "slow",
+            subscribed: BTreeSet::new(),
+            wifi: wifi::Wifi::new(scene == "offline", scene == "many"),
             now: 0.0,
             connected: false,
             seen: true,
@@ -298,6 +322,8 @@ impl Sim {
                 }
             }
             Do::Script(Script::Charger(on)) => (self.battery, self.battery_since, self.charging) = (self.percent(t), t, on),
+            Do::Handle(ticket, op) => self.handle(ticket, op),
+            Do::Wifi(what) => self.wifi_later(what),
         }
     }
 
@@ -310,10 +336,16 @@ impl Sim {
         let r: Result<Value, String> = match op {
             Op::Hello => to(Hello { daemon: "mothershipd".into(), release: "sim".into(), topics: TOPICS.to_vec() }),
             Op::Subscribe { topics } => {
-                topics.iter().for_each(|t| drop(self.sent.remove(t)));
-                to(topics)
+                for t in topics {
+                    self.sent.remove(&t);
+                    self.subscribed.insert(t);
+                }
+                to(&self.subscribed)
             }
-            Op::Unsubscribe { topics } => to(topics),
+            Op::Unsubscribe { topics } => {
+                self.subscribed.retain(|t| !topics.contains(t));
+                to(&self.subscribed)
+            }
             Op::PowerGet => Ok(self.topic(Topic::Power)),
             Op::VmList => Ok(self.topic(Topic::Vms)),
             Op::HandlesList => Ok(self.topic(Topic::Handles)),
@@ -402,7 +434,16 @@ impl Sim {
                 done()
             }
             Op::BatteryStatus => to(self.host().battery),
-            Op::WifiStatus => to(self.host().wifi),
+            op @ (Op::WifiStatus
+            | Op::WifiScan
+            | Op::WifiConnect { .. }
+            | Op::WifiDisconnect
+            | Op::WifiForget { .. }
+            | Op::WifiRadio { .. }
+            | Op::OwnerSet { .. }) => match self.wifi_op(t, op) {
+                Some(r) => r,
+                None => return,
+            },
             Op::BrightnessSet { percent } => {
                 self.brightness = percent.min(100);
                 done()
@@ -457,18 +498,8 @@ impl Sim {
 
     fn host(&self) -> HostStatus {
         HostStatus {
-            wifi: WifiStatus {
-                radio: true,
-                owner: "host".into(),
-                owner_name: "mothershipOS".into(),
-                present: true,
-                state: "connected".into(),
-                ssid: Some("Home".into()),
-                ip: Some("192.0.2.23".into()),
-                signal: Some(-55),
-                freq: Some(5180.0),
-                saved: vec!["Home".into()],
-            },
+            wifi: self.wifi_status(),
+            owners: BTreeMap::from([("wifi".to_string(), self.wifi.owner.clone())]),
             brightness: self.brightness,
             battery: BatteryStatus {
                 present: true,
@@ -635,7 +666,7 @@ impl Daemon for Sim {
 
     fn poll(&mut self, now: f64) -> Vec<Incoming> {
         let until = self.now.max(now);
-        if self.offline {
+        if self.down {
             self.now = until;
             for (t, _) in std::mem::take(&mut self.asked) {
                 self.answer(t, Err("mothershipd is not running".into()));
@@ -655,7 +686,11 @@ impl Daemon for Sim {
         }
         self.now = until;
         for (t, op) in std::mem::take(&mut self.asked) {
-            self.step(|s| s.handle(t, op));
+            if self.slow {
+                self.plan(until + SLOW_S, Do::Handle(t, op));
+            } else {
+                self.step(|s| s.handle(t, op));
+            }
         }
         self.publish();
         std::mem::take(&mut self.out)
@@ -666,12 +701,12 @@ impl Daemon for Sim {
     }
 
     fn due(&self) -> Option<f64> {
-        let now = !self.asked.is_empty() || (!self.offline && (!self.connected || (self.seen && !self.sent.contains_key(&Topic::Host))));
+        let now = !self.asked.is_empty() || (!self.down && (!self.connected || (self.seen && !self.sent.contains_key(&Topic::Host))));
         if now {
             return Some(self.now);
         }
         let planned = self.later.first().map(|(t, _)| *t);
-        let battery = (self.seen && !self.offline).then(|| self.battery_due()).flatten();
+        let battery = (self.seen && !self.down).then(|| self.battery_due()).flatten();
         [planned, battery].into_iter().flatten().reduce(f64::min)
     }
 
@@ -684,11 +719,11 @@ impl Daemon for Sim {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde::de::DeserializeOwned;
 
-    fn answer(got: &[Incoming], ticket: Ticket) -> Option<Result<Value, String>> {
+    pub(in super::super) fn answer(got: &[Incoming], ticket: Ticket) -> Option<Result<Value, String>> {
         got.iter().find_map(|i| match i {
             Incoming::Answer(t, r) if *t == ticket => Some(r.clone()),
             _ => None,
@@ -703,9 +738,25 @@ mod tests {
         topic::<VmList>(s, Topic::Vms).vms.into_iter().find(|v| v.vm == id)
     }
 
-    fn ask(s: &mut Sim, now: f64, op: Op) -> Option<Result<Value, String>> {
+    pub(in super::super) fn ask(s: &mut Sim, now: f64, op: Op) -> Option<Result<Value, String>> {
         let t = s.request(op);
         answer(&s.poll(now), t)
+    }
+
+    /// Ask at `now` and wait: the answer and when it came (to a tenth).
+    pub(in super::super) fn wait(s: &mut Sim, now: f64, op: Op) -> (Result<Value, String>, f64) {
+        let t = s.request(op);
+        for i in 0..200 {
+            let at = now + i as f64 / 10.0;
+            if let Some(r) = answer(&s.poll(at), t) {
+                return (r, at);
+            }
+        }
+        panic!("no answer in 20 s");
+    }
+
+    pub(in super::super) fn of<T: DeserializeOwned>(r: Result<Value, String>) -> T {
+        serde_json::from_value(r.unwrap()).unwrap()
     }
 
     #[test]
@@ -728,8 +779,8 @@ mod tests {
     }
 
     #[test]
-    fn offline_has_nothing_but_errors() {
-        let mut s = Sim::new("offline");
+    fn down_has_nothing_but_errors() {
+        let mut s = Sim::new("down");
         assert!(s.poll(0.0).is_empty() && s.due().is_none());
         assert!(ask(&mut s, 1.0, Op::VmList).unwrap().is_err());
     }
@@ -805,7 +856,7 @@ mod tests {
             assert!(ask(&mut s, 1.0, op.clone()).unwrap().is_ok(), "{op:?}");
         }
         assert_eq!(vm(&s, "sailfish").unwrap().memory_mb, Some(2048));
-        assert!(ask(&mut s, 1.0, Op::WifiScan).unwrap().is_err());
+        assert!(ask(&mut s, 1.0, Op::BtScan).unwrap().is_err());
         assert!(ask(&mut s, 1.0, Op::VmSize { vm: "nobody".into() }).unwrap().is_err());
 
         let t = s.request(Op::VmRepair { vm: id() });

@@ -9,7 +9,8 @@ const THEME: &str = "/var/lib/mothership/config/theme.toml";
 
 pub const HELP: &str = "mship-home [--sim[=<scene>]] [--theme <file>] [--size <width>x<height>] [--inset <px>]
 
-  --sim[=<scene>]   simulated VMs instead of mothershipd: 0, 1, 3, 8 (so many), long, states, offline
+  --sim[=<scene>]   simulated VMs instead of mothershipd: 0, 1, 3, 8 (so many), long, states, down, offline,
+                    bare, slow, errors, many
   --theme <file>    the look (crates/mship-liquid/theme.toml says what there is); followed while it runs
   --size <w>x<h>    the window on a PC (432x864)
   --inset <px>      hidden at the top, a camera cutout (on a phone: its device.json)
