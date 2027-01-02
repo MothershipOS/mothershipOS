@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::wifi::{dead_button, listed, password, sentence, sheet_head};
 use crate::input::{Input, Key};
 use crate::ui::{Kind, Wish};
-use crate::ui::cards::{GAP, Moves, Row, Tail, busy, card, choice, entry, hair, heading, para, row, rows};
+use crate::ui::cards::{GAP, Moves, Question, Row, Tail, busy, card, choice, entry, hair, heading, para, row, rows};
 use crate::ui::field::Field;
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button};
 use crate::ui::page::Page;
@@ -29,6 +29,8 @@ const PASSWORD_MAX: usize = 128;
 const KEY_MAX: usize = 4096;
 
 const ENABLED: Act = Act::Page("enabled");
+/// agreed to, on the question
+const OFF: Act = Act::Page("off");
 const USB: Act = Act::Page("usb");
 const ALL: Act = Act::Page("all");
 const PASSWORD_AUTH: Act = Act::Page("password-auth");
@@ -592,8 +594,22 @@ impl Page for Ssh {
         }
         let Some(c) = self.status.as_ref().map(|s| s.conf.clone()) else { return };
         let flip = |on: bool| if on { "off" } else { "on" };
-        if *a == ENABLED {
-            self.change("enabled", flip(c.enabled), fx);
+        if *a == ENABLED && c.enabled {
+            // it may be the way this phone is being worked on
+            if self.set.is_none() {
+                fx.sheet(Question {
+                    symbol: "server",
+                    title: "Switch SSH off?".into(),
+                    text: "Nobody can log in until it is on again, over Wi-Fi or over USB.".into(),
+                    verb: "Switch off",
+                    tone: Tone::Main,
+                    act: OFF,
+                });
+            }
+        } else if *a == ENABLED {
+            self.change("enabled", "on", fx);
+        } else if *a == OFF {
+            self.change("enabled", "off", fx);
         } else if !c.enabled && (*a == USB || *a == ALL || *a == PASSWORD_AUTH || *a == ROOT_LOGIN) {
             // dead while the server is off
         } else if *a == USB && c.listen != "usb" {
@@ -680,13 +696,14 @@ pub fn shots() -> Vec<Shot> {
         shot("page-ssh-low").then(4.0, up(380.0)),
         shot("page-ssh-bottom").then(4.0, up(900.0)).then(5.5, up(900.0)),
         shot("page-ssh-open").then(4.0, Do::Tap(PASSWORD_AUTH)),
-        shot("page-ssh-off").then(4.0, Do::Tap(ENABLED)),
+        shot("page-ssh-ask").then(4.0, Do::Tap(ENABLED)),
+        shot("page-ssh-off").then(4.0, Do::Tap(ENABLED)).then(5.5, Do::Tap(Act::Page("yes"))).end(8.0),
         shot("page-ssh-password").then(4.0, up(380.0)).then(5.5, Do::Tap(PASSWORD))
             .then(7.0, Do::Type("tree")).then(8.0, Do::Key(Key::Enter)).then(8.5, Do::Type("tre")),
         shot("page-ssh-key").then(4.0, up(900.0)).then(5.5, Do::Tap(ADD_KEY)).then(7.0, Do::Type("ssh-ed25519 AAAAExample laptop")),
         shot("page-ssh-key-refused").then(4.0, up(900.0))
             .then(5.5, Do::Tap(ADD_KEY)).then(7.0, Do::Type("my key")).then(8.5, Do::Key(Key::Enter)),
-        shot("page-ssh-errors").sim(Sim::new("errors")).then(4.0, Do::Tap(ENABLED)),
+        shot("page-ssh-errors").sim(Sim::new("errors")).then(4.0, Do::Tap(ENABLED)).then(5.5, Do::Tap(Act::Page("yes"))).end(8.0),
         shot("page-ssh-slow").sim(Sim::new("slow")),
         shot("page-ssh-down").sim(Sim::new("down")),
     ]
@@ -747,7 +764,16 @@ mod tests {
         r.tap(ALL);
         r.pass(0.5);
         assert!(r.says("Anyone on the same"), "open to the network with a password");
+        // switching it off asks first
         r.tap(ENABLED);
+        r.pass(1.0);
+        assert!(r.says("Switch SSH off?") && !sets(&r).iter().any(|s| s.0 == "enabled"), "{:?}", r.texts());
+        r.tap(Act::Page("no"));
+        r.pass(1.0);
+        assert!(!r.sheet() && !sets(&r).iter().any(|s| s.0 == "enabled"));
+        r.tap(ENABLED);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
         r.pass(1.0);
         assert_eq!(sets(&r)[3..], [set("listen", "all"), set("enabled", "off")]);
         assert!(r.says("The server is off.") && !r.says("Anyone on the same"));
@@ -763,8 +789,12 @@ mod tests {
         let mut r = open("errors");
         let was = r.texts();
         for (a, key) in [(ENABLED, "enabled"), (PASSWORD_AUTH, "password-auth"), (USB, "listen")] {
-            r.tap(a);
+            r.tap(a.clone());
             r.pass(1.0);
+            if a == ENABLED {
+                r.tap(Act::Page("yes"));
+                r.pass(1.0);
+            }
             assert!(sets(&r).iter().any(|s| s.0 == key));
             assert!(r.says("Not changed. Read-only") && r.app.toast.is_none() && !r.says("os error"), "{:?}", r.texts());
         }
@@ -861,7 +891,9 @@ mod tests {
         assert!(r.says("Looking"));
         r.pass(4.0);
         r.tap(ENABLED);
-        r.pass(0.1);
+        r.pass(1.0);
+        r.tap(Act::Page("yes"));
+        r.pass(0.5);
         // and nothing more can be asked meanwhile
         assert!(r.says("turning off") && !r.has(ENABLED) && sets(&r).len() == 1);
         r.key(Key::Back);
