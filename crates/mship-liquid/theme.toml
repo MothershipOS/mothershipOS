@@ -197,3 +197,8 @@ bright_blue = "#a0ceff"
 bright_magenta = "#e8c2ff"
 bright_cyan = "#94f5ee"
 bright_white = "#f2fff8"
+
+[graph]                 # the curves of CPU, memory, GPU...
+hz = 30                 # how often CPU and GPU are measured (times a second); the curve glides at the screen's own rate
+seconds = 10            # how much time a curve shows
+line = 1.6

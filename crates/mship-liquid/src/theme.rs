@@ -26,6 +26,7 @@ pub struct Theme {
     pub icon: Icon,
     pub motion: Motion,
     pub terminal: Terminal,
+    pub graph: GraphStyle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,6 +120,14 @@ pub struct Motion {
     pub toast_time: f32,
     pub sheet_up: f32,
     pub sheet_down: f32,
+}
+
+/// The curves of what is measured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphStyle {
+    pub hz: f32,
+    pub seconds: f32,
+    pub line: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -356,6 +365,7 @@ section!(Terminal {
     background, text, cursor, selection, line: 6.0..60.0, black, red, green, yellow, blue, magenta, cyan, white,
     bright_black, bright_red, bright_green, bright_yellow, bright_blue, bright_magenta, bright_cyan, bright_white,
 });
+section!(GraphStyle { hz: 5.0..60.0, seconds: 3.0..60.0, line: 0.5..8.0 });
 
 impl Theme {
     const ZERO: Theme = Theme {
@@ -376,10 +386,11 @@ impl Theme {
         icon: Icon::ZERO,
         motion: Motion::ZERO,
         terminal: Terminal::ZERO,
+        graph: GraphStyle::ZERO,
     };
 
     /// The file's sections by their names.
-    fn sections(&mut self) -> [(&'static str, &mut dyn Section); 15] {
+    fn sections(&mut self) -> [(&'static str, &mut dyn Section); 16] {
         [
             ("layout", &mut self.layout),
             ("light", &mut self.light),
@@ -396,6 +407,7 @@ impl Theme {
             ("icon", &mut self.icon),
             ("motion", &mut self.motion),
             ("terminal", &mut self.terminal),
+            ("graph", &mut self.graph),
         ]
     }
 }

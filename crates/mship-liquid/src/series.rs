@@ -55,6 +55,13 @@ impl Series {
 
     /// Measured at `t`, best in the middle of a slot. Of two in one slot the first stays; NaN: it was tried, and there is none. One writer only.
     pub fn push(&self, t: f64, value: f32) {
+        self.join(t, value, LATE);
+    }
+
+    /// The same for something that is measured less often than there are slots: up to `late` of them without a value are still
+    /// the line from the last one to this.
+    pub fn join(&self, t: f64, value: f32, late: u32) {
+        let late = late.min(self.values.len() as u32 - 2);
         let (last, before) = self.newest();
         let slot = self.at(t);
         if !(slot >= 1.0 && slot < u32::MAX as f64) || slot as u32 <= last {
@@ -62,7 +69,7 @@ impl Series {
         }
         let slot = slot as u32;
         let missed = slot - last - 1;
-        if last > 0 && (1..=LATE).contains(&missed) && before.is_finite() && value.is_finite() {
+        if last > 0 && (1..=late).contains(&missed) && before.is_finite() && value.is_finite() {
             for i in 1..=missed {
                 self.put(last + i, before + (value - before) * i as f32 / (missed + 1) as f32);
             }
@@ -124,6 +131,15 @@ mod tests {
             s.push(t, v);
         }
         assert_eq!(all(&s, 1..=4), [Some(1.0), None, None, Some(3.0)]);
+    }
+
+    #[test]
+    fn what_is_measured_seldom_is_joined_as_far_as_it_says() {
+        let s = Series::new(0.0, 1.0, 40);
+        s.push(0.0, 0.0);
+        s.join(20.0, 20.0, 25);
+        s.join(39.0, 0.0, 5);
+        assert_eq!((s.get(11), s.get(21), s.known(22..=39).count()), (10.0, 20.0, 0));
     }
 
     #[test]
