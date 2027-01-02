@@ -100,6 +100,14 @@ impl Pty {
         [master.unwrap_or(none), end.unwrap_or(none)]
     }
 
+    /// The kernel edits the line that is typed (canonical mode): it knows no arrows and would take them as text.
+    pub fn cooked(&self) -> bool {
+        let Some(m) = &self.master else { return false };
+        // SAFETY: filled by the kernel before it is looked at; on a pseudo terminal's master it tells of the other side
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe { libc::tcgetattr(m.as_raw_fd(), &mut t) == 0 && t.c_lflag & libc::ICANON != 0 }
+    }
+
     /// Read what there is, but not for long, and write what waits. Some: the shell has ended, and all it said was read.
     pub fn turn(&mut self, mut got: impl FnMut(&[u8])) -> Option<ExitStatus> {
         // asked first: what it wrote before its end is there by now

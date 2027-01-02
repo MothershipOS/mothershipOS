@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use mship_liquid::theme::{Terminal, Theme};
 
-use crate::input::{Key, Stroke};
+use crate::input::{Key, Mods, Step, Stroke};
 use pty::{Pty, Size};
 use screen::{Place, Screen, View};
 
@@ -174,6 +174,28 @@ impl Handle {
         true
     }
 
+    /// The cursor of a line editor or an editor, by letters or words, with the arrow keys the program expects. Nothing where
+    /// they would arrive as text (the kernel edits the line: a plain `read`, a password) or do something else
+    /// ([`Screen::takes_arrows`]).
+    pub fn walk(&self, step: Step) {
+        let i = &mut *self.0.borrow_mut();
+        if i.cooked() || !i.screen.takes_arrows() {
+            return;
+        }
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let (key, n, mods) = match step {
+            Step::Chars(n) => (if n < 0 { Key::Left } else { Key::Right }, n.unsigned_abs(), Mods::default()),
+            Step::Words(n) => (if n < 0 { Key::Left } else { Key::Right }, n.unsigned_abs(), ctrl),
+            Step::Start => (Key::Home, 1, Mods::default()),
+            Step::End => (Key::End, 1, Mods::default()),
+        };
+        if n > 0
+            && let Some(b) = i.screen.stroke(&Stroke::key(key, mods))
+        {
+            i.type_in(&b.repeat(n.min(1000) as usize));
+        }
+    }
+
     pub fn paste(&self, text: &str) {
         let i = &mut *self.0.borrow_mut();
         let b = i.screen.paste(text);
@@ -200,9 +222,13 @@ impl Handle {
         self.0.borrow().screen.position()
     }
 
+    /// A tap: for a program that wants the mouse, or on the line that is typed, where it takes the cursor.
     pub fn click(&self, at: Place) {
         let i = &mut *self.0.borrow_mut();
-        let b = i.screen.click(at);
+        let mut b = i.screen.click(at);
+        if b.is_empty() && !i.cooked() {
+            b = i.screen.walk_to(at);
+        }
         i.write(&b);
     }
 
@@ -302,6 +328,10 @@ impl Inner {
                 Run::Ended(Some(format!("The shell {name} doesn't start: {e}")))
             }
         };
+    }
+
+    fn cooked(&self) -> bool {
+        matches!(&self.run, Run::Shell(p) if p.cooked())
     }
 
     fn write(&mut self, b: &[u8]) {

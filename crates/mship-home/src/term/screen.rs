@@ -267,6 +267,49 @@ impl Screen {
         vec![0x1b, b'[', b'M', if down { button } else { 3 } + 32, n(col), n(row)]
     }
 
+    // ------------------------------------------------ the cursor of what is typed
+    /// Arrow keys move a cursor here: a program that has the whole screen or reads the mouse itself has to have asked for them
+    /// (application cursor keys), as editors do, and tmux.
+    pub fn takes_arrows(&self) -> bool {
+        !self.mode(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE) || self.mode(TermMode::APP_CURSOR)
+    }
+
+    /// The arrows that take the cursor to a tapped cell of the line that is being typed; none unless that line is known for
+    /// sure: a line editor is reading (it asks for pastes in brackets), and the cell is in the line the cursor is in, with
+    /// its wrapped rows.
+    pub fn walk_to(&self, at: Place) -> Vec<u8> {
+        let mode = *self.term.mode();
+        let elsewhere = mode.intersects(TermMode::ALT_SCREEN | TermMode::MOUSE_MODE) || !mode.contains(TermMode::SHOW_CURSOR);
+        if !mode.contains(TermMode::BRACKETED_PASTE) || elsewhere || self.back() != 0 || at.0 < 0.0 || at.1 < 0.0 {
+            return vec![];
+        }
+        let (grid, cols) = (self.term.grid(), self.term.columns() as i32);
+        let cursor = grid.cursor.point;
+        let (top, bottom) = (-(self.term.history_size() as i32), self.term.screen_lines() as i32 - 1);
+        let wraps = |l: i32| grid[Line(l)][Column(cols as usize - 1)].flags.contains(Flags::WRAPLINE);
+        let (mut first, mut last) = (cursor.line.0, cursor.line.0);
+        while first > top && wraps(first - 1) {
+            first -= 1;
+        }
+        while last < bottom && wraps(last) {
+            last += 1;
+        }
+        let row = at.1 as i32;
+        if row < first || row > last {
+            return vec![];
+        }
+        // cells counted from the start of the cursor's row
+        let cell = |n: i32| &grid[Line(cursor.line.0 + n.div_euclid(cols))][Column(n.rem_euclid(cols) as usize)];
+        let from = cursor.column.0 as i32;
+        // not past what is written: there an arrow may take what a shell proposes
+        let end = (from..(last - cursor.line.0 + 1) * cols).rev().find(|n| cell(*n).c != ' ').map_or(from, |n| n + 1);
+        let to = ((row - cursor.line.0) * cols + (at.0 as i32).min(cols - 1)).min(end);
+        let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
+        let letters = (from.min(to)..from.max(to)).filter(|n| !cell(*n).flags.intersects(spacer)).count();
+        let key = Stroke::key(if to < from { Key::Left } else { Key::Right }, Mods::default());
+        keys::bytes(&key, mode).unwrap_or_default().repeat(letters)
+    }
+
     // ------------------------------------------------ typing
     /// What a key writes.
     pub fn stroke(&self, s: &Stroke) -> Option<Vec<u8>> {
@@ -385,6 +428,41 @@ mod tests {
         assert_eq!(shape(b"\x1b[6 q"), Some(CursorShape::Beam));
         assert_eq!(shape(b"\x1b[?25l"), None);
         assert_eq!(shape(b"\x1b[?25h\x1b[0 q"), Some(CursorShape::Block));
+    }
+
+    /// (arrows, to the left) that a tap on this cell writes
+    fn walked(s: &Screen, col: f32, row: f32) -> (usize, bool) {
+        let b = String::from_utf8(s.walk_to((col + 0.5, row + 0.5))).unwrap();
+        let n = b.len() / 3;
+        assert!(b.is_empty() || b == "\x1b[D".repeat(n) || b == "\x1b[C".repeat(n), "{b:?}");
+        (n, b.ends_with('D'))
+    }
+
+    #[test]
+    fn a_tap_takes_the_cursor_only_along_the_line_that_is_typed() {
+        let mut s = screen(10, 6);
+        s.feed(b"old out\r\n$ hello world");
+        // nothing says that a line editor reads
+        assert_eq!(walked(&s, 4.0, 1.0).0, 0);
+        s.feed(b"\x1b[?2004h");
+        // "$ hello wo" / "rld", the cursor behind it
+        assert_eq!(walked(&s, 4.0, 1.0), (9, true));
+        assert_eq!(walked(&s, 1.0, 2.0), (2, true));
+        // not past what is written, and not in other lines
+        assert_eq!(walked(&s, 9.0, 2.0).0, 0);
+        assert_eq!(walked(&s, 2.0, 0.0).0, 0);
+        assert_eq!(walked(&s, 2.0, 4.0).0, 0);
+        s.feed(b"\x1b[1A\x1b[4G");
+        assert_eq!(walked(&s, 9.0, 2.0), (10, false));
+        for mode in ["\x1b[?1049h", "\x1b[?1000h", "\x1b[?25l"] {
+            let mut s = screen(10, 6);
+            s.feed(format!("\x1b[?2004h{mode}$ hello").as_bytes());
+            assert_eq!(walked(&s, 2.0, 0.0).0, 0, "{mode:?}");
+        }
+        // a letter that is two cells wide takes one arrow
+        let mut s = screen(10, 2);
+        s.feed("\x1b[?2004h$ a\u{6f22}b".as_bytes());
+        assert_eq!(walked(&s, 2.0, 0.0), (3, true));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use mship_liquid::font;
 use mship_liquid::geom::{Rect, Vec2, rect, vec2};
 use mship_liquid::scene::{Face, Grid, Item, Layer, Next};
 
-use crate::input::{Input, Key, Stroke, Typed};
+use crate::input::{Edit, Input, Key, Step, Stroke, Typed};
 use crate::term::{Handle, pty::Size};
 use crate::ui::{Kind, Wish};
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button, mix, round_button};
@@ -151,6 +151,18 @@ impl Terminal {
             "0" => self.term.set_zoom(0),
             _ => return false,
         }
+        true
+    }
+
+    /// What the screen's keyboard asks for beyond keys.
+    fn edit(&mut self, e: Edit, fx: &mut Fx) -> bool {
+        match e {
+            Edit::Move(step, _) => self.term.walk(step),
+            Edit::Copy => self.copy(fx),
+            Edit::Paste => self.paste(fx),
+            _ => return false,
+        }
+        (self.fly, self.drops) = (0.0, None);
         true
     }
 
@@ -345,6 +357,7 @@ impl Page for Terminal {
         match i {
             Input::Text(t) => self.stroke(cx, &Stroke::text(t.as_str(), Default::default()), fx),
             Input::Key(k) => self.stroke(cx, &Stroke::key(*k, Default::default()), fx),
+            Input::Edit(e) => self.edit(*e, fx),
             _ => false,
         }
     }
@@ -552,6 +565,70 @@ mod tests {
         assert!(rows(&mut r)[0] == "ready" && rows(&mut r)[1].contains("033"));
         r.write("q");
         until(&mut r, |r| rows(r)[2].contains('q'));
+    }
+
+    fn slide(r: &mut Run, steps: i32) {
+        r.input(Input::Edit(Edit::Move(Step::Chars(steps), false)));
+    }
+
+    /// What arrives at a program that reads key by key, on a screen set up like this, for a move of two to the left and "q".
+    fn arrives(setup: &'static str, bytes: usize) -> String {
+        let script = format!("stty -echo -icanon; printf '{setup}'; echo ready; head -c {bytes} | od -An -c; read x");
+        let mut r = run(script.leak());
+        until(&mut r, |r| rows(r).iter().any(|l| l == "ready"));
+        slide(&mut r, -2);
+        r.write("qrstuv");
+        until(&mut r, |r| rows(r).iter().any(|l| l.contains(['0', 'q'])));
+        rows(&mut r).into_iter().find(|l| l.contains(['0', 'q'])).unwrap().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_cursor_keys_go_as_the_program_expects_them_and_only_where_it_reads_them() {
+        assert_eq!(arrives("", 6), "033 [ D 033 [ D");
+        assert_eq!(arrives("\\033[?1h", 6), "033 O D 033 O D");
+        // a program that has the screen or reads the mouse, and didn't ask for cursor keys: nothing of the move
+        assert_eq!(arrives("\\033[?1049h", 6), "q r s t u v");
+        assert_eq!(arrives("\\033[?1000h", 6), "q r s t u v");
+        // an editor, also one that takes the mouse
+        assert_eq!(arrives("\\033[?1049h\\033[?1000h\\033[?1h", 6), "033 O D 033 O D");
+    }
+
+    #[test]
+    fn no_arrows_into_a_line_the_kernel_edits() {
+        let mut r = run("echo ready; cat -v");
+        until(&mut r, |r| rows(r)[0] == "ready");
+        slide(&mut r, -3);
+        let p = find(&mut r, "ready");
+        r.touch_at(p);
+        r.write("q");
+        r.key(Key::Enter);
+        until(&mut r, |r| rows(r)[2] == "q");
+        assert_eq!(rows(&mut r)[1], "q");
+    }
+
+    /// A real shell: the finger on the space bar, and a tap on the line.
+    #[test]
+    fn the_cursor_moves_in_bashs_line_by_the_space_bar_and_by_a_tap() {
+        let mut r = run("INPUTRC=/dev/null HISTFILE=/dev/null exec bash --norc --noprofile -i");
+        until(&mut r, |r| rows(r).iter().any(|l| l.ends_with('$')));
+        r.write("echo ac");
+        until(&mut r, |r| rows(r).iter().any(|l| l.ends_with("echo ac")));
+        // a finger along the space bar of the keyboard that is shown, as far as one step
+        r.pass(1.0);
+        let p = r.app.keyboard.space();
+        r.app.input(Input::Down(p), r.now);
+        r.pass(0.3);
+        r.app.input(Input::Move(p - vec2(18.0, 0.0)), r.now);
+        r.pass(0.1);
+        r.app.input(Input::Up(p - vec2(18.0, 0.0)), r.now);
+        r.write("b");
+        until(&mut r, |r| rows(r).iter().any(|l| l.ends_with("echo abc")));
+        let at = find(&mut r, "abc");
+        r.touch_at(at);
+        r.write("x");
+        until(&mut r, |r| rows(r).iter().any(|l| l.ends_with("echo xabc")));
+        r.key(Key::Enter);
+        until(&mut r, |r| rows(r).iter().any(|l| l == "xabc"));
     }
 
     #[test]

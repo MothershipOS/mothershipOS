@@ -38,7 +38,11 @@ fn place(k: &Keyboard, cap: Cap) -> Vec2 {
 
 fn written(v: Vec<Input>) -> String {
     let word = |i: Input| {
-        let Input::Stroke(s) = i else { panic!("{i:?}") };
+        let s = match i {
+            Input::Stroke(s) => s,
+            Input::Edit(e) => return format!("[{e:?}]"),
+            i => panic!("{i:?}"),
+        };
         let m = [(s.mods.ctrl, "C-"), (s.mods.alt, "A-")].iter().filter(|m| m.0).map(|m| m.1).collect::<String>();
         match s.typed {
             Typed::Text(t) => m + &t,
@@ -244,7 +248,7 @@ fn a_held_key_offers_accents_and_the_finger_chooses_from_left_to_right() {
 }
 
 #[test]
-fn backspace_arrows_and_space_repeat_while_held() {
+fn backspace_arrows_and_pages_repeat_while_held() {
     let mut k = up(Kind::Terminal);
     let b = place(&k, Cap::Backspace);
     assert_eq!(written(k.down(b, 1.0)), "<Backspace>");
@@ -256,15 +260,165 @@ fn backspace_arrows_and_space_repeat_while_held() {
     assert_eq!(k.tick(10.0), (vec![], None));
 
     let s = place(&k, Cap::Space);
-    assert!(k.down(s, 11.0).is_empty() && k.tick(11.2).0.is_empty());
-    assert_eq!(written(k.up(s, 11.3)), " ");
-    k.down(s, 12.0);
-    assert_eq!(written(k.tick(12.0 + SPACE_AFTER_S).0), " ");
-    assert!(k.up(s, 12.6).is_empty());
+    // a space is written when the finger leaves, however long it was there: until then it may take the cursor along
+    assert!(k.down(s, 11.0).is_empty() && k.tick(19.0) == (vec![], None));
+    assert_eq!(written(k.up(s, 19.1)), " ");
 
-    let r = place(&k, Cap::Named(Key::Right, "→"));
-    assert_eq!(written(k.down(r, 13.0)), "<Right>");
-    assert_eq!(written(k.tick(13.5).0), "<Right>");
+    for (i, (key, label)) in [(Key::Right, "→"), (Key::Left, "←"), (Key::PageDown, "PgDn")].into_iter().enumerate() {
+        let (p, now) = (place(&k, Cap::Named(key, label)), 30.0 + i as f64);
+        assert_eq!(written(k.down(p, now)), format!("<{key:?}>"));
+        assert_eq!(written(k.tick(now + 0.5).0), format!("<{key:?}>"));
+        k.up(p, now + 0.6);
+    }
+}
+
+/// A keyboard of this kind and language that has slid up, on this screen with an interface this wide (dp).
+fn sized(kind: Kind, lang: Lang, s: Screen, wide: f32) -> Keyboard {
+    let mut theme = Theme::default();
+    theme.layout.width_dp = wide;
+    let model = Model::default();
+    let mut k = Keyboard::new();
+    k.show(kind);
+    k.lang = lang;
+    for i in 0..30 {
+        let cx = Cx { model: &model, theme: &theme, m: Metrics::new(s, &theme), now: i as f64 * 0.1, dt: 0.1, presses: &[], touch: Default::default() };
+        k.draw(&cx, &mut Out::default());
+    }
+    k
+}
+
+/// Every kind and language, both screens, the three sizes of the interface.
+fn everywhere(mut f: impl FnMut(&mut Keyboard, &str)) {
+    for s in SCREENS {
+        for wide in [crate::keep::Size::Small, crate::keep::Size::Normal, crate::keep::Size::Large].map(|s| s.width_dp(393.0)) {
+            for kind in KINDS {
+                // the numbers' has no space bar
+                for lang in LANGS.into_iter().filter(|_| kind != Kind::Number) {
+                    f(&mut sized(kind, lang, s, wide), &format!("{kind:?} {lang:?} {s:?} {wide}"));
+                }
+            }
+        }
+    }
+}
+
+/// A finger on the space bar that goes these ways (dp from where it came down), slowly, and leaves.
+fn along(k: &mut Keyboard, ways: &[f32], now: f64) -> String {
+    let p = place(k, Cap::Space);
+    let mut v = k.down(p, now);
+    for (i, x) in ways.iter().enumerate() {
+        v.extend(k.moved(p + vec2(*x, 0.0), now + 0.2 * (i + 1) as f64));
+    }
+    v.extend(k.up(p + vec2(*ways.last().unwrap_or(&0.0), 0.0), now + 0.2 * (ways.len() + 1) as f64));
+    written(v)
+}
+
+const LEFT: &str = "[Move(Chars(-1), false)]";
+
+#[test]
+fn a_finger_along_the_space_bar_takes_the_cursor_and_writes_no_space() {
+    let by = |n: i32| format!("[Move(Chars({n}), false)]");
+    everywhere(|k, at| {
+        // a step as it sets off, then one for each nine dp, both ways and back
+        assert_eq!(along(k, &[10.0], 1.0), " ", "{at}");
+        assert_eq!(along(k, &[15.9], 2.0), " ", "{at}");
+        assert_eq!(along(k, &[16.0], 3.0), by(1), "{at}");
+        assert_eq!(along(k, &[-16.0], 4.0), by(-1), "{at}");
+        assert_eq!(along(k, &[16.5, 24.0, 25.9, 44.0], 5.0), by(1) + &by(1) + &by(2), "{at}");
+        assert_eq!(along(k, &[-52.0], 7.0), by(-5), "{at}");
+        assert_eq!(along(k, &[25.0, 7.0, -11.0], 9.0), by(2) + &by(-2) + &by(-2), "{at}");
+        // off the keyboard's edge and over other keys it goes on, and nothing else is written
+        let (p, top) = (place(k, Cap::Space), k.m.unwrap().size.y - k.height(&k.m.unwrap()));
+        let mut v = k.down(p, 12.0);
+        v.extend(k.moved(p + vec2(34.0, 0.0), 12.2));
+        v.extend(k.moved(vec2(p.x + 34.0, top - 40.0), 12.4));
+        v.extend(k.up(vec2(p.x + 34.0, top - 40.0), 12.6));
+        assert_eq!((written(v), k.holds()), (by(3), false), "{at}");
+        assert_eq!(along(k, &[], 13.0), " ", "{at}");
+    });
+}
+
+#[test]
+fn a_fast_tap_that_rolls_a_little_is_still_a_space() {
+    everywhere(|k, at| {
+        let p = place(k, Cap::Space);
+        for (i, by) in [vec2(0.0, 0.0), vec2(20.0, 3.0), vec2(-31.0, -4.0), vec2(2.0, -40.0), vec2(12.0, 14.0)].into_iter().enumerate() {
+            let now = i as f64 + 1.0;
+            let mut v = k.down(p, now);
+            v.extend(k.moved(p + by, now + 0.06));
+            v.extend(k.up(p + by, now + 0.08));
+            assert_eq!(written(v), " ", "{at} {by:?}");
+        }
+        // lifted elsewhere without having been seen on the way: still a space, no cursor at the last moment
+        let mut v = k.down(p, 10.0);
+        v.extend(k.up(p + vec2(60.0, 0.0), 10.5));
+        assert_eq!(written(v), " ", "{at}");
+        // far and fast is meant
+        let mut v = k.down(p, 11.0);
+        v.extend(k.moved(p + vec2(-33.0, 0.0), 11.05));
+        v.extend(k.up(p + vec2(-33.0, 0.0), 11.1));
+        assert_eq!(written(v), "[Move(Chars(-2), false)]", "{at}");
+    });
+}
+
+#[test]
+fn two_thumbs_and_the_space_bar_lose_nothing() {
+    everywhere(|k, at| {
+        let (a, space) = (place(k, Cap::Char('a')), place(k, Cap::Space));
+        let c = "a";
+        // the next letter writes the space that is still held, and what it does afterwards is nothing
+        let mut v = k.down(space, 1.0);
+        v.extend(k.extra(1, Touch::Down, a, 1.02));
+        v.extend(k.moved(space + vec2(40.0, 0.0), 1.2));
+        v.extend(k.up(space + vec2(40.0, 0.0), 1.3));
+        v.extend(k.extra(1, Touch::Up, a, 1.4));
+        assert_eq!(written(v), format!(" {c}"), "{at}");
+        // a letter held while the space bar is tapped, and while it takes the cursor
+        let mut v = k.down(a, 2.0);
+        v.extend(k.extra(1, Touch::Down, space, 2.02));
+        v.extend(k.up(a, 2.04));
+        v.extend(k.extra(1, Touch::Up, space, 2.06));
+        assert_eq!(written(v).replace('A', "a"), format!("{c} "), "{at}");
+        let mut v = k.down(a, 3.0);
+        v.extend(k.extra(1, Touch::Down, space, 3.02));
+        v.extend(k.up(a, 3.04));
+        v.extend(k.extra(1, Touch::Move, space + vec2(-17.0, 0.0), 3.3));
+        v.extend(k.extra(1, Touch::Up, space + vec2(-17.0, 0.0), 3.4));
+        assert_eq!(written(v).replace('A', "a"), format!("{c}{LEFT}"), "{at}");
+        // a letter typed while the other thumb moves the cursor: both happen, no space
+        let mut v = k.down(space, 4.0);
+        v.extend(k.moved(space + vec2(-17.0, 0.0), 4.3));
+        v.extend(k.extra(1, Touch::Down, a, 4.4));
+        v.extend(k.extra(1, Touch::Up, a, 4.5));
+        v.extend(k.moved(space + vec2(-26.0, 0.0), 4.6));
+        v.extend(k.up(space + vec2(-26.0, 0.0), 4.7));
+        assert_eq!(written(v).replace('A', "a"), format!("{LEFT}{c}{LEFT}"), "{at}");
+        assert!(!k.holds(), "{at}");
+    });
+}
+
+#[test]
+fn shift_marks_along_the_way_and_ctrl_goes_by_words() {
+    let mut k = up(Kind::Text);
+    // the capital a sentence begins with marks nothing, and is gone where the cursor is then
+    k.context("");
+    assert_eq!(along(&mut k, &[-16.0], 1.0), LEFT);
+    assert!(!k.mods[SHIFT].on());
+    tap(&mut k, Cap::Shift, 2.0);
+    assert_eq!(along(&mut k, &[-16.0], 3.0), "[Move(Chars(-1), true)]");
+    assert!(!k.mods[SHIFT].on(), "latched for one");
+    // held with the other thumb
+    let shift = place(&k, Cap::Shift);
+    let space = place(&k, Cap::Space);
+    k.down(shift, 4.0);
+    k.extra(1, Touch::Down, space, 4.1);
+    let v = k.extra(1, Touch::Move, space + vec2(16.0, 0.0), 4.5);
+    assert_eq!(written(v), "[Move(Chars(1), true)]");
+    k.extra(1, Touch::Up, space + vec2(16.0, 0.0), 4.6);
+    k.up(shift, 4.7);
+    let mut k = up(Kind::Terminal);
+    tap(&mut k, Cap::Ctrl, 1.0);
+    assert_eq!(along(&mut k, &[-25.0], 2.0), "[Move(Words(-2), false)]");
+    assert_eq!(along(&mut k, &[-16.0], 3.0), LEFT);
 }
 
 #[test]

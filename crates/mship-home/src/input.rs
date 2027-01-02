@@ -19,6 +19,35 @@ pub enum Input {
     /// typed text
     Text(String),
     Key(Key),
+    /// what changes or moves in a text, beyond single keys
+    Edit(Edit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    /// the cursor; true: the selection grows with it
+    Move(Step, bool),
+    /// from the cursor to there; with a selection: that
+    Delete(Step),
+    /// the cursor (false) or the selection's moving end (true) before this character
+    To(usize, bool),
+    Select(usize, usize),
+    All,
+    Word(usize),
+    Cut,
+    Copy,
+    Paste,
+    Undo,
+    Redo,
+}
+
+/// How far; minus: to the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Chars(i32),
+    Words(i32),
+    Start,
+    End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

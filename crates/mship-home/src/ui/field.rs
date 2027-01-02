@@ -6,7 +6,10 @@ use mship_liquid::scene::Face;
 
 use super::kit::{Act, Cx, Out};
 use super::layout::{Line, height};
-use crate::input::{Input, Key};
+use crate::input::{Edit, Input, Key, Step};
+
+/// besides a space, where a word ends: paths, names of hosts, addresses
+const BETWEEN: [char; 7] = [' ', '/', '.', '-', '_', '@', ':'];
 
 #[derive(Clone, PartialEq)]
 pub struct Field {
@@ -60,9 +63,56 @@ impl Field {
             Input::Key(Key::Right) => self.caret = (self.caret + 1).min(self.text.len()),
             Input::Key(Key::Home) => self.caret = 0,
             Input::Key(Key::End) => self.caret = self.text.len(),
+            Input::Edit(Edit::Move(step, _)) => self.caret = self.reach(*step),
+            Input::Edit(Edit::Delete(step)) => {
+                let to = self.reach(*step);
+                self.text.drain(self.caret.min(to)..self.caret.max(to));
+                self.caret = self.caret.min(to);
+            }
+            Input::Edit(Edit::To(at, _)) => self.caret = (*at).min(self.text.len()),
             _ => return false,
         }
         true
+    }
+
+    /// Where the caret is after this step.
+    fn reach(&self, step: Step) -> usize {
+        let len = self.text.len();
+        match step {
+            Step::Chars(n) => (self.caret as i64 + n as i64).clamp(0, len as i64) as usize,
+            // nobody learns where the words of a password end
+            Step::Words(n) if self.masked && n != 0 => {
+                if n < 0 {
+                    0
+                } else {
+                    len
+                }
+            }
+            Step::Words(n) => {
+                let between = |i: usize| BETWEEN.contains(&self.text[i].0);
+                let mut at = self.caret;
+                for _ in 0..(n.unsigned_abs() as usize).min(len) {
+                    if n < 0 {
+                        while at > 0 && between(at - 1) {
+                            at -= 1;
+                        }
+                        while at > 0 && !between(at - 1) {
+                            at -= 1;
+                        }
+                    } else {
+                        while at < len && between(at) {
+                            at += 1;
+                        }
+                        while at < len && !between(at) {
+                            at += 1;
+                        }
+                    }
+                }
+                at
+            }
+            Step::Start => 0,
+            Step::End => len,
+        }
     }
 
     /// In `r`, in the middle of its height; the part around the caret when it is longer. `hint` while it is empty.
@@ -134,5 +184,33 @@ mod tests {
         f.input(&Input::Key(Key::Delete));
         assert_eq!(f.text(), "ixelO ");
         assert!(!f.input(&Input::Key(Key::Enter)) && !f.input(&Input::Key(Key::Back)));
+    }
+
+    #[test]
+    fn the_cursor_goes_by_letters_and_words_and_stops_at_the_ends() {
+        let mut f = Field::new("ssh me@host.example  now", 40);
+        let mut at = |e: Edit| {
+            assert!(f.input(&Input::Edit(e)));
+            (f.caret, f.text())
+        };
+        assert_eq!(at(Edit::Move(Step::Chars(-3), false)).0, 21);
+        assert_eq!(at(Edit::Move(Step::Words(-1), false)).0, 12);
+        assert_eq!(at(Edit::Move(Step::Words(-2), true)).0, 4);
+        assert_eq!(at(Edit::Move(Step::Words(1), false)).0, 6);
+        assert_eq!(at(Edit::Move(Step::Chars(i32::MIN), false)).0, 0);
+        assert_eq!(at(Edit::Move(Step::Chars(i32::MAX), false)).0, 24);
+        assert_eq!(at(Edit::Delete(Step::Words(-1))), (21, "ssh me@host.example  ".into()));
+        assert_eq!(at(Edit::Delete(Step::Words(-1))), (12, "ssh me@host.".into()));
+        assert_eq!(at(Edit::To(99, false)).0, 12);
+        assert_eq!(at(Edit::To(4, false)).0, 4);
+        assert_eq!(at(Edit::Delete(Step::Words(i32::MIN))), (0, "me@host.".into()));
+        assert_eq!(at(Edit::Move(Step::End, false)).0, 8);
+        assert_eq!(at(Edit::Move(Step::Start, false)).0, 0);
+        assert!(!f.input(&Input::Edit(Edit::Paste)));
+        let mut p = Field::new("one two three", 20);
+        p.masked = true;
+        p.input(&Input::Edit(Edit::Move(Step::Chars(-2), false)));
+        p.input(&Input::Edit(Edit::Delete(Step::Words(-1))));
+        assert_eq!((p.caret, p.text().as_str()), (0, "ee"));
     }
 }

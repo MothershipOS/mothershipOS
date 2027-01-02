@@ -1,5 +1,6 @@
 //! Our own keyboard on the screen: one plate of glass that slides up from below, with the keys on it. It writes
-//! [`Input::Stroke`]s like any other keyboard. It knows nothing of pages: who has it asks with [`Keyboard::show`], passes
+//! [`Input::Stroke`]s like any other keyboard, and [`Input::Edit`]s for what only it can ask: the cursor by a finger along the
+//! space bar. It knows nothing of pages: who has it asks with [`Keyboard::show`], passes
 //! the fingers that are on it, calls [`Keyboard::tick`] and draws it over everything but toasts. Nothing typed is kept.
 
 mod layouts;
@@ -13,7 +14,7 @@ use super::cards::card_glass;
 use super::glide::Glide;
 use super::kit::{CLEAR, Cx, Out, scaled};
 use super::layout::{Line, Metrics};
-use crate::input::{Input, Key, Mods, Stroke, Touch};
+use crate::input::{Edit, Input, Key, Mods, Step, Stroke, Touch};
 
 /// What is typed, and so which keys there are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,8 @@ struct Modifier {
     latch: Latch,
     /// when it was tapped last
     tapped: Option<f64>,
+    /// latched by the keyboard itself (a capital where a sentence begins), not by a finger
+    auto: bool,
 }
 
 impl Modifier {
@@ -76,7 +79,7 @@ impl Modifier {
             Latch::Off => Latch::Once,
             Latch::Once => Latch::Off,
         };
-        self.tapped = Some(now);
+        (self.tapped, self.auto) = (Some(now), false);
     }
 
     fn used(&mut self) {
@@ -117,9 +120,13 @@ struct Place {
 const TWICE_S: f64 = 0.35;
 const HOLD_S: f64 = 0.38;
 const REPEAT_AFTER_S: f64 = 0.4;
-/// a space held this long writes, so that one that slid elsewhere doesn't
-const SPACE_AFTER_S: f64 = 0.5;
 const REPEAT_S: f64 = 0.05;
+/// a finger that went this far along the space bar (dp) moves the cursor, a step for each [`SLIDE_STEP`] more
+const SLIDE_AFTER: f32 = 16.0;
+const SLIDE_STEP: f32 = 9.0;
+/// a tap of a fast thumb may roll: in this short time it has to go further
+const SLIDE_QUICK_S: f64 = 0.12;
+const SLIDE_QUICK: f32 = 32.0;
 
 /// a row's pitch and what of it is key: the letters', and the terminal's two rows
 const PITCH: (f32, f32) = (56.0, 48.0);
@@ -148,6 +155,10 @@ struct Choices {
 #[derive(Debug, Clone)]
 struct Finger {
     id: i32,
+    /// where it came down
+    at: Vec2,
+    /// it moves the cursor: where the last step was taken
+    caret: Option<f32>,
     /// the key it came down on, and the one it is on now (None: slid off)
     from: Cap,
     on: Option<Place>,
@@ -243,7 +254,8 @@ impl Keyboard {
         if self.kind == Some(Kind::Text) {
             let t = before.trim_end();
             let capital = t.is_empty() || (t.len() < before.len() && t.ends_with(['.', '!', '?']));
-            self.mods[SHIFT].latch = if capital { Latch::Once } else { Latch::Off };
+            let m = &mut self.mods[SHIFT];
+            (m.latch, m.auto) = (if capital { Latch::Once } else { Latch::Off }, capital);
         }
     }
 
@@ -346,8 +358,7 @@ impl Keyboard {
     }
 
     pub fn moved(&mut self, p: Vec2, now: f64) -> Vec<Input> {
-        self.slide(FIRST, p, now);
-        vec![]
+        self.slide(FIRST, p, now)
     }
 
     pub fn up(&mut self, p: Vec2, now: f64) -> Vec<Input> {
@@ -359,10 +370,7 @@ impl Keyboard {
         match t {
             Touch::Down if self.covers(p) => self.start(id, p, now),
             Touch::Down => vec![],
-            Touch::Move => {
-                self.slide(id, p, now);
-                vec![]
-            }
+            Touch::Move => self.slide(id, p, now),
             Touch::Up => self.end(id, p, now),
         }
     }
@@ -380,7 +388,8 @@ impl Keyboard {
         // two thumbs: the next one is down before the first is up. What the first one is on is written now, in order.
         for i in 0..self.fingers.len() {
             let f = &self.fingers[i];
-            if f.done {
+            // one that moves the cursor goes on doing so: it has nothing left to write
+            if f.done || f.caret.is_some() {
                 continue;
             }
             if let Some(m) = modifier(f.from) {
@@ -401,15 +410,23 @@ impl Keyboard {
             let f = &mut self.fingers[i];
             (f.done, f.choices, f.repeat) = (true, None, None);
         }
-        let (from, on) = (key.cap, Some(key));
-        let mut f = Finger { id, from, on, since: now, with, choices: None, repeat: None, wrote: false, done: false, chorded: false };
-        match key.cap {
-            Cap::Backspace | Cap::Named(Key::Left | Key::Right | Key::Up | Key::Down, _) => {
-                out.extend(self.write(key.cap, with));
-                (f.wrote, f.repeat) = (true, Some(now + REPEAT_AFTER_S));
-            }
-            Cap::Space => f.repeat = Some(now + SPACE_AFTER_S),
-            _ => {}
+        let mut f = Finger {
+            id,
+            at: p,
+            caret: None,
+            from: key.cap,
+            on: Some(key),
+            since: now,
+            with,
+            choices: None,
+            repeat: None,
+            wrote: false,
+            done: false,
+            chorded: false,
+        };
+        if matches!(key.cap, Cap::Backspace | Cap::Named(Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown, _)) {
+            out.extend(self.write(key.cap, with));
+            (f.wrote, f.repeat) = (true, Some(now + REPEAT_AFTER_S));
         }
         self.press(key);
         self.fingers.push(f);
@@ -417,34 +434,81 @@ impl Keyboard {
         out
     }
 
-    fn slide(&mut self, id: i32, p: Vec2, now: f64) {
+    /// A finger moved: to another key, along the held key's choices, or along the space bar with the cursor.
+    fn slide(&mut self, id: i32, p: Vec2, now: f64) -> Vec<Input> {
         // one that wrote stays on its key: a thumb that rolls goes on deleting
-        let Some(i) = self.fingers.iter().position(|f| f.id == id && !f.done && !f.wrote) else { return };
+        let Some(i) = self.fingers.iter().position(|f| f.id == id && !f.done && !f.wrote) else { return vec![] };
+        // a thumb on the space bar stays there, wherever it rolls: it writes a space or takes the cursor
+        if self.fingers[i].from == Cap::Space {
+            return self.cursor(i, p, now);
+        }
         if let Some(c) = &mut self.fingers[i].choices {
             // the nearest by its place from left to right: the finger needn't go up to them
             let near = |r: &Rect| (r.center().x - p.x).abs();
             c.chosen = (0..c.at.len()).min_by(|a, b| near(&c.at[*a]).total_cmp(&near(&c.at[*b]))).unwrap_or(c.chosen);
-            return;
+            return vec![];
         }
         let key = self.at(p);
         if key.map(|k| k.face) == self.fingers[i].on.map(|k| k.face) {
-            return;
+            return vec![];
         }
         self.release();
         if let Some(k) = key {
             self.press(k);
         }
         let f = &mut self.fingers[i];
-        (f.on, f.since, f.repeat) = (key, now, None);
+        (f.on, f.since) = (key, now);
+        vec![]
+    }
+
+    /// The cursor under a finger that came down on the space bar, once it has gone far enough along it.
+    fn cursor(&mut self, i: usize, p: Vec2, now: f64) -> Vec<Input> {
+        let f = &self.fingers[i];
+        let mut steps = 0;
+        let mut last = match f.caret {
+            Some(x) => x,
+            None => {
+                let d = p - f.at;
+                let far = if now - f.since < SLIDE_QUICK_S { SLIDE_QUICK } else { SLIDE_AFTER };
+                if d.x.abs() < far || d.x.abs() <= d.y.abs() {
+                    return vec![];
+                }
+                steps = d.x.signum() as i32;
+                f.at.x + d.x.signum() * SLIDE_AFTER
+            }
+        };
+        let more = ((p.x - last) / SLIDE_STEP).trunc();
+        (steps, last) = (steps + more as i32, last + more * SLIDE_STEP);
+        self.fingers[i].caret = Some(last);
+        let with = self.fingers[i].with;
+        // the capital a sentence begins with is not a Shift that marks
+        let shift = with[SHIFT] || (self.mods[SHIFT].on() && !self.mods[SHIFT].auto);
+        let step = if self.mods[CTRL].on() || with[CTRL] { Step::Words(steps) } else { Step::Chars(steps) };
+        if steps == 0 { vec![] } else { vec![Input::Edit(Edit::Move(step, shift))] }
     }
 
     fn end(&mut self, id: i32, p: Vec2, now: f64) -> Vec<Input> {
-        self.slide(id, p, now);
-        let Some(i) = self.fingers.iter().position(|f| f.id == id) else { return vec![] };
+        // the cursor goes to where the finger left; one that didn't move it before doesn't begin to now
+        let moving = self.fingers.iter().any(|f| f.id == id && f.caret.is_some());
+        let space = self.fingers.iter().any(|f| f.id == id && f.from == Cap::Space);
+        let out = if moving || !space { self.slide(id, p, now) } else { vec![] };
+        let Some(i) = self.fingers.iter().position(|f| f.id == id) else { return out };
         let f = self.fingers.remove(i);
         self.release();
+        if f.caret.is_some() {
+            // latches that were for one key were for this
+            self.mods[CTRL].used();
+            if !self.mods[SHIFT].auto {
+                self.mods[SHIFT].used();
+            } else {
+                // the cursor is elsewhere now: that a sentence begins there, nobody knows
+                self.mods[SHIFT] = Modifier::default();
+            }
+            self.ended = false;
+            return out;
+        }
         if f.done || f.wrote {
-            return vec![];
+            return out;
         }
         if let Some(c) = &f.choices {
             return self.write(Cap::Char(c.of[c.chosen]), f.with);
@@ -503,7 +567,7 @@ impl Keyboard {
         }
         if self.drawn == Kind::Text {
             if cap == Cap::Space && self.ended && !self.mods[SHIFT].on() {
-                self.mods[SHIFT].latch = Latch::Once;
+                (self.mods[SHIFT].latch, self.mods[SHIFT].auto) = (Latch::Once, true);
             }
             self.ended = matches!(cap, Cap::Char('.' | '!' | '?'));
         }
@@ -587,6 +651,13 @@ impl Keyboard {
     }
 
     // ------------------------------------------------ the picture
+    /// Where the space bar is, for tests of pages.
+    #[cfg(test)]
+    pub fn space(&self) -> Vec2 {
+        let m = self.m.unwrap();
+        self.places(&m).into_iter().find(|p| p.cap == Cap::Space).unwrap().face.center()
+    }
+
     /// Draws it, as far as it is up, and returns the height it covers now.
     pub fn draw(&mut self, cx: &Cx, out: &mut Out) -> f32 {
         self.m = Some(cx.m);
@@ -685,6 +756,7 @@ impl Keyboard {
             Cap::Named(_, w) => (w.into(), if w.chars().count() == 1 { t.text.name_dot } else { t.text.body_dot }, ink),
             Cap::Ctrl => ("Ctrl".into(), t.text.body_dot, ink),
             Cap::Alt => ("Alt".into(), t.text.body_dot, ink),
+            Cap::Space if self.fingers.iter().any(|f| f.caret.is_some()) => ("←  →".into(), t.text.name_dot, ink),
             Cap::Space => (self.lang.name().into(), t.text.body_dot, dim),
             Cap::To(Pg::Letters) => ("ABC".into(), t.text.body_dot, ink),
             Cap::To(Pg::Signs) => ("?123".into(), t.text.body_dot, ink),
