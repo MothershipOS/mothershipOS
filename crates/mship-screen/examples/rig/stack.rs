@@ -1,6 +1,7 @@
 //! `rig stack <folder with the built programs>`: everything that runs on a phone for the screen, as it is there, mship-screen,
 //! mothershipd, mship-home, mship-launch, mship-presenter and mship-inputd, with [`crate::vmm`] in place of crosvm.
 
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,7 @@ use crate::{Eye, Fake, PANEL, Systemd, lent, nodes, say, until};
 
 const VM: &str = "rig-vm";
 const SECOND_VM: &str = "rig-two";
+const HOME_LOG: &str = "/tmp/rig/home.log";
 const PROGRAMS: &str = "mship-screen mothershipd mship-system mship-home mship-launch mship-presenter mship-inputd";
 
 fn sh(script: &str) {
@@ -110,8 +112,65 @@ fn home(sd: &mut Systemd) {
     let input: libc::gid_t = groups.lines().find_map(|l| l.strip_prefix("input:")?.split(':').nth(1)?.parse().ok()).expect("a group input");
     let user = move || unsafe { libc::setgroups(1, &input) == 0 && libc::setgid(1000) == 0 && libc::setuid(1000) == 0 };
     unsafe { c.pre_exec(move || if user() { Ok(()) } else { Err(std::io::Error::last_os_error()) }) };
+    c.stderr(std::fs::File::options().create(true).append(true).open(HOME_LOG).unwrap());
     c.env("XDG_RUNTIME_DIR", "/run/mship-session").env("MSHIP_PANEL", PANEL).env("HOME", "/tmp/home").arg("--panel");
     sd.start("ui", &mut c);
+}
+
+/// How many lines of the home screen's log have all of these in them.
+fn logged(words: &[&str]) -> usize {
+    std::fs::read_to_string(HOME_LOG).unwrap().lines().filter(|l| words.iter().all(|w| l.contains(w))).count()
+}
+
+/// A process that stands still except in [`Still::step`]; it runs on when this is dropped.
+struct Still(i32);
+
+impl Still {
+    fn new(pid: u32) -> Still {
+        let s = Still(pid as i32);
+        s.signal(libc::SIGSTOP);
+        s
+    }
+
+    fn signal(&self, what: i32) {
+        assert_eq!(unsafe { libc::kill(self.0, what) }, 0);
+    }
+
+    /// It runs for a moment: too short for a commit and the event of its flip.
+    fn step(&self) {
+        self.signal(libc::SIGCONT);
+        std::thread::sleep(Duration::from_millis(1));
+        self.signal(libc::SIGSTOP);
+    }
+
+    /// The next flip event is taken from under its nose: the descriptor of its lease, as we get it, reads from the same queue.
+    fn swallow_flip(&self) {
+        let fds = std::fs::read_dir(format!("/proc/{}/fd", self.0)).unwrap().flatten();
+        let cards = fds.filter(|f| std::fs::read_link(f.path()).is_ok_and(|p| p.starts_with("/dev/dri") && p.to_string_lossy().contains("/card")));
+        // SAFETY: new descriptors that nobody else has
+        let fd = |n: libc::c_long| if n < 0 { panic!("{}", std::io::Error::last_os_error()) } else { unsafe { OwnedFd::from_raw_fd(n as i32) } };
+        let of = fd(unsafe { libc::syscall(libc::SYS_pidfd_open, self.0, 0) });
+        let take = |n: i32| fd(unsafe { libc::syscall(libc::SYS_pidfd_getfd, of.as_raw_fd(), n, 0) });
+        let cards: Vec<OwnedFd> = cards.map(|f| take(f.file_name().to_str().unwrap().parse().unwrap())).collect();
+        assert!(!cards.is_empty(), "it has no lease");
+        until("a flip to swallow", 60.0, || {
+            self.step();
+            // whatever it committed is through by then
+            std::thread::sleep(Duration::from_millis(60));
+            cards.iter().any(|c| {
+                let mut p = libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                let mut b = [0u8; 1024];
+                // SAFETY: the buffer is as long as it is said to be
+                unsafe { libc::poll(&mut p, 1, 0) == 1 && libc::read(p.fd, b.as_mut_ptr().cast(), b.len()) > 0 }
+            })
+        });
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
 }
 
 /// What the VM's programs wrote: for whoever reads a failed run.
@@ -123,6 +182,7 @@ impl Drop for Logs {
             for v in [VM, SECOND_VM] {
                 sh(&format!("cd /var/lib/mothership/vms/{v} && tail -n 25 *.log display.state 2>/dev/null || true"));
             }
+            sh(&format!("tail -n 40 {HOME_LOG} || true"));
         }
     }
 }
@@ -292,4 +352,37 @@ pub fn run(built: &Path) {
     assert!(after > 5.9);
     assert_eq!(client::call(Op::ScreenStatus).unwrap(), json!(false));
     assert_eq!(lent(PANEL).as_deref(), Some(UI));
+
+    // a flip whose event never comes: the picture after the panel is lit, then one in the middle of a movement
+    std::fs::write("/etc/mothership/power.json", json!({"screen_timeout": 0, "sleep": false}).to_string()).unwrap();
+    sd.kill("ui");
+    home(&mut sd);
+    press(&power, 116, 100);
+    until("home, started anew", 120.0, || home_there(&eye) && lent(PANEL).as_deref() == Some(UI));
+    let ui = sd.running["ui"].id();
+    until("the home screen reads the touchscreen", 5.0, || nodes(ui) > 0);
+    std::thread::sleep(Duration::from_secs(2));
+    let lost = ["no flip for"];
+    assert_eq!(logged(&lost), 0, "no flip was lost in all that was before");
+    ask(Op::ScreenSet { on: false });
+    until("dark", 5.0, || eye.now().is_none());
+    let still = Still::new(ui);
+    ask(Op::ScreenSet { on: true });
+    still.swallow_flip();
+    drop(still);
+    until("the log says that the first flip didn't come", 5.0, || logged(&["no flip for", "the first picture since then"]) == 1);
+    until("home after it", 5.0, || home_there(&eye) && nodes(ui) > 0);
+    std::thread::sleep(Duration::from_secs(1));
+    let before = eye.now();
+    touch.tap(140, 627);
+    until("the movement begins", 20.0, || home_there(&eye) && eye.now() != before);
+    let still = Still::new(ui);
+    still.swallow_flip();
+    let stuck = eye.now();
+    drop(still);
+    until("the movement goes on", 5.0, || home_there(&eye) && eye.now() != stuck);
+    until("the log says that a flip didn't come", 5.0, || logged(&lost) == 2);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(logged(&lost), 2, "and no other one");
+    say("a flip's event swallowed, right after the panel is lit and in a movement: the home screen goes on");
 }
