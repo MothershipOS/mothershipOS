@@ -1,0 +1,21 @@
+[Unit]
+Description=mothershipOS displays (mship-screen: lends them to the home screen and the VMs)
+# the text console's login would draw on the panel
+After=getty@tty1.service
+Conflicts=getty@tty1.service
+# never given up: the phone has no other way to show anything
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+# the boot logo fades out before the panel is taken from it; the home screen fades in (mship-home.service)
+ExecStartPre=/usr/local/sbin/mship-system splash-out
+ExecStart=/usr/local/sbin/mship-screen
+# the card stays open while it restarts: whoever shows something goes on showing it
+FileDescriptorStoreMax=4
+Restart=always
+RestartSec=200ms
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=graphical.target

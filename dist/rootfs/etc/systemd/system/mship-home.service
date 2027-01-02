@@ -1,19 +1,30 @@
 [Unit]
-Description=mothershipOS home screen (mship-home), started again after a crash
-# no After=mship-sway.service: that is "started" only once this is on the screen (splash-in waits for it).
-# The file goes with sway; the next sway writes it again and mship-home.path starts this
-ConditionPathExists=/run/mship-wayland/home.env
-# never given up: the phone has no other screen
+Description=mothershipOS home screen (mship-home)
+# no Requires: it finds a restarted mship-screen again, and keeps what it has meanwhile
+Wants=mship-screen.service
+After=mship-screen.service
+# never given up: the phone has no other screen. After three that showed nothing mship-screen says so on the panel
 StartLimitIntervalSec=0
 
 [Service]
 User=mship
 WorkingDirectory=~
-Environment=XDG_RUNTIME_DIR=/run/mship-wayland
-EnvironmentFile=/run/mship-wayland/home.env
+RuntimeDirectory=mship-session
+RuntimeDirectoryMode=0700
+# the VMs' programs have their sockets there too
+RuntimeDirectoryPreserve=yes
+Environment=XDG_RUNTIME_DIR=/run/mship-session
+EnvironmentFile=-/usr/share/mothership/session.env
+ExecStartPre=+/usr/local/sbin/mship-system session-setup
 ExecStart=/usr/local/bin/mship-home
+ExecStartPost=+/usr/local/sbin/mship-system splash-in
 Restart=always
 RestartSec=2
-# a crash, or the kernel OOM-killing one of them, doesn't end what was started from here: the GTK shell's pages
+RestartSteps=4
+RestartMaxDelaySec=20
+# a crash, or the kernel OOM-killing one of them, doesn't end what was started from here
 KillMode=process
 OOMPolicy=continue
+
+[Install]
+WantedBy=graphical.target

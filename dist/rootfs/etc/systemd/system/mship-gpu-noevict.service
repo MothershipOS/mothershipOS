@@ -2,7 +2,7 @@
 Description=mothershipOS: keep GPU buffers out of swap (msm eviction off)
 # With swap present, the msm driver may evict GEM buffers to it. VMs map their GPU buffers into the guest
 # (native context, zero-copy scanout); KVM faulting on an evicted buffer kills the VM. The swap file is for VM RAM.
-Before=var-lib-mothership-swapfile.swap mship-sway.service
+Before=var-lib-mothership-swapfile.swap mship-screen.service
 DefaultDependencies=no
 
 [Service]
