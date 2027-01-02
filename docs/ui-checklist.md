@@ -180,10 +180,10 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Hardware overview (on the Phone page)
 
-- [ ] Per VM with vm.json (by id): name and the groups assigned to it, by label | `handover.assoc{group:"host" or id}`, `handles.groups[].label` | vm.rs:64 | `nothing assigned`; assigned, not "holds now"
-- [ ] mothershipOS last, with what it keeps | assoc = `host` or absent | vm.rs:71 | left out when it has nothing
-- [ ] Tap a VM's row: its page | - | vm.rs:78 |
-- [ ] `Every running VM shares: A, B.` | `handles.handles[]` with `lend="every_vm"`, `label` | vm.rs:88 | omitted if none
+- [x] Per VM with vm.json (by id): name and the groups assigned to it, by label | `handover.assoc{group:"host" or id}`, `handles.groups[].label` | vm.rs:64 | `nothing assigned`; assigned, not "holds now"; new: ui/pages/hardware.rs; what is lent now is bright
+- [x] mothershipOS last, with what it keeps | assoc = `host` or absent | vm.rs:71 | left out when it has nothing; new: ui/pages/hardware.rs, then the VMs without hardware
+- [x] Tap a VM's row: its page | - | vm.rs:78 | new: ui/pages/hardware.rs, opens its hardware
+- [x] `Every running VM shares: A, B.` | `handles.handles[]` with `lend="every_vm"`, `label` | vm.rs:88 | omitted if none; new: ui/pages/hardware.rs
 - [ ] Follows changes | topics `handover`, `handles`, `vms` | settings.rs:75 |
 
 ## Self check
@@ -224,27 +224,27 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## Store
 
-- [ ] Opens from Home, from its search (already filled in), or `--page store[:<search>]` | - | store.rs:199 | search not focused on opening
-- [ ] The store's VMs in its order, loaded on opening and by the header's Reload | `store.list` → `{url, vms[], error?}` | store.rs:158,163 | `Loading…`; not polled
-- [ ] Field "Search VMs": filters as typed over name, id, summary, description (trimmed, no case) | - | store.rs:25,200 |
-- [ ] "Updates" section on top: VMs with an update and no job running | `store.status.updates[]` | store.rs:130,203 | hidden when empty
-- [ ] Per VM: icon (48 px), name, two lines of state; a fallback icon | `icon` = local file path (svg, png, jpg, webp) | store.rs:65,133 |
-- [ ] Not installed: `version · size · summary`, Install | `store.install vm=<id>` → StoreStatus | store.rs:61 | empty parts left out; size `N.N GB` from 1 GiB, else `N MB`. BUG: unknown size 0 reads `1 MB`
-- [ ] Installed and current: `installed <v> · up to date` | `installed{id:version}` | store.rs:56 | no button
-- [ ] Update: `installed <v> · <new> available · size`, Update | `store.install vm=<id>` | store.rs:57 | variants: `installed (version unknown) · …`; same version `a newer <v> available`; no new version number `a new version`
-- [ ] Phone lacks programs: `can't be installed: missing on the phone: a, b` | `vms[].missing[]` | store.rs:53 | no button; an installed, current one still shows as installed
-- [ ] Downloading: `downloading N % · X of Y`, or `downloading…` | `jobs[id]{phase="downloading",done,total}` | store.rs:45 | no button; there is no cancel
-- [ ] Installing: `installing · <installer's line>` | `phase="installing"`, `detail` | store.rs:48 |
-- [ ] Failed: `failed: <why>`, Retry | `phase="failed"`; `store.install` again | store.rs:47 |
-- [ ] Install or Update starts without a question; toast `Installing <name>…` | errors: `… is being installed already`, `… is running: stop it first`, `not enough space: <id> needs about N GB free`, `the store has no <id>` | store.rs:75 |
-- [ ] Tap a VM: dialog with name, description (else summary), its state, Close and Install/Update/Retry | - | store.rs:84 |
-- [ ] Progress follows | `store.status` at once and every 2 s while open; redrawn only if changed | store.rs:238 | errors silent; goes on while the page is closed (mothershipd)
-- [ ] `Checked for updates at HH:MM` | `status.checked` (unix s, 0: none) | store.rs:113 |
-- [ ] Empty: `The store has no VMs`; no match: `Nothing found` | - | store.rs:128 |
-- [ ] Unreachable: `Can't reach the store` / `No store set` with the error | `list.error`, `list.url` | store.rs:121 | BUG: a failed request (no mothershipd) says `No store set`
-- [ ] "Store" row: its address | `list.url` | store.rs:119,209 | `not set: tap to set the store's address`
-- [ ] Tap it: dialog "Store address", "A vmstore server, e.g. https://vmstore.example.org. Empty: mothershipOS's own store.", Cancel / Save | `store.set url=<http(s)://host[:port][/path] or "">`, then `store.list` | store.rs:170 | URL keyboard; a bad one is a toast
-- [ ] "Needs attention" rows (see Self check) | `check.run` | store.rs:206 |
+- [x] Opens from Home, from its search (already filled in), or `--page store[:<search>]` | - | store.rs:199 | search not focused on opening; new: ui/pages/store.rs
+- [x] The store's VMs in its order, loaded on opening and by the header's Reload | `store.list` → `{url, vms[], error?}` | store.rs:158,163 | `Loading…`; not polled; new: ui/pages/store.rs, in the store's order within Updates, New, Installed; a list that fails keeps the old one
+- [x] Field "Search VMs": filters as typed over name, id, summary, description (trimmed, no case) | - | store.rs:25,200 | new: ui/pages/store.rs
+- [x] "Updates" section on top: VMs with an update and no job running | `store.status.updates[]` | store.rs:130,203 | hidden when empty; new: ui/pages/store.rs
+- [x] Per VM: icon (48 px), name, two lines of state; a fallback icon | `icon` = local file path (svg, png, jpg, webp) | store.rs:65,133 | new: ui/pages/store.rs, 52 px
+- [x] Not installed: `version · size · summary`, Install | `store.install vm=<id>` → StoreStatus | store.rs:61 | empty parts left out; size `N.N GB` from 1 GiB, else `N MB`. BUG: unknown size 0 reads `1 MB`; new: ui/pages/store.rs, size first, left out when unknown; the version is on its page
+- [x] Installed and current: `installed <v> · up to date` | `installed{id:version}` | store.rs:56 | no button; new: ui/pages/store.rs; "the store wasn't read yet" before the first check
+- [x] Update: `installed <v> · <new> available · size`, Update | `store.install vm=<id>` | store.rs:57 | variants: `installed (version unknown) · …`; same version `a newer <v> available`; no new version number `a new version`; new: ui/pages/store.rs; not offered while the VM runs: it says to stop it first, its page has the button
+- [x] Phone lacks programs: `can't be installed: missing on the phone: a, b` | `vms[].missing[]` | store.rs:53 | no button; an installed, current one still shows as installed; new: ui/pages/store.rs, the fix is on its page
+- [x] Downloading: `downloading N % · X of Y`, or `downloading…` | `jobs[id]{phase="downloading",done,total}` | store.rs:45 | no button; there is no cancel; new: ui/pages/store.rs, liquid in the tile
+- [x] Installing: `installing · <installer's line>` | `phase="installing"`, `detail` | store.rs:48 | new: ui/pages/store.rs
+- [x] Failed: `failed: <why>`, Retry | `phase="failed"`; `store.install` again | store.rs:47 | new: ui/pages/store.rs, curl's numbers as sentences
+- [x] Install or Update starts without a question; toast `Installing <name>…` | errors: `… is being installed already`, `… is running: stop it first`, `not enough space: <id> needs about N GB free`, `the store has no <id>` | store.rs:75 | new: ui/pages/store.rs, no toast: the row says it, refusals too
+- [x] Tap a VM: dialog with name, description (else summary), its state, Close and Install/Update/Retry | - | store.rs:84 | new: ui/pages/store.rs, a page (StoreVm)
+- [x] Progress follows | `store.status` at once and every 2 s while open; redrawn only if changed | store.rs:238 | errors silent; goes on while the page is closed (mothershipd); new: the app asks every 2 s while something installs and the screen is seen
+- [x] `Checked for updates at HH:MM` | `status.checked` (unix s, 0: none) | store.rs:113 | new: ui/pages/store.rs, "Looked for updates N minutes ago"
+- [x] Empty: `The store has no VMs`; no match: `Nothing found` | - | store.rs:128 | new: ui/pages/store.rs
+- [x] Unreachable: `Can't reach the store` / `No store set` with the error | `list.error`, `list.url` | store.rs:121 | BUG: a failed request (no mothershipd) says `No store set`; new: ui/pages/store.rs, three different sentences
+- [x] "Store" row: its address | `list.url` | store.rs:119,209 | `not set: tap to set the store's address`; new: ui/pages/store.rs
+- [x] Tap it: dialog "Store address", "A vmstore server, e.g. https://vmstore.example.org. Empty: mothershipOS's own store.", Cancel / Save | `store.set url=<http(s)://host[:port][/path] or "">`, then `store.list` | store.rs:170 | URL keyboard; a bad one is a toast; new: ui/pages/store.rs, a sheet; a wrong one is refused in it
+- [x] "Needs attention" rows (see Self check) | `check.run` | store.rs:206 | new: ui/pages/store.rs, check::Notice
 
 ## A VM's page
 
@@ -276,18 +276,18 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 
 ## A VM's hardware
 
-- [ ] `With this VM: <test result>.` | - (`vm-tests.json` + the installed record): `not tested on this phone`, `tested on this phone`, `…, doesn't work: <groups>`, `…, not tried by a person yet: <groups>` | vm.rs:184; crates/mship-core/src/check.rs:154 |
-- [ ] `A VM gets its devices while it runs, the screen while it is shown; holding the <key> for N s brings the screen back.` | - | vm.rs:183 | last part only with a home key
-- [ ] `Every VM shares: A, B.` | handles with `lend="every_vm"` | vm.rs:181 |
-- [ ] "Use as the phone" `screen, buttons, sound, cameras, location, cellular, Wi-Fi, Bluetooth, NFC, USB` | on: `handover.assign item=<group> owner=<id>` for every group it can have except `display-ext`, `internet` | vm.rs:114 | on when it has all of those. BUG: toasts `<name> is the phone` before any answer
-- [ ] ... switched off | `handover.assign owner="host"` for every group assigned to the VM | vm.rs:124 | takes `display-ext` and `internet` back too
-- [ ] Folding categories, which stay open through updates | `Screen & buttons` [display, buttons]; `Sound` [speaker, earpiece, headset, microphone]; `Network` [wifi-2g, wifi-5g, cellular, bluetooth, nfc, internet, usb]; `Camera & location` [cameras, location]; `External display` [display-ext]; `Other` [the rest] | vm.rs:20,130 | empty categories left out
-- [ ] Category summary: `not present` / `this VM` / `mothershipOS` / another VM's name / `mixed` | owners of its `present` groups | vm.rs:138 |
-- [ ] Switch per group: label and icon | `handover.assign item=<name> owner=<id or "host">`; on = `assoc[name]=id` | vm.rs:156,172 | icon from mothershipd, unknown names get a generic one
-- [ ] Its line when this VM has it: `this VM · <state>` | `states[name]` of this VM: `refused, not lent now, lent, waiting for the VM's driver, lent, can't be checked, connected, not used yet, working`, plus `: why` | vm.rs:160; crates/mship-core/src/handle.rs:379 | `this VM` without a state; 3 lines
-- [ ] ... when it can't go there: why, and the switch disabled | `mship_core::handle::can_lend(group, handles, vm.json)`: `<label>: not there now` or the handle's `why`, `the VM needs <contract> <v>, this phone has <v>`, `the VM has no place for it (no <contract> slot in its vm.json)` | vm.rs:110,162 | still switchable off if this VM has it
-- [ ] ... else `<owner> has it` | `assoc` | vm.rs:164 |
-- [ ] A refused change is a toast and the switch goes back | error `<label> can't go to <owner>: <why>` | vm.rs:49 |
+- [x] `With this VM: <test result>.` | - (`vm-tests.json` + the installed record): `not tested on this phone`, `tested on this phone`, `…, doesn't work: <groups>`, `…, not tried by a person yet: <groups>` | vm.rs:184; crates/mship-core/src/check.rs:154 | new: ui/pages/hardware.rs
+- [x] `A VM gets its devices while it runs, the screen while it is shown; holding the <key> for N s brings the screen back.` | - | vm.rs:183 | last part only with a home key; new: ui/pages/hardware.rs
+- [x] `Every VM shares: A, B.` | handles with `lend="every_vm"` | vm.rs:181 | new: ui/pages/hardware.rs
+- [x] "Use as the phone" `screen, buttons, sound, cameras, location, cellular, Wi-Fi, Bluetooth, NFC, USB` | on: `handover.assign item=<group> owner=<id>` for every group it can have except `display-ext`, `internet` | vm.rs:114 | on when it has all of those. BUG: toasts `<name> is the phone` before any answer; new: ui/pages/hardware.rs, "Is the phone", done after every answer
+- [x] ... switched off | `handover.assign owner="host"` for every group assigned to the VM | vm.rs:124 | takes `display-ext` and `internet` back too; new: ui/pages/hardware.rs, leaves display-ext and internet; asks first when the VM runs
+- [x] Folding categories, which stay open through updates | `Screen & buttons` [display, buttons]; `Sound` [speaker, earpiece, headset, microphone]; `Network` [wifi-2g, wifi-5g, cellular, bluetooth, nfc, internet, usb]; `Camera & location` [cameras, location]; `External display` [display-ext]; `Other` [the rest] | vm.rs:20,130 | empty categories left out; new: ui/pages/hardware.rs, always open, as tiles
+- [x] Category summary: `not present` / `this VM` / `mothershipOS` / another VM's name / `mixed` | owners of its `present` groups | vm.rs:138 | new: left out: each tile says who has it
+- [x] Switch per group: label and icon | `handover.assign item=<name> owner=<id or "host">`; on = `assoc[name]=id` | vm.rs:156,172 | icon from mothershipd, unknown names get a generic one; new: ui/pages/hardware.rs, a tile; asks first when a running VM has it now
+- [x] Its line when this VM has it: `this VM · <state>` | `states[name]` of this VM: `refused, not lent now, lent, waiting for the VM's driver, lent, can't be checked, connected, not used yet, working`, plus `: why` | vm.rs:160; crates/mship-core/src/handle.rs:379 | `this VM` without a state; 3 lines; new: ui/pages/hardware.rs, short on the tile, the reason below; nothing when it simply works
+- [x] ... when it can't go there: why, and the switch disabled | `mship_core::handle::can_lend(group, handles, vm.json)`: `<label>: not there now` or the handle's `why`, `the VM needs <contract> <v>, this phone has <v>`, `the VM has no place for it (no <contract> slot in its vm.json)` | vm.rs:110,162 | still switchable off if this VM has it; new: ui/pages/hardware.rs, named once under "Not for <VM>"
+- [x] ... else `<owner> has it` | `assoc` | vm.rs:164 | new: ui/pages/hardware.rs
+- [x] A refused change is a toast and the switch goes back | error `<label> can't go to <owner>: <why>` | vm.rs:49 | new: ui/pages/hardware.rs, at the tile, no toast
 
 ## Terminal
 
