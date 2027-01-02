@@ -191,6 +191,8 @@ pub struct App {
     minute: Option<u8>,
     /// when the store is asked again while it installs
     store_at: Option<f64>,
+    /// nothing of ours was on the screen yet: the splash waits for it, seen or not
+    owed: bool,
     /// it was said how to come back from a VM: once, at the first Show
     told: bool,
 }
@@ -238,6 +240,7 @@ impl App {
             moving: false,
             minute: None,
             store_at: None,
+            owed: true,
             told: false,
         }
     }
@@ -258,6 +261,16 @@ impl App {
     /// since the last call
     pub fn wishes(&mut self) -> Vec<Wish> {
         std::mem::take(&mut self.wishes)
+    }
+
+    /// The last frame's scene is on the screen.
+    pub fn drew(&mut self) {
+        self.owed = false;
+    }
+
+    /// The screen has nothing of ours (any more): the next frame has a scene, whether anybody sees it or not.
+    pub fn owe(&mut self) {
+        self.owed = true;
     }
 
     /// A page of the GTK shell has ended: what was set there may be different now.
@@ -358,6 +371,10 @@ impl App {
     fn down(&mut self, p: Vec2, now: f64) {
         let caught = self.scroll().hold();
         let hit = self.hits.iter().rev().find(|h| h.at(p)).cloned();
+        // a question on a pill: a touch anywhere else takes it back
+        if !matches!(&hit, Some(Hit { act: Act::AskStop(id) | Act::Stop(id), .. }) if self.home.asks(id)) {
+            self.home.unask();
+        }
         let bare = hit.as_ref().is_none_or(|h| h.act == Act::Nothing);
         let mode = match self.room() {
             Some(r) if bare && r.contains(p) => Mode::Raw,
@@ -490,6 +507,9 @@ impl App {
     }
 
     fn back(&mut self, now: f64) {
+        if self.home.unask() {
+            return;
+        }
         self.with_live(now, |p, cx, fx| fx.close |= !p.back(cx, fx));
     }
 
@@ -523,6 +543,7 @@ impl App {
     fn open(&mut self, page: Box<dyn Page>, origin: Origin) {
         self.close_sheet();
         self.hush();
+        self.home.unask();
         self.serial += 1;
         self.scroll().fling(0.0);
         self.sheet = Some(Sheet::new(page, origin, self.serial));
@@ -536,6 +557,7 @@ impl App {
             return;
         }
         self.hush();
+        self.home.unask();
         let mut under = None;
         if self.sheet.as_ref().is_some_and(|s| !s.closing && matches!(s.origin, Origin::Pill(_))) {
             under = self.sheet.take();
@@ -610,7 +632,11 @@ impl App {
                 }
             }
             Act::Start(vm) => self.vm_op(vm.clone(), Op::VmStart { vm }, Some(State::Starting)),
-            Act::Stop(vm) => self.vm_op(vm.clone(), Op::VmStop { vm }, Some(State::Stopping)),
+            Act::AskStop(vm) => self.home.ask(&vm, now),
+            Act::Stop(vm) => {
+                self.home.unask();
+                self.vm_op(vm.clone(), Op::VmStop { vm }, Some(State::Stopping));
+            }
             Act::Wake(vm) => self.vm_op(vm.clone(), Op::VmWake { vm, reason: Default::default() }, None),
             Act::Sleep(vm) => self.vm_op(vm.clone(), Op::VmSleep { vm, by_guest: false, alarm_ms: None }, None),
             Act::Show(vm) => {
@@ -835,7 +861,7 @@ impl App {
         self.dirty |= crate::icons::collect();
         self.learn(now);
         self.subscribe();
-        if !self.model.seen {
+        if !self.model.seen && !self.owed {
             if self.finger.take().is_some_and(|f| f.mode == Mode::Raw) {
                 self.finger_to(Input::Cancel, now);
             }
@@ -843,6 +869,7 @@ impl App {
             self.presses.clear();
             self.hits.clear();
             return Frame { scene: None, next: Next::Idle };
+            self.home.unask();
         }
 
         let mut out = Out::default();

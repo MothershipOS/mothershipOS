@@ -8,19 +8,28 @@ use super::kit::{Act, Cx, Out};
 use super::layout::{Line, height};
 use crate::input::{Input, Key};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Field {
     /// each letter with a number of its own: it keeps its drops whatever is typed around it
     text: Vec<(char, u32)>,
     next: u32,
     caret: usize,
     max: usize,
+    /// a password: a dot for each letter
+    pub masked: bool,
+}
+
+/// What is typed is nobody's business: it may be a password.
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Field({} letters)", self.text.len())
+    }
 }
 
 impl Field {
     pub fn new(text: &str, max: usize) -> Field {
         let text: Vec<(char, u32)> = clean(text).chars().take(max).zip(0..).collect();
-        Field { caret: text.len(), next: text.len() as u32, text, max }
+        Field { caret: text.len(), next: text.len() as u32, text, max, masked: false }
     }
 
     pub fn text(&self) -> String {
@@ -62,7 +71,8 @@ impl Field {
     pub fn draw(&self, cx: &Cx, out: &mut Out, r: Rect, name: &str, hint: &str, focused: bool, act: Act) {
         let t = cx.theme;
         let (face, dot) = (Face::Regular, t.text.name_dot);
-        let wide = |t: &[(char, u32)]| measure(&t.iter().map(|l| l.0).collect::<String>(), face, dot, cx.m.scale).x;
+        let shown = |t: &[(char, u32)]| t.iter().map(|l| if self.masked { '•' } else { l.0 }).collect::<String>();
+        let wide = |t: &[(char, u32)]| measure(&shown(t), face, dot, cx.m.scale).x;
         let room = r.w - 4.0;
         // the caret stays in sight: as much before it as fits, then what follows
         let mut from = 0;
@@ -70,7 +80,7 @@ impl Field {
             from += 1;
         }
         let to = (from..=self.text.len()).rev().find(|e| wide(&self.text[from..*e]) <= room).unwrap_or(from);
-        let shown: String = self.text[from..to].iter().map(|l| l.0).collect();
+        let shown = shown(&self.text[from..to]);
         let y = r.center().y - height(&cx.m, face, dot) / 2.0;
         if self.text.is_empty() {
             let l = super::layout::lines(&cx.m, hint, vec2(r.x + 2.0, r.center().y - height(&cx.m, face, t.text.body_dot) / 2.0), face, t.text.body_dot, r.w, 1);
@@ -96,6 +106,20 @@ impl Field {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_is_neither_drawn_nor_printed() {
+        let mut f = Field::new("hunter2", 20);
+        f.masked = true;
+        let (m, t) = (Default::default(), mship_liquid::theme::Theme::default());
+        let screen = crate::ui::Screen { px: (1080, 2160), top_inset_px: 0 };
+        let cx = Cx { model: &m, theme: &t, m: super::super::layout::Metrics::new(screen, &t), now: 0.0, dt: 0.0, presses: &[] };
+        let mut out = Out::default();
+        f.draw(&cx, &mut out, rect(0.0, 0.0, 300.0, 50.0), "pw", "", true, Act::Nothing);
+        let all: String = out.items.iter().filter_map(|i| if let mship_liquid::scene::Item::Text(t) = i { Some(t.text.clone()) } else { None }).collect();
+        assert_eq!(all, "•".repeat(7));
+        assert!(f.text() == "hunter2" && !format!("{f:?}").contains("hunter"));
+    }
 
     #[test]
     fn typing_moving_and_deleting() {

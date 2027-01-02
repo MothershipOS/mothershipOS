@@ -27,6 +27,8 @@ pub enum Act {
     Sleep(String),
     Stop(String),
     /// the VM's page
+    /// a pill asks whether its VM is to be stopped
+    AskStop(String),
     Edit(String),
     Settings,
     /// a full page; one that is open already is gone back to

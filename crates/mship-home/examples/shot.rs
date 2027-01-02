@@ -23,7 +23,7 @@ use mship_liquid::offscreen::Offscreen;
 use mship_liquid::scene::{Item, Layer, Scene};
 use mship_liquid::theme::Theme;
 
-const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "failed", "battery-charging", "battery-low", "battery-full"];
+const SCENES: &[&str] = &["home-0", "home-1", "home-3", "home-8", "home-long-names", "home-stop-ask", "home-stop-ask-long", "home-stopping", "all-states", "vm-page", "rename", "vm-off", "vm-long", "rename-long", "remove", "add", "power", "toast", "failed", "battery-charging", "battery-low", "battery-full"];
 
 struct Hand {
     plan: Vec<(f64, Do)>,
@@ -100,6 +100,9 @@ fn home(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "home-3" => ("3", vec![], 2.0),
         "home-8" => ("8", vec![(0.8, Do::Swipe(vec2(150.0, 600.0), vec2(0.0, -120.0), 0.3))], 4.0),
         "home-long-names" => ("long", vec![], 2.0),
+        "home-stop-ask" => ("3", vec![(0.8, Do::Tap(Act::AskStop("pixelos".into())))], 2.8),
+        "home-stop-ask-long" => ("long", vec![(0.8, Do::Tap(Act::AskStop("long".into())))], 2.8),
+        "home-stopping" => ("3", stop("pixelos", 0.8), 3.0),
         "all-states" => ("states", vec![], 2.5),
         "vm-page" => ("3", vec![edit()], 6.0),
         "rename" => ("3", vec![edit(), (2.0, Do::Tap(Act::Page("name"))), (2.5, Do::Type(" at home"))], 5.0),
@@ -115,6 +118,11 @@ fn home(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "failed" => ("8", vec![(0.8, Do::Tap(Act::Start("lab".into()))), (6.0, Do::Tap(Act::Edit("lab".into())))], 8.0),
         _ => return None,
     })
+}
+
+/// The stop drop, then its question.
+fn stop(id: &str, t: f64) -> Vec<(f64, Do)> {
+    vec![(t, Do::Tap(Act::AskStop(id.into()))), (t + 0.9, Do::Tap(Act::Stop(id.into())))]
 }
 
 fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
@@ -138,6 +146,8 @@ fn motion(name: &str) -> Option<(&'static str, Vec<(f64, Do)>, f64)> {
         "scroll" => ("8", vec![(0.6, up(-170.0)), (2.2, up(-220.0)), (4.0, Do::Swipe(vec2(150.0, 300.0), vec2(0.0, 300.0), 0.14))], 6.5),
         "start" => ("3", vec![(0.6, Do::Tap(Act::Start("sailfish".into())))], 7.0),
         "page" => ("3", vec![(0.5, Do::Tap(Act::Edit("ubuntu".into()))), (2.2, Do::Key(Key::Back))], 3.5),
+        // a question taken back, one that is answered
+        "stop" => ("3", [vec![(0.4, Do::Tap(Act::AskStop("ubuntu".into())))], stop("pixelos", 1.6)].into_iter().flatten().collect(), 7.5),
         "pages" => (
             "3",
             vec![
@@ -293,7 +303,7 @@ fn contrast(a: &Args, name: &str, gpu: &mut Offscreen, s: Scene, now: &mut f64) 
 }
 
 fn record(a: &Args, name: &str, gpu: &mut Offscreen) -> Result<(), String> {
-    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start page pages"))?;
+    let (sim, plan, end) = motion(name).ok_or(format!("no motion {name}: tour scroll start stop page pages"))?;
     let mut n = 0;
     let mut pipe = std::io::stdout().lock();
     if a.out != "-" {

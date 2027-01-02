@@ -110,6 +110,7 @@ impl Stage {
 
     /// The renderer's end, its context still current.
     fn forget(&mut self) {
+        self.app.owe();
         self.renderer = None;
     }
 
@@ -167,6 +168,7 @@ impl Stage {
     /// The window has the focus again: whoever had it may have changed the on-screen keyboard.
     fn focused(&self) {
         outside::keyboard(self.keyboard);
+        self.app.drew();
     }
 
     /// Sleep until something comes: on one of `fds` (with what to wait for), the daemon's, the theme's, a page's end, or the
@@ -198,7 +200,7 @@ impl Stage {
             self.pace.spoil();
         }
         // one that has no descriptor is looked after whenever we are awake
-        if own[2..].iter().any(ready) || self.pages.unwatched() {
+        if own[4..].iter().any(ready) || self.pages.unwatched() {
             for _ in 0..self.pages.reap() {
                 self.app.page_closed();
                 self.pace.wake();

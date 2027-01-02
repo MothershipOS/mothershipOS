@@ -106,7 +106,11 @@ impl Run {
 
     pub fn frame(&mut self) -> Frame {
         let wall = Wall { hour: 12, minute: (self.now / 60.0) as u8 % 60, left_s: 60.0 - self.now % 60.0 };
-        self.app.frame(self.screen, self.now, wall)
+        let f = self.app.frame(self.screen, self.now, wall);
+        if f.scene.is_some() {
+            self.app.drew();
+        }
+        f
     }
 
     /// `s` seconds, frame by frame; the last frame.
@@ -230,7 +234,8 @@ impl Run {
     }
 }
 
-/// Everything that can be touched on the open page or sheet is large enough, on the screen and alone.
+/// Everything that can be touched on the open page or sheet is large enough, on the screen and alone, or as a whole on
+/// something larger (a switch on its tile).
 pub fn targets(r: &Run, what: &str) {
     let hits = r.app.hits();
     let page = hits.iter().rposition(|h| h.act == Act::Nothing).unwrap_or_else(|| panic!("{what}: no page"));
@@ -242,7 +247,8 @@ pub fn targets(r: &Run, what: &str) {
         assert!(a.rect.x >= room.x && a.rect.right() <= room.right(), "{what}: {a:?}");
         // what scrolls goes below the bar
         for b in own[i + 1..].iter().filter(|b| b.clip == a.clip) {
-            assert!(!a.rect.overlaps(b.rect), "{what}: {a:?} {b:?}");
+            let whole = a.rect.contains(vec2(b.rect.x, b.rect.y)) && a.rect.right() >= b.rect.right() && a.rect.bottom() >= b.rect.bottom();
+            assert!(!a.rect.overlaps(b.rect) || (whole && a.rect.h > b.rect.h * 1.5), "{what}: {a:?} {b:?}");
         }
     }
 }
@@ -354,6 +360,31 @@ fn behind_a_vm_nothing_is_drawn() {
 #[test]
 fn a_flick_scrolls_to_the_last_pill_clear_of_the_buttons() {
     let mut r = Run::new("8");
+#[test]
+fn the_first_picture_is_drawn_although_nobody_sees_it() {
+    // as the backend asks: a scene that isn't drawn yet is still owed
+    let mut app = App::new(Box::new(Sim::new("3")), Theme::default());
+    let wall = Wall { hour: 12, minute: 0, left_s: 60.0 };
+    app.model.seen = false;
+    app.feed.topic(Topic::Handover, serde_json::json!({"holders": {"display": "/x/pixelos"}, "assoc": {}}));
+    app.learn(0.0);
+    for again in [false, true] {
+        if again {
+            app.owe();
+        }
+        for _ in 0..2 {
+            app.feed.topic(Topic::Handover, serde_json::json!({"holders": {"display": "/x/pixelos"}, "assoc": {}}));
+            app.dirty = true;
+            assert!(app.frame(NIO, 1.0, wall).scene.is_some_and(|s| !s.items.is_empty()));
+            app.feed.topic(Topic::Handover, serde_json::json!({"holders": {"display": "/x/pixelos"}, "assoc": {}}));
+            app.dirty = true;
+        }
+        app.drew();
+        let f = app.frame(NIO, 1.0, wall);
+        assert!(f.scene.is_none() && f.next == Next::Idle, "then it rests");
+    }
+}
+
     for _ in 0..4 {
         r.touch(vec2(150.0, 600.0), vec2(0.0, -300.0));
         r.pass(0.3);
@@ -416,6 +447,146 @@ fn a_closed_page_and_the_way_back_ask_for_the_clocks_form() {
 // ------------------------------------------------ full pages
 
 /// A page with one of everything: fields far down, a slider, a question, an answer to wait for.
+// ------------------------------------------------ stopping from a pill
+
+fn ask(id: &str) -> Act {
+    Act::AskStop(id.into())
+}
+
+fn stop(id: &str) -> Act {
+    Act::Stop(id.into())
+}
+
+fn stops(r: &Run) -> usize {
+    r.asked_for(|o| matches!(o, Op::VmStop { .. }))
+}
+
+#[test]
+fn a_pill_asks_before_it_stops_its_vm_awake_or_asleep() {
+    for id in ["pixelos", "ubuntu"] {
+        let mut r = Run::new("3");
+        r.tap(ask(id));
+        assert!(r.says("Stop?") && stops(&r) == 0 && !r.sheet(), "{id}");
+        r.tap(stop(id));
+        assert!(stops(&r) == 1 && r.says("stopping") && !r.says("Stop?") && !r.has(ask(id)) && !r.has(stop(id)), "{id} {:?}", r.texts());
+        r.pass(5.0);
+        assert!(r.has(Act::Start(id.into())) && !r.has(ask(id)), "{id} is off");
+        assert!(matches!(r.pass(3.0).next, Next::At(t) if t - r.now > 1.0), "and its pill rests");
+    }
+}
+
+#[test]
+fn only_what_runs_has_a_stop_button() {
+    let r = Run::new("states");
+    for (id, can) in [("pixelos", true), ("ubuntu", true), ("sailfish", false), ("debian", false), ("ubuntu-touch", false), ("work", false), ("kids", false)] {
+        assert_eq!(r.has(ask(id)), can, "{id}");
+    }
+}
+
+#[test]
+fn the_question_goes_by_itself_by_back_and_by_a_touch_elsewhere() {
+    for way in 0..4 {
+        let mut r = Run::new("3");
+        r.tap(ask("pixelos"));
+        match way {
+            0 => {
+                r.pass(2.2);
+                assert!(r.says("Stop?"), "3 s are not over");
+                r.pass(0.6);
+            }
+            1 => r.key(Key::Back),
+            2 => r.touch_at(vec2(200.0, 700.0)),
+            // its own pill beside the question
+            _ => {
+                let p = r.app.hits().iter().find(|h| h.act == Act::Nothing).unwrap().rect;
+                r.touch_at(vec2(p.x + 50.0, p.center().y));
+            }
+        }
+        r.pass(0.7);
+        assert!(!r.says("Stop?") && r.has(ask("pixelos")) && stops(&r) == 0 && !r.sheet(), "way {way}");
+    }
+}
+
+#[test]
+fn a_double_tap_stops_nothing() {
+    let mut r = Run::new("3");
+    let p = r.at(&ask("pixelos")).center();
+    for _ in 0..2 {
+        r.app.input(Input::Down(p), r.now);
+        r.pass(0.05);
+        r.app.input(Input::Up(p), r.now);
+        r.pass(0.05);
+    }
+    r.pass(0.3);
+    assert!(stops(&r) == 0 && r.says("Stop?"), "it still asks");
+    r.touch_at(p);
+    assert_eq!(stops(&r), 1, "the same place, a moment later");
+}
+
+#[test]
+fn one_pill_at_a_time_asks() {
+    let mut r = Run::new("3");
+    r.tap(ask("pixelos"));
+    r.tap(ask("ubuntu"));
+    assert!(r.has(ask("pixelos")) && r.has(stop("ubuntu")) && !r.has(stop("pixelos")));
+    r.pass(0.5);
+    assert_eq!(r.texts().iter().filter(|t| *t == "Stop?").count(), 1);
+}
+
+#[test]
+fn a_refused_stop_says_why_and_the_button_is_there_again() {
+    let mut r = Run::new("errors");
+    let id = r.app.model.vms.iter().find(|v| v.running).unwrap().id.clone();
+    r.tap(ask(&id));
+    r.tap(stop(&id));
+    r.pass(1.0);
+    assert!(r.app.toast.is_some() && r.has(ask(&id)) && !r.says("stopping"), "{:?}", r.texts());
+}
+
+#[test]
+fn a_vm_that_does_not_stop_says_so_and_can_be_asked_again() {
+    let mut r = Run::new("1");
+    let list = |busy: Option<&str>, last: Option<&str>| {
+        let v = serde_json::json!({"vm": "pixelos", "name": "PixelOS", "manifest": true, "running": true, "busy": busy, "last_stop": last,
+            "display_mode": null, "output": "", "workspace": 1, "memory_mb": null});
+        serde_json::json!({"vms": [v]})
+    };
+    for (busy, last) in [(Some("stopping"), None), (None, Some("failed"))] {
+        r.app.feed.topic(Topic::Vms, list(busy, last));
+        r.app.dirty = true;
+        r.pass(1.5);
+        assert_eq!(r.has(ask("pixelos")), busy.is_none());
+    }
+    assert!(r.says("didn't stop") && r.has(Act::Show("pixelos".into())));
+    r.tap(ask("pixelos"));
+    assert!(r.says("Stop?") && !r.has(Act::Start("pixelos".into())));
+}
+
+#[test]
+fn a_pill_that_asks_keeps_its_targets_apart() {
+    for scene in ["3", "long"] {
+        let mut r = Run::new(scene);
+        let id = r.app.model.vms.iter().find(|v| v.running).unwrap().id.clone();
+        for asks in [false, true] {
+            if asks {
+                r.tap(ask(&id));
+            }
+            let own = [Act::Edit(id.clone()), if asks { stop(&id) } else { ask(&id) }, Act::Show(id.clone())].map(|a| r.find(&a).unwrap().clone());
+            for (i, a) in own.iter().enumerate() {
+                assert!(a.rect.w >= 47.9 && a.rect.h >= 47.9, "{a:?}");
+                // in every spot of it, it is what the finger hits
+                for k in [vec2(0.5, 0.05), vec2(0.5, 0.95), vec2(0.05, 0.5), vec2(0.95, 0.5)] {
+                    let p = vec2(a.rect.x + a.rect.w * k.x, a.rect.y + a.rect.h * k.y);
+                    assert!(own.iter().enumerate().all(|(j, b)| i == j || !b.at(p)), "{a:?} {p:?}");
+                }
+            }
+        }
+        let name = r.app.model.vm(&id).unwrap().name.clone();
+        let first = name.split(' ').next().unwrap();
+        assert!(r.says(first), "the name stays");
+    }
+}
+
 #[derive(Default)]
 struct Demo {
     log: Rc<RefCell<Vec<String>>>,
@@ -534,14 +705,14 @@ fn back_twice_in_a_hurry_goes_two_levels_up_and_a_page_can_open_while_one_leaves
 #[test]
 fn the_home_screen_never_shines_through_a_page_on_its_way() {
     let mut r = Run::new("3");
-    for a in [Act::Settings, Act::Back] {
+    for a in [Act::Go(Place::Region), Act::Back] {
         r.act(a);
         for _ in 0..90 {
             r.now += 1.0 / 60.0;
             let all = r.frame().scene.unwrap().items;
             let says = |s: &str| all.iter().any(|i| matches!(i, Item::Text(t) if t.text == s));
             let slab = all.iter().any(|i| matches!(i, Item::Glass(g) if g.shapes[0].rect.w > 700.0));
-            assert_eq!(says("PixelOS") && says("Phone"), slab);
+            assert_eq!(says("mothershipOS") && says("Region & time"), slab);
         }
     }
 }

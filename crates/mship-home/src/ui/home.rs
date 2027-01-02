@@ -6,7 +6,7 @@ use mship_liquid::scene::{Face, Ink, Layer, Next};
 use super::Wall;
 use super::kit::{Act, Cx, Out, button, round_button};
 use super::layout::{self, Line};
-use super::pill::Pill;
+use super::pill::{self, Pill};
 use super::scroll::Scroll;
 use crate::model::{Model, State};
 
@@ -14,6 +14,8 @@ use crate::model::{Model, State};
 pub struct Home {
     pub pills: Vec<Pill>,
     pub scroll: Scroll,
+    /// whose pill asks "Stop?", and since when
+    asking: Option<(String, f64)>,
     /// the first list is simply there; later ones grow in
     filled: bool,
 }
@@ -46,7 +48,26 @@ fn summary(m: &Model) -> String {
     s
 }
 
+/// how long a pill asks
+const ASK_S: f64 = 3.0;
+
 impl Home {
+    /// "Stop?" on this pill, on no other.
+    pub fn ask(&mut self, id: &str, now: f64) {
+        if !self.asks(id) {
+            self.asking = Some((id.into(), now));
+        }
+    }
+
+    pub fn asks(&self, id: &str) -> bool {
+        self.asking.as_ref().is_some_and(|(a, _)| a == id)
+    }
+
+    /// True: it did ask.
+    pub fn unask(&mut self) -> bool {
+        self.asking.take().is_some()
+    }
+
     /// Pills for the VMs there are now.
     pub fn sync(&mut self, cx: &Cx) {
         let l = layout::home(&cx.m, cx.theme, cx.model.vms.len());
@@ -62,6 +83,8 @@ impl Home {
             }
         }
         self.filled |= cx.model.known;
+        // it stopped by itself, or nobody answers
+        self.asking.take_if(|(id, t)| cx.now >= *t + ASK_S || !cx.model.vm(id).is_some_and(pill::stops));
         self.scroll.max = l.scroll;
     }
 
@@ -102,6 +125,9 @@ impl Home {
         // from top to bottom, whatever order they came in
         self.pills.sort_by(|a, b| a.y.value.total_cmp(&b.y.value));
         let mut lower = false;
+        if let Some((_, t)) = &self.asking {
+            out.due(Next::At(t + ASK_S));
+        }
         for p in &mut self.pills {
             let Some(v) = cx.model.vm(&p.id) else { continue };
             let y = out.spring(cx, &mut p.y, t.motion.spring_time, 1.0);
@@ -112,7 +138,8 @@ impl Home {
                 out.pop();
                 out.push(layer(-fade, low, fade));
             }
-            p.draw(cx, out, v, r, lift, still);
+            let asked = self.asking.as_ref().filter(|(id, _)| *id == p.id).map(|a| a.1);
+            p.draw(cx, out, v, r, lift, still, asked);
         }
         if cx.model.vms.is_empty() && cx.model.connected && cx.model.known {
             let r = rect(l.empty.x, l.empty.y, l.empty.w, 84.0);

@@ -3,11 +3,11 @@
 
 use mship_core::api::Topic;
 use mship_liquid::anim::Spring;
-use mship_liquid::geom::{Color, Rect, Vec2, rect, vec2};
+use mship_liquid::geom::{Color, Rect, rect, vec2};
 use mship_liquid::scene::{Face, Layer, Material, Next};
 use serde_json::Value;
 
-use super::kit::{Act, CLEAR, Cx, Fx, Out, mix, round_button, smooth};
+use super::kit::{Act, CLEAR, Cx, Fx, Out, round_button, smooth};
 use super::layout;
 use super::place::Place;
 use super::scroll::Scroll;
@@ -153,7 +153,9 @@ impl Full {
         let k = self.k();
         self.scroll.step(cx.dt, t.motion.scroll_friction);
         let all = rect(0.0, 0.0, m.size.x, m.size.y);
-        if k < 1.0 {
+        // also in the first frame of its way back
+        let moves = !self.covers();
+        if moves {
             out.solid(all, 0.0, Color::hex(0x010302ff).alpha(0.45 * k));
             // glass takes the colour of the glass below its middle: this one's is far above the screen, for it covers many
             let slab = rect((1.0 - k) * m.size.x, -3.0 * m.size.y, 2.0 * m.size.x, 4.2 * m.size.y);
@@ -162,56 +164,35 @@ impl Full {
         }
         out.hit(all, false, Act::Nothing);
         let action = self.page.action(cx);
-        let l = layout::page(m, t, &self.page.title(cx), action.is_some());
-        let top = l.back.bottom();
+        let l = layout::page(m, t, &self.page.title(cx), action.is_some(), FADE);
 
         if self.page.fixed() {
-            // no large title: every line counts
-            self.room = Rect { y: top + 6.0, h: (m.size.y - top - 6.0).max(0.0), ..all };
+            let top = l.back.bottom() + 6.0;
+            self.room = Rect { y: top, h: (m.size.y - top).max(0.0), ..all };
             out.push(Layer { clip: Some(self.room), ..Layer::default() });
             self.page.draw(cx, out, self.room);
             out.pop();
             out.focus = None;
-            title(cx, out, self.serial, &l, 1.0, l.small);
         } else {
-            out.push(Layer { clip: Some(Rect { y: top, h: m.size.y - top + FADE, ..all }), feather: FADE, ..Layer::default() });
+            out.push(Layer { clip: Some(Rect { y: l.top, h: m.size.y - l.top + FADE, ..all }), feather: FADE, ..Layer::default() });
             let at = rect(t.layout.margin, l.content - self.scroll.pos, m.size.x - 2.0 * t.layout.margin, 0.0);
             let h = self.page.draw(cx, out, at);
             out.pop();
             // it may be shorter now (an entry is gone, the keyboard went away): then it flows back
             self.scroll.max = (l.content + h + FOOT - m.size.y).max(0.0);
-            self.aim.look(cx, out, &mut self.scroll, (top + FADE, m.size.y - 20.0));
-            // up with the content, smaller and smaller, until it is in the bar
-            let way = (self.scroll.pos / (l.content - top)).clamp(0.0, 1.0);
-            let large = l.title.pos - vec2(0.0, self.scroll.pos.min(0.0));
-            title(cx, out, self.serial, &l, way, vec2(mix(large.x, l.small.x, smooth(way * 2.2)), mix(large.y, l.small.y, way)));
+            self.aim.look(cx, out, &mut self.scroll, (l.top + FADE, m.size.y - 20.0));
         }
         if self.scroll.moving() {
             out.due(Next::Now);
         }
+        out.line("page-title", &self.serial.to_string(), &l.title, cx.ink(t.text.bright));
         round_button(cx, out, l.back, "back", Act::Back);
         if let Some((symbol, act)) = action {
             round_button(cx, out, l.action, symbol, act);
         }
-        if k < 1.0 {
+        if moves {
             out.pop();
         }
-    }
-}
-
-/// The title at `pos`, `way` from its large size to the bar's.
-fn title(cx: &Cx, out: &mut Out, serial: u64, l: &layout::Page, way: f32, pos: Vec2) {
-    let s = mix(1.0, l.shrink, way);
-    // a layer shrinks around the screen's middle
-    let mid = cx.m.size * 0.5;
-    let layer = Layer { scale: s, offset: pos - mid - (l.title.pos - mid) * s, ..Layer::default() };
-    let moved = s != 1.0 || layer.offset.len() > 0.01;
-    if moved {
-        out.push(layer);
-    }
-    out.line("page-title", &serial.to_string(), &l.title, cx.ink(cx.theme.text.bright));
-    if moved {
-        out.pop();
     }
 }
 

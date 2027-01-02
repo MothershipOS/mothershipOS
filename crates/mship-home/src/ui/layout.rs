@@ -118,7 +118,7 @@ fn name_width(t: &Theme) -> f32 {
     l.width_dp - 2.0 * l.margin - l.launch_size - l.touch_min - 2.0 - left
 }
 
-/// A pill: its body, and the two drops that hang on it.
+/// A pill: its body, the launch drop that hangs on it, and the drops on it: edit, and below that stop while its VM runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pill {
     pub body: Rect,
@@ -127,12 +127,20 @@ pub struct Pill {
     pub edit: Rect,
     /// round, like the drops
     pub edit_touch: Rect,
+    pub stop: Rect,
+    pub stop_touch: Rect,
+    /// "Stop?": what the stop drop flows out to
+    pub ask: Rect,
     pub name: Vec<Line>,
     pub state: Vec<Line>,
 }
 
-/// `mark`: room for a small symbol before the state. `out`: 1: the launch drop hangs on it, 0: it is one with the body.
-pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f32), out: f32) -> Pill {
+/// between the middles of the edit and the stop drop: their targets just apart
+const APART: f32 = 50.0;
+const ASK: Vec2 = vec2(112.0, 44.0);
+
+/// `split`: 1: stop hangs below edit, 0: they are one drop. `mark`: room for a small symbol before the state. `out`: 1: the launch drop hangs on it, 0: it is one with the body.
+pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f32), (out, split): (f32, f32)) -> Pill {
     let (l, x) = (&t.layout, &t.text);
     let d = l.launch_size;
     let launch = rect(r.right() - d, r.center().y - d / 2.0, d, d);
@@ -140,7 +148,10 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     // in line with the launch drop, their targets just apart; while that one is part of the pill, alone at the end
     let beside = vec2(launch.center().x - (d + l.touch_min) / 2.0 - 1.0, r.center().y);
     let alone = vec2(r.right() - r.h / 2.0 + 14.0, r.center().y);
-    let edit = Rect::round(alone + (beside - alone) * out, l.edit_size);
+    let mid = alone + (beside - alone) * out;
+    let down = vec2(0.0, APART / 2.0 * split);
+    let (edit, stop) = (Rect::round(mid - down, l.edit_size), Rect::round(mid + down, l.edit_size));
+    let ask = rect(stop.center().x + ASK.y / 2.0 - ASK.x, stop.center().y - ASK.y / 2.0, ASK.x, ASK.y);
     let pad = (r.h - l.icon_size) / 2.0;
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
     let left = icon.right() + GAP;
@@ -162,20 +173,19 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     let y = r.center().y - (tall(&name) + gap + tall(&state)) / 2.0;
     let down = |v: Vec<Line>, y: f32| v.into_iter().map(|l| Line { pos: l.pos + vec2(0.0, y), ..l }).collect::<Vec<_>>();
     let under = y + tall(&name) + gap;
-    Pill { body, icon, launch, edit, edit_touch: Rect::round(edit.center(), l.touch_min), name: down(name, y), state: down(state, under) }
+    let touch = |r: Rect| Rect::round(r.center(), l.touch_min);
+    Pill { body, icon, launch, edit, edit_touch: touch(edit), stop, stop_touch: touch(stop), ask, name: down(name, y), state: down(state, under) }
 }
 
-/// A full page: below the status line a bar with the way back, then its title, then what it shows.
+/// A full page: below the status line a bar with the way back and its title, then what it shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
     pub back: Rect,
     /// a round button at the right, if it has one
     pub action: Rect,
-    /// large, before anything scrolled
     pub title: Line,
-    /// in the bar: its corner, and how much smaller it is there
-    pub small: Vec2,
-    pub shrink: f32,
+    /// what scrolls is seen from here on
+    pub top: f32,
     /// the content's top before anything scrolled
     pub content: f32,
 }
@@ -183,21 +193,20 @@ pub struct Page {
 /// The way back, and a page's own button.
 const BAR: f32 = 48.0;
 
-pub fn page(m: &Metrics, t: &Theme, title: &str, action: bool) -> Page {
+/// `fade`: how long what scrolls fades below the bar.
+pub fn page(m: &Metrics, t: &Theme, title: &str, action: bool, fade: f32) -> Page {
     let (l, x) = (&t.layout, &t.text);
-    let status = m.inset + 6.0 + l.status_height;
-    let back = rect(l.margin - 2.0, status + 4.0, BAR, BAR);
-    let wide = m.size.x - 2.0 * (l.margin + 6.0);
-    let at = vec2(l.margin + 6.0, back.bottom() + 8.0);
-    // a long one is smaller, a very long one cut
-    let fits = |dot: f32| measure(&clean(title), Face::Bold, dot, m.scale).x <= wide;
-    let dot = [x.title_dot, x.title_dot * 0.72].into_iter().find(|d| fits(*d)).unwrap_or(x.name_dot);
-    let title = Line::new(m, &fit(&clean(title), Face::Bold, dot, m.scale, wide), at, Face::Bold, dot);
+    let back = rect(l.margin - 2.0, m.inset + 6.0 + l.status_height + 4.0, BAR, BAR);
     let left = back.right() + 12.0;
-    let room = m.size.x - left - l.margin - if action { BAR + 8.0 } else { 0.0 };
-    let shrink = (x.name_dot * 1.15 / dot).min(room / title.size.x.max(1.0)).min(1.0);
-    let small = vec2(left, back.center().y - title.size.y * shrink / 2.0);
-    Page { back, action: rect(m.size.x - l.margin + 2.0 - BAR, back.y, BAR, BAR), content: title.rect().bottom() + 16.0, title, small, shrink }
+    let wide = m.size.x - left - l.margin - if action { BAR + 8.0 } else { 0.0 };
+    // a long one is smaller, a very long one cut
+    let title = clean(title);
+    let fits = |dot: &f32| measure(&title, Face::Bold, *dot, m.scale).x <= wide;
+    let dot = [x.title_dot * 0.72, x.title_dot * 0.64, x.name_dot * 1.15, x.name_dot * 0.9].into_iter().find(fits).unwrap_or(x.name_dot * 0.9);
+    let line = Line::new(m, &fit(&title, Face::Bold, dot, m.scale, wide), vec2(left, 0.0), Face::Bold, dot);
+    let title = Line { pos: vec2(left, back.center().y - line.size.y / 2.0), ..line };
+    let top = back.bottom() - 4.0;
+    Page { back, action: rect(m.size.x - l.margin + 2.0 - BAR, back.y, BAR, BAR), title, top, content: top + fade }
 }
 
 /// A sheet of this content height, standing on the screen's lower edge.
@@ -249,15 +258,22 @@ mod tests {
             for name in NAMES {
                 for (state, mark) in [("off", 0.0), ("asleep", 20.0), ("on the screen", 0.0), ("the image is damaged: repair it, then try again please", 0.0)] {
                     let r = home(&m, &t, 1).pills[0];
-                    let p = pill(&m, &t, r, name, (state, mark), 1.0);
+                    let p = pill(&m, &t, r, name, (state, mark), (1.0, 1.0));
+                    let off = pill(&m, &t, r, name, (state, mark), (1.0, 0.0));
+                    assert!(off.edit == off.stop && off.name == p.name && off.state == p.state, "a stop button moves no text");
                     let text: Vec<Rect> = p.name.iter().chain(&p.state).map(Line::rect).collect();
                     assert!(!p.name.is_empty() && p.name.len() <= 3 && p.state.len() <= 2);
                     for (i, a) in text.iter().enumerate() {
-                        assert!(inside(*a, r) && !a.overlaps(p.icon) && clear(*a, p.launch) && clear(*a, p.edit_touch), "{s:?} {name} {state} {a:?} {p:?}");
+                        assert!(inside(*a, r) && !a.overlaps(p.icon) && clear(*a, p.launch) && clear(*a, p.edit_touch) && clear(*a, p.stop_touch) && clear(*a, off.edit_touch), "{s:?} {name} {state} {a:?} {p:?}");
                         assert!(text[i + 1..].iter().all(|b| !a.grown(-0.01).overlaps(*b)), "{s:?} {name} {state}");
                     }
-                    assert!(apart(p.launch, p.edit_touch), "{p:?}");
-                    assert!(p.launch.w >= t.layout.touch_min && p.edit_touch.w >= t.layout.touch_min);
+                    for (a, b) in [(p.launch, p.edit_touch), (p.launch, p.stop_touch), (p.edit_touch, p.stop_touch), (p.launch, off.edit_touch)] {
+                        assert!(apart(a, b), "{a:?} {b:?}");
+                    }
+                    // the drops lie on the pill, and the question beside what else can be touched
+                    assert!([p.edit, p.stop].iter().all(|d| (d.center() - vec2(p.body.right() - 58.0, r.center().y)).len() + d.w / 2.0 <= 58.0));
+                    assert!(inside(p.ask, r) && clear(p.ask, p.launch) && clear(p.ask, p.edit_touch) && !p.ask.overlaps(p.icon));
+                    assert!([p.launch, p.edit_touch, p.stop_touch].iter().all(|r| r.w >= t.layout.touch_min));
                 }
             }
         }
@@ -293,20 +309,20 @@ mod tests {
     }
 
     #[test]
-    fn a_pages_title_fits_large_and_in_the_bar() {
+    fn a_pages_title_fits_between_its_buttons() {
         let t = Theme::default();
         for s in SCREENS {
             let m = Metrics::new(s, &t);
             let all = rect(0.0, m.inset, m.size.x, m.size.y - m.inset);
             for name in NAMES {
                 for action in [false, true] {
-                    let p = page(&m, &t, name, action);
-                    let small = rect(p.small.x, p.small.y, p.title.size.x * p.shrink, p.title.size.y * p.shrink);
-                    assert!(inside(p.title.rect(), all) && inside(small, all), "{s:?} {name} {p:?}");
-                    assert!(!small.overlaps(p.back) && (!action || !small.overlaps(p.action)), "{s:?} {name} {p:?}");
-                    assert!(p.title.pos.y >= p.back.bottom() && p.content > p.title.rect().bottom() && p.back.w >= t.layout.touch_min);
+                    let p = page(&m, &t, name, action, 16.0);
+                    let r = p.title.rect();
+                    assert!(inside(r, all) && !r.overlaps(p.back) && (!action || !r.overlaps(p.action)), "{s:?} {name} {p:?}");
+                    assert!(p.content > r.bottom() && p.content > p.back.bottom() && p.back.w >= t.layout.touch_min);
                 }
             }
+            assert_eq!(page(&m, &t, "Performance", false, 16.0).title.dot, t.text.title_dot * 0.72);
         }
     }
 
