@@ -23,14 +23,14 @@ mothershipd ──front, power──► mship-screen ──lease──► mship-
 | Touch and keyboards, for the host | `mship-home`, while it has the panel and it is lit | `backend/evdev.rs` |
 | Touch and keys, for a VM | `mship-inputd`, which grabs them | as its contract says |
 | On-screen keyboard, terminal, every page | `mship-home` | `src/ui`, `src/term` |
-| Idle timeout | `mship-home` knows the last touch and asks mothershipd for `screen_set` | `backend/idle.rs`; the setting is in `/etc/mothership/power.json` |
+| Idle timeout | `mship-home` knows the last touch and asks mothershipd for `screen_set`, without mothershipd mship-screen to switch the panel off. The note goes dark after 3 minutes | `backend/idle.rs`; the setting is in `/etc/mothership/power.json` |
 | Boot logo to home screen | `mship-system splash-out`, `splash-in` | `ExecStartPre` of `mship-screen`, `ExecStartPost` of `mship-home` |
 | Pictures of the screen | `mship screenshot <file>` | `mship-home` draws its scene once more; of a VM there is none |
 | The session's environment | `/usr/share/mothership/session.env` | read by `mship-home.service` and by mothershipd for the VMs |
 
 ## The socket
 `/run/mothership/screen.sock`, one JSON object a line (`proto.rs`), a lease's descriptor in the same packet.
-- Only root and the session's user get in. `front` and `power` are root's. The home screen's name (`.home`) is only for the program
+- Only root and the session's user get in. `front` and `power` are root's; the home screen may only switch the panel off. The home screen's name (`.home`) is only for the program
   `mship-home`.
 - A lease holds one connector, its CRTC and its primary plane. A borrower can't touch another display with it.
 - `mship screen status` and the self check read the same state.
