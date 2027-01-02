@@ -13,6 +13,7 @@
 //! - `many`: 60 networks, 30 Bluetooth devices, 40 VMs in the store
 
 mod bt;
+mod check;
 mod hardware;
 mod phone;
 mod region;
@@ -76,6 +77,7 @@ enum Do {
     ScreenOn,
     /// a group lent a moment ago has got as far as it gets
     Settled,
+    Checked(Ticket),
 }
 
 #[derive(Debug, Clone)]
@@ -331,6 +333,10 @@ impl Sim {
             Do::Bt(what) => self.bt_later(what),
             Do::ScreenOn => self.phone.screen_on = true,
             Do::Settled => {}
+            Do::Checked(ticket) => {
+                let r = to(self.check_report());
+                self.answer(ticket, r);
+            }
         }
     }
 
@@ -453,6 +459,7 @@ impl Sim {
             op @ (Op::RegionStatus | Op::RegionCountries | Op::RegionCountry { .. } | Op::RegionTimezone { .. } | Op::RegionClock24 { .. }) => {
                 self.region_op(op)
             }
+            Op::CheckRun => return self.plan(now + check::CHECK_S, Do::Checked(t)),
             op @ (Op::WifiStatus
             | Op::WifiScan
             | Op::WifiConnect { .. }
@@ -803,7 +810,6 @@ pub(super) mod tests {
             assert!(ask(&mut s, 1.0, op.clone()).unwrap().is_ok(), "{op:?}");
         }
         assert_eq!(vm(&s, "sailfish").unwrap().memory_mb, Some(2048));
-        assert!(ask(&mut s, 1.0, Op::CheckRun).unwrap().is_err());
         assert!(ask(&mut s, 1.0, Op::VmSize { vm: "nobody".into() }).unwrap().is_err());
 
         let t = s.request(Op::VmRepair { vm: id() });
