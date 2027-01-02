@@ -17,7 +17,8 @@ Environment=XDG_RUNTIME_DIR=/run/mship-session
 EnvironmentFile=-/usr/share/mothership/session.env
 ExecStartPre=+/usr/local/sbin/mship-system session-setup
 ExecStart=/usr/local/bin/mship-home
-ExecStartPost=+/usr/local/sbin/mship-system splash-in
+# -: a fade that fails does not end the home screen
+ExecStartPost=-+/usr/local/sbin/mship-system splash-in
 Restart=always
 RestartSec=2
 RestartSteps=4

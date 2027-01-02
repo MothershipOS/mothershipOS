@@ -9,7 +9,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 # the boot logo fades out before the panel is taken from it; the home screen fades in (mship-home.service)
-ExecStartPre=/usr/local/sbin/mship-system splash-out
+# -: a backlight that cannot be set must not leave the phone without a screen
+ExecStartPre=-/usr/local/sbin/mship-system splash-out
 ExecStart=/usr/local/sbin/mship-screen
 # the card stays open while it restarts: whoever shows something goes on showing it
 FileDescriptorStoreMax=4
