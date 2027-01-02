@@ -217,3 +217,45 @@ fn a_users_shell_is_found() {
     let envs: Vec<_> = shell().get_envs().map(|(k, v)| (k.to_owned(), v.map(|v| v.to_owned()))).collect();
     assert!(envs.contains(&("TERM".into(), Some(TERM.into()))) && envs.contains(&("LINES".into(), None)));
 }
+
+#[test]
+fn our_entry_is_the_compiled_source_and_the_keys_are_as_it_says() {
+    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist");
+    let read = |folder: &Path| {
+        let o = Command::new("infocmp").args(["-1", "-x", "-A"]).arg(folder).arg(TERM).output().ok()?;
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // its first line says from which file
+        Some(String::from_utf8(o.stdout).unwrap().lines().skip(1).map(str::to_string).collect::<Vec<_>>())
+    };
+    let made = std::env::temp_dir().join(format!("mship-terminfo-{}", std::process::id()));
+    std::fs::create_dir_all(&made).unwrap();
+    let tic = Command::new("tic").arg("-x").arg("-o").arg(&made).arg(dist.join("terminfo/xterm-256color.ti")).status();
+    let (ours, fresh) = (read(&dist.join("rootfs").join(TERMINFO.trim_start_matches('/'))), tic.is_ok().then(|| read(&made)).flatten());
+    std::fs::remove_dir_all(&made).unwrap();
+    let (Some(ours), Some(fresh)) = (ours, fresh) else { return eprintln!("no ncurses here: not compared") };
+    assert_eq!(ours, fresh);
+    // in the mode a full screen program asks for (smkx)
+    let app = alacritty_terminal::term::TermMode::APP_CURSOR;
+    let (none, shift) = (crate::input::Mods::default(), crate::input::Mods { shift: true, ..Default::default() });
+    for (name, key, mods) in [
+        ("kcuu1", Key::Up, none),
+        ("kcub1", Key::Left, none),
+        ("khome", Key::Home, none),
+        ("kend", Key::End, none),
+        ("kich1", Key::Insert, none),
+        ("kdch1", Key::Delete, none),
+        ("kpp", Key::PageUp, none),
+        ("knp", Key::PageDown, none),
+        ("kcbt", Key::Tab, shift),
+        ("kbs", Key::Backspace, none),
+        ("kf1", Key::F(1), none),
+        ("kf5", Key::F(5), none),
+        ("kf12", Key::F(12), none),
+        ("kf13", Key::F(1), shift),
+        ("kLFT", Key::Left, shift),
+    ] {
+        let b = String::from_utf8(keys::bytes(&Stroke::key(key, mods), app).unwrap()).unwrap();
+        let want = format!("\t{name}={},", b.replace('\x1b', "\\E").replace('\x7f', "^?"));
+        assert!(ours.contains(&want), "{want}");
+    }
+}

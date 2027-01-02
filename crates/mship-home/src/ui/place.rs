@@ -2,6 +2,7 @@
 
 use super::page::Page;
 use super::pages::*;
+use crate::term;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Place {
@@ -40,7 +41,8 @@ impl Place {
         }
     }
 
-    pub fn page(&self) -> Box<dyn Page> {
+    /// `term`: what the terminal's page shows.
+    pub fn page(&self, term: &term::Handle) -> Box<dyn Page> {
         match self {
             Place::Phone => Box::new(phone::Phone::new()),
             Place::Performance => Box::new(performance::Performance::new()),
@@ -60,7 +62,7 @@ impl Place {
             Place::StoreSearch(text) => Box::new(store::Store::new(text)),
             Place::StoreVm(id) => Box::new(store::StoreVm::new(id)),
             Place::VmHardware(id) => Box::new(hardware::VmHardware::new(id)),
-            Place::Terminal => Box::new(terminal::Terminal::new()),
+            Place::Terminal => Box::new(terminal::Terminal::new(term)),
         }
     }
 }

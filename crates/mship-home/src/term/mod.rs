@@ -42,6 +42,37 @@ pub enum Source {
     Canned(Vec<u8>),
 }
 
+impl Source {
+    /// Something to look at, all of it invented.
+    pub fn picture() -> Source {
+        let prompt = "\x1b[1;32mmship@phone\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
+        let mut s = format!("{prompt}seq 60\n");
+        (1..=60).for_each(|i| s += &format!("{i}\n"));
+        s += &format!("{prompt}ls -l\n");
+        for (size, day, name) in [
+            ("4096", "12", "\x1b[1;34mmusic\x1b[0m"),
+            (" 812", "14", "notes.txt"),
+            ("4096", "21", "\x1b[1;34mpictures\x1b[0m"),
+            (" 220", "28", "\x1b[1;32msync.sh\x1b[0m"),
+            ("  11", "30", "\x1b[1;36mtoday\x1b[0m -> notes.txt"),
+        ] {
+            s += &format!("-rw-r--r-- 1 mship mship {size} Nov {day} 09:41 {name}\n");
+        }
+        s += &format!("{prompt}./sync.sh\n\x1b[33mwarning:\x1b[0m 2 files are newer there\n\x1b[31merror:\x1b[0m \x1b[4m192.0.2.7\x1b[0m doesn't answer\n");
+        s += &format!("{prompt}colours\n");
+        for row in [[30, 40], [90, 100]] {
+            (0..8).for_each(|i| s += &format!("\x1b[{}mtext\x1b[0m\x1b[{}m  \x1b[0m ", row[0] + i, row[1] + i));
+            s += "\n";
+        }
+        (0..56).for_each(|i| s += &format!("\x1b[48;2;{};{};{}m ", 20 + i, 60 + 3 * i, 90 + i));
+        s += "\x1b[0m\n\x1b[7m inverse \x1b[0m \x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m \x1b[9mstruck\x1b[0m\n";
+        s += "\u{250c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{252c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2510}\n\u{2502} disk \u{2502} 41 % \u{2502}\n";
+        s += "\u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}\n";
+        s += prompt;
+        Source::Canned(s.replace('\n', "\r\n").into_bytes())
+    }
+}
+
 enum Run {
     /// nothing was opened yet, or it has ended and its page is closed
     None,
@@ -58,6 +89,8 @@ struct Inner {
     run: Run,
     screen: Screen,
     clip: String,
+    /// so many sizes larger than the theme's
+    zoom: i32,
     /// somebody sees it: the page said so in the last frame
     looked: bool,
 }
@@ -72,7 +105,7 @@ fn blank() -> Screen {
 
 impl Handle {
     pub fn new(source: Source) -> Handle {
-        Handle(Rc::new(RefCell::new(Inner { source, run: Run::None, screen: blank(), clip: String::new(), looked: false })))
+        Handle(Rc::new(RefCell::new(Inner { source, run: Run::None, screen: blank(), clip: String::new(), zoom: 0, looked: false })))
     }
 
     /// Another source, before anything is opened: the backend's real shell in place of a picture's bytes.
@@ -196,6 +229,14 @@ impl Handle {
 
     pub fn set_clip(&self, text: String) {
         self.0.borrow_mut().clip = text;
+    }
+
+    pub fn zoom(&self) -> i32 {
+        self.0.borrow().zoom
+    }
+
+    pub fn set_zoom(&self, n: i32) {
+        self.0.borrow_mut().zoom = n.clamp(-3, 8);
     }
 
     // ------------------------------------------------ the backend

@@ -7,6 +7,8 @@ use mship_liquid::scene::Next;
 pub struct Pace {
     /// something came: input, the daemon, the theme, another size
     woken: bool,
+    /// something may look different, and nothing else is to be done about it (the terminal's output)
+    stirred: bool,
     /// the last scene isn't on the screen yet
     owed: bool,
     /// the renderer's own motion
@@ -24,11 +26,16 @@ pub enum Do {
 
 impl Pace {
     pub fn new() -> Pace {
-        Pace { woken: true, owed: true, flowing: false, next: Next::Now }
+        Pace { woken: true, stirred: false, owed: true, flowing: false, next: Next::Now }
     }
 
     pub fn wake(&mut self) {
         self.woken = true;
+    }
+
+    /// Like [`Pace::wake`], but only when the screen takes a picture: a program that writes without end costs no more than that.
+    pub fn stir(&mut self) {
+        self.stirred = true;
     }
 
     /// The picture on the screen no longer fits (another size or theme): draw even when the scene is the same.
@@ -39,12 +46,12 @@ impl Pace {
     /// Ask the UI for a frame now? `can`: the screen takes a picture (the last one is through). Without it only what came
     /// is passed on, so that the daemon's socket is read while nobody sees us.
     pub fn due(&self, can: bool, now: f64) -> bool {
-        self.woken || can && (self.owed || self.flowing || !matches!(self.next, Next::Idle) && self.left(now) == Some(0.0))
+        self.woken || can && (self.stirred || self.owed || self.flowing || !matches!(self.next, Next::Idle) && self.left(now) == Some(0.0))
     }
 
     /// The UI was asked. `changed`: its scene isn't the last one's.
     pub fn asked(&mut self, can: bool, changed: bool, next: Next, now: f64) -> Do {
-        self.woken = false;
+        (self.woken, self.stirred) = (false, false);
         self.owed |= changed;
         // a time that is over already would never let us sleep
         self.next = if matches!(next, Next::At(t) if t <= now) { Next::Now } else { next };
@@ -57,7 +64,7 @@ impl Pace {
 
     /// The UI was asked and nobody sees the screen: nothing is drawn, whatever was owed. The next scene is a new one.
     pub fn unseen(&mut self, next: Next) -> Do {
-        (self.woken, self.owed, self.flowing) = (false, false, false);
+        (self.woken, self.stirred, self.owed, self.flowing) = (false, false, false, false);
         // without a picture there is no refresh to wait for
         self.next = if next == Next::Now { Next::Idle } else { next };
         Do::Nothing
@@ -132,6 +139,19 @@ mod tests {
         assert_eq!((p.due(false, 2.0), p.sleep(false, 2.0)), (false, None));
         assert!(p.due(true, 3.0));
         assert_eq!(p.asked(true, false, Next::Idle, 3.0), Do::Draw);
+    }
+
+    #[test]
+    fn a_flood_of_output_asks_once_for_each_picture() {
+        let mut p = Pace::new();
+        p.asked(true, true, Next::Idle, 0.0);
+        p.drawn(false);
+        // the last picture isn't through: that wakes us, not the output
+        (0..9).for_each(|_| p.stir());
+        assert_eq!((p.due(false, 0.01), p.sleep(false, 0.01)), (false, None));
+        assert_eq!((p.due(true, 0.02), p.asked(true, true, Next::Idle, 0.02)), (true, Do::Draw));
+        p.drawn(false);
+        assert_eq!(p.sleep(true, 0.02), None);
     }
 
     #[test]

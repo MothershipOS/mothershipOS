@@ -22,6 +22,7 @@ use mship_liquid::theme::{Theme, Watch};
 
 use crate::daemon::Daemon;
 use crate::input::Input;
+use crate::term;
 use crate::ui::{App, Screen, Wall, Wish};
 use outside::Pages;
 use pace::{Do, Pace};
@@ -57,6 +58,8 @@ struct Stage {
     scene: Option<Scene>,
     screen: Screen,
     pages: Pages,
+    /// its shell runs on whatever is on the screen
+    term: term::Handle,
     /// the on-screen keyboard as the UI wants it
     keyboard: bool,
     count: Count,
@@ -76,6 +79,9 @@ impl Stage {
             }
         });
         let theme = theme.unwrap_or_default();
+        let app = App::new(daemon, theme.clone());
+        let term = app.terminal();
+        term.set_source(term::Source::Shell);
         Stage {
             app,
             term,
@@ -177,11 +183,12 @@ impl Stage {
     fn sleep(&mut self, can: bool, more: Option<f64>, fds: &[(BorrowedFd, i16)]) -> Result<Vec<bool>, String> {
         let now = self.now();
         let daemon = self.app.daemon();
-        let left = [self.pace.sleep(can && self.screen.px.0 > 0, now), daemon.due().map(|t| t - now), more.map(|t| t - now)];
+        let left = [self.pace.sleep(can && self.screen.px.0 > 0, now), daemon.due().map(|t| t - now), more.map(|t| t - now), self.term.due()];
         let left = left.into_iter().flatten().reduce(f64::min).map(|t| t.max(0.0));
         let own = [daemon.fd(), self.watch.as_ref().map(Watch::fd)];
         let mut p: Vec<libc::pollfd> = fds.iter().map(|(fd, events)| pollfd(Some(*fd), *events)).collect();
         p.extend(own.map(|fd| pollfd(fd, libc::POLLIN)));
+        p.extend(self.term.poll());
         p.extend(self.pages.fds().map(|fd| pollfd(Some(fd), libc::POLLIN)));
         if can {
             self.say(now, left);
@@ -199,6 +206,9 @@ impl Stage {
             self.app.set_theme(theme.clone());
             self.theme = theme;
             self.pace.spoil();
+        }
+        if (own[2..4].iter().any(ready) || self.term.due() == Some(0.0)) && self.term.ready() {
+            self.pace.stir();
         }
         // one that has no descriptor is looked after whenever we are awake
         if own[4..].iter().any(ready) || self.pages.unwatched() {
