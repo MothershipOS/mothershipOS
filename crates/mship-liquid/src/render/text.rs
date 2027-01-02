@@ -171,13 +171,16 @@ fn ways(old: &[(Dot, f32)], new: &[Dot]) -> Vec<Drop> {
     }
     let mut by_x: Vec<usize> = (0..new.len()).filter(|&i| !to_done[i]).collect();
     by_x.sort_by(|&a, &b| new[a].0.x.total_cmp(&new[b].0.x));
-    const NEAR: f32 = 9.0;
+    const NEAR: f32 = 7.0;
     let mut pairs = vec![];
     for (o, &((p, _), _)) in old.iter().enumerate().filter(|(o, _)| !from_done[*o]) {
         let first = by_x.partition_point(|&i| new[i].0.x < p.x - NEAR);
         for &i in by_x[first..].iter().take_while(|&&i| new[i].0.x <= p.x + NEAR) {
             let d = new[i].0 - p;
-            pairs.push((d.x * d.x + d.y * d.y, o as u32, i as u32));
+            let far = d.x * d.x + d.y * d.y;
+            if far < NEAR * NEAR {
+                pairs.push((far, o as u32, i as u32));
+            }
         }
     }
     pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
