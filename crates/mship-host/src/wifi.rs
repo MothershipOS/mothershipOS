@@ -174,7 +174,8 @@ pub fn best_networks(nmcli: &str, saved: &[String]) -> Vec<WifiNetwork> {
 pub fn connect(ssid: &str, password: &str) -> Result<WifiStatus> {
     require_host()?;
     let saved = status().saved.iter().any(|s| s == ssid);
-    let o = if saved && password.is_empty() {
+    let by_profile = saved && password.is_empty();
+    let o = if by_profile {
         run("nmcli", &["-w", "30", "connection", "up", "id", ssid])
     } else {
         if saved {
@@ -188,11 +189,32 @@ pub fn connect(ssid: &str, password: &str) -> Result<WifiStatus> {
         run("nmcli", &args)
     };
     if !o.ok() {
-        let msg = o.message();
-        let last = msg.lines().last().unwrap_or("connection failed");
-        return fail(last.strip_prefix("Error: ").unwrap_or(last).to_string());
+        // what nmcli made for this attempt would count as saved, with the password that didn't work
+        if !by_profile {
+            run("nmcli", &["connection", "delete", "id", ssid]);
+        }
+        return fail(connect_error(&o.message()));
     }
     Ok(status())
+}
+
+/// Why `nmcli` couldn't connect, as a sentence for the screen (its last line is often only a hint). Pure.
+fn connect_error(output: &str) -> String {
+    if output.contains("Secrets were required") || output.contains("psk: property is invalid") || output.contains("wep-key") {
+        return "Wrong password?".into();
+    }
+    let reason = output.lines().find_map(|l| l.trim().strip_prefix("Error: "));
+    match reason {
+        Some(r) if r.contains("No network with SSID") => "Can't find that network".into(),
+        Some(r) => {
+            let r = r.strip_prefix("Connection activation failed: ").unwrap_or(r);
+            // "(5) IP configuration could not be reserved …"
+            let r = r.split_once(") ").filter(|(n, _)| n.starts_with('(')).map_or(r, |(_, rest)| rest);
+            let r = r.trim().trim_end_matches('.');
+            if r.is_empty() { "Can't connect".into() } else { format!("Can't connect: {r}") }
+        }
+        None => "Can't connect".into(),
+    }
 }
 
 pub fn disconnect() -> Result<WifiStatus> {
@@ -221,6 +243,19 @@ mod tests {
         assert_eq!(nm_split(r"wlp1s0:connected:My\:Net"), ["wlp1s0", "connected", "My:Net"]);
         assert_eq!(nm_split(r"a\\:b"), [r"a\", "b"]);
         assert_eq!(nm_split(":x:"), ["", "x", ""]);
+    }
+
+    #[test]
+    fn a_failed_connect_says_why_in_a_sentence() {
+        let hint = "\nHint: use 'journalctl -xe NM_CONNECTION=0000 + NM_DEVICE=wlan0' to get more details.";
+        let secrets = format!("Error: Connection activation failed: (7) Secrets were required, but not provided.{hint}");
+        assert_eq!(connect_error(&secrets), "Wrong password?");
+        assert_eq!(connect_error("Error: 802-11-wireless-security.psk: property is invalid."), "Wrong password?");
+        assert_eq!(connect_error("Error: No network with SSID 'Home' found."), "Can't find that network");
+        let ip = format!("Error: Connection activation failed: (5) IP configuration could not be reserved.{hint}");
+        assert_eq!(connect_error(&ip), "Can't connect: IP configuration could not be reserved");
+        assert_eq!(connect_error(hint), "Can't connect");
+        assert_eq!(connect_error(""), "Can't connect");
     }
 
     #[test]
