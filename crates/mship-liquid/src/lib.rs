@@ -7,6 +7,7 @@
 //!
 //! - [`theme`]: every colour, size, liquid parameter and timing, from one commented file, reloaded live
 //! - [`scene`]: what the UI emits each frame
+//! - [`series`]: measured values, written and drawn at the same time
 //! - [`font`]: the bitmap font whose pixels become drops
 //! - [`anim`]: springs and easings
 //! - [`render`]: the renderer (Skia, our shaders in it)
@@ -19,4 +20,5 @@ pub mod render;
 #[doc(hidden)]
 pub mod sample;
 pub mod scene;
+pub mod series;
 pub mod theme;
