@@ -18,7 +18,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use mship_liquid::theme::{Terminal, Theme};
 
@@ -30,8 +30,6 @@ use screen::{Place, Screen, View};
 const TERMINFO: &str = "/usr/share/mothership/terminfo";
 /// Every machine reached by ssh knows this one.
 const TERM: &str = "xterm-256color";
-/// A shell that ends sooner than this with an error never was one.
-const STILLBORN: Duration = Duration::from_secs(1);
 
 pub enum Source {
     /// the user's own shell
@@ -88,6 +86,8 @@ struct Inner {
     source: Source,
     run: Run,
     screen: Screen,
+    /// something was written into the shell that runs
+    typed: bool,
     clip: String,
     /// so many sizes larger than the theme's
     zoom: i32,
@@ -105,7 +105,7 @@ fn blank() -> Screen {
 
 impl Handle {
     pub fn new(source: Source) -> Handle {
-        Handle(Rc::new(RefCell::new(Inner { source, run: Run::None, screen: blank(), clip: String::new(), zoom: 0, looked: false })))
+        Handle(Rc::new(RefCell::new(Inner { source, run: Run::None, screen: blank(), typed: false, clip: String::new(), zoom: 0, looked: false })))
     }
 
     /// Another source, before anything is opened: the backend's real shell in place of a picture's bytes.
@@ -118,7 +118,7 @@ impl Handle {
     pub fn open(&self) {
         let i = &mut *self.0.borrow_mut();
         if matches!(i.run, Run::None | Run::Ended(_)) {
-            (i.run, i.screen) = (Run::Soon, blank());
+            (i.run, i.screen, i.typed) = (Run::Soon, blank(), false);
         }
     }
 
@@ -270,7 +270,8 @@ impl Handle {
                 p.write(&replies);
             }
             if let Some(s) = end {
-                let why = (p.age() < STILLBORN && !s.success()).then(|| told(s));
+                // one that nobody typed into: it never was a shell
+                let why = (!i.typed && !s.success()).then(|| told(s));
                 i.run = Run::Ended(why);
                 new = true;
             }
@@ -315,15 +316,16 @@ impl Inner {
     fn type_in(&mut self, b: &[u8]) {
         self.screen.select_none();
         self.screen.to_end();
+        self.typed = true;
         self.write(b);
     }
 }
 
 fn told(s: ExitStatus) -> String {
     match (s.code(), s.signal()) {
-        (Some(c), _) => format!("The shell ended at once, with the error {c}"),
-        (_, Some(n)) => format!("The shell was ended at once, by the signal {n}"),
-        _ => "The shell ended at once".into(),
+        (Some(c), _) => format!("The shell ended, with the error {c}"),
+        (_, Some(n)) => format!("The shell was ended, by the signal {n}"),
+        _ => "The shell ended".into(),
     }
 }
 

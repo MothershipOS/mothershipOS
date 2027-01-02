@@ -1,5 +1,7 @@
 //! Real programs at a real terminal device: only /bin/sh and what every system has.
 
+use std::time::Duration;
+
 use super::*;
 
 const SIZE: Size = Size { cols: 40, rows: 10, cell: (12, 24) };
@@ -108,9 +110,14 @@ fn a_shell_that_can_not_be_is_told_in_words() {
     h.open();
     h.resize(SIZE);
     assert!(h.ended().unwrap().unwrap().starts_with("The shell /nowhere/sh doesn't start: "));
+    // one that was used ends as its last command did: nothing to tell
+    let h = sh("read x; exit 3");
+    h.stroke(&Stroke::key(Key::Enter, Default::default()));
+    turn(&h, 10.0, |h| h.ended().is_some());
+    assert_eq!(h.ended(), Some(None));
     let h = sh("exit 3");
     turn(&h, 10.0, |h| h.ended().is_some());
-    assert_eq!(h.ended().unwrap().unwrap(), "The shell ended at once, with the error 3");
+    assert_eq!(h.ended().unwrap().unwrap(), "The shell ended, with the error 3");
 }
 
 #[test]

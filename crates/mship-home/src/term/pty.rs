@@ -170,11 +170,6 @@ impl Pty {
         }
     }
 
-    /// How long it has been running.
-    pub fn age(&self) -> Duration {
-        self.since.elapsed()
-    }
-
     #[cfg(test)]
     pub fn pid(&self) -> u32 {
         self.child.as_ref().map_or(0, Child::id)
