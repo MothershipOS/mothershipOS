@@ -1477,3 +1477,85 @@ fn the_hardware_page_follows_what_is_changed_elsewhere() {
     r.pass(6.0);
     assert!(!r.says("Sailfish OS"), "{:?}", r.texts());
 }
+
+/// Two quick taps at `p`, beside the sheet that is open; then everything has come to rest.
+fn twice_beside(r: &mut Run, p: Vec2, gap: f64) {
+    assert!(r.sheet());
+    let hit = r.app.hits().iter().rev().find(|h| h.at(p)).map(|h| h.act.clone());
+    assert_eq!(hit, Some(Act::Outside), "{p:?} is not beside the sheet");
+    for _ in 0..2 {
+        r.app.input(Input::Down(p), r.now);
+        r.pass(0.03);
+        r.app.input(Input::Up(p), r.now);
+        r.pass(gap - 0.03);
+    }
+    r.pass(1.0);
+}
+
+#[test]
+fn the_second_of_two_taps_beside_a_sheet_does_nothing_to_what_is_below() {
+    for gap in [0.06, 0.15, 0.25, 0.4] {
+        // the store: nothing is installed
+        let mut r = Run::open(Place::Store);
+        let p = r.at(&Act::Of("install", "debian".into())).center();
+        r.act(Act::Page("address"));
+        r.pass(1.5);
+        twice_beside(&mut r, p, gap);
+        assert_eq!(r.asked_for(|o| matches!(o, Op::StoreInstall { .. })), 0, "{gap}");
+        assert!(!r.sheet());
+
+        // a VM's hardware: no tile moves, no question comes
+        let mut beside = 0;
+        for g in ["internet", "usb", "display"] {
+            let mut r = Run::open(Place::VmHardware("sailfish".into()));
+            let p = r.find(&Act::Of("tile", g.into())).unwrap().rect.center();
+            r.act(Act::Page("phone"));
+            r.pass(1.5);
+            if p.y < r.app.sheet.as_ref().unwrap().at.y {
+                beside += 1;
+                twice_beside(&mut r, p, gap);
+                assert_eq!(r.asked_for(|o| matches!(o, Op::HandoverAssign { .. })), 0, "{g} {gap}");
+                assert!(!r.sheet());
+            }
+        }
+        assert!(beside > 1);
+
+        // the home screen: nothing starts, shows or opens
+        let mut r = Run::new("3");
+        let pill = |h: &&Hit| matches!(h.act, Act::Start(_) | Act::Show(_) | Act::Wake(_));
+        let (act, p) = r.app.hits().iter().filter(pill).map(|h| (h.act.clone(), h.rect.center())).min_by(|a, b| a.1.y.total_cmp(&b.1.y)).unwrap();
+        r.power();
+        let sent = |r: &Run| r.asked_for(|o| matches!(o, Op::VmStart { .. } | Op::VmShow { .. } | Op::VmWake { .. }));
+        twice_beside(&mut r, p, gap);
+        assert_eq!(sent(&r), 0, "{gap}");
+        assert!(!r.app.inside());
+        // it isn't deaf: a tap that is meant counts
+        assert_eq!(r.find(&act).map(|h| h.rect.center()), Some(p));
+        r.touch_at(p);
+        assert_eq!(sent(&r), 1);
+    }
+}
+
+#[test]
+fn a_sheet_held_while_the_screen_goes_dark_is_let_go() {
+    for (by, stays) in [(60.0, true), (4000.0, false)] {
+        let mut r = Run::vm("3", "pixelos");
+        let at = r.app.sheet.as_ref().unwrap().at;
+        let p = vec2(at.center().x, at.y + 10.0);
+        r.app.input(Input::Down(p), r.now);
+        for i in 1..=6 {
+            r.pass(0.02);
+            r.app.input(Input::Move(p + vec2(0.0, i as f32 * by / 6.0)), r.now);
+        }
+        r.pass(0.3);
+        r.app.model.seen = false;
+        r.now += 1.0;
+        assert!(r.frame().scene.is_none());
+        r.app.model.seen = true;
+        r.pass(2.0);
+        assert_eq!(r.sheet(), stays);
+        // it stands, or it is gone: not half way, held by nobody
+        assert!(r.app.sheet.as_ref().is_none_or(|s| s.up()), "stuck");
+        assert_eq!(r.app.sheet.is_some(), stays);
+    }
+}

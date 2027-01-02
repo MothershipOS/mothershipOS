@@ -239,6 +239,8 @@ pub struct App {
     holds: Vec<Act>,
     /// when the last finger went up
     lifted: f64,
+    /// when a tap beside a sheet closed it
+    beside: f64,
     touch: Touch,
     hits: Vec<Hit>,
     finger: Option<Finger>,
@@ -261,6 +263,8 @@ pub struct App {
 struct Below {
     items: Vec<Item>,
     hits: Vec<Hit>,
+    sures: Vec<Act>,
+    holds: Vec<Act>,
     /// the screen, and the page it is; None: the home screen
     of: (Screen, Option<usize>),
 }
@@ -310,6 +314,7 @@ impl App {
             sures: vec![],
             holds: vec![],
             lifted: f64::MIN,
+            beside: f64::MIN,
             touch: Touch::default(),
             hits: vec![],
             finger: None,
@@ -500,6 +505,15 @@ impl App {
         still.is_none_or(|t| now >= t.max(self.lifted) + SURE_S)
     }
 
+    /// What is below a sheet that goes takes no tap yet, nor right after one beside the sheet: that may be the second of two.
+    fn early(&self, now: f64) -> bool {
+        match &self.sheet {
+            Some(s) if !s.closing => false,
+            Some(s) if s.below.is_none() => true,
+            _ => now < self.beside + SURE_S,
+        }
+    }
+
     fn down(&mut self, p: Vec2, now: f64) {
         self.touch.at = p;
         if self.sheet.as_ref().is_some_and(|s| s.flies(p)) {
@@ -507,7 +521,9 @@ impl App {
             return;
         }
         let caught = self.scroll().hold();
-        let hit = self.hits.iter().rev().find(|h| h.at(p)).cloned();
+        let early = self.early(now);
+        // (it can still be scrolled)
+        let hit = self.hits.iter().rev().find(|h| h.at(p)).filter(|h| !early || h.act == Act::Toast).cloned();
         // perhaps the second of the taps that opened the question: it is no answer, and not kept for later
         if hit.as_ref().is_some_and(|h| !self.sure(&h.act, now)) {
             self.finger = Some(Finger { start: p, last: p, since: now, hit: None, mode: Mode::Done, track: [(now, p)].into() });
@@ -806,7 +822,10 @@ impl App {
     pub fn act(&mut self, a: Act, now: f64) {
         match a {
             Act::Nothing => {}
-            Act::Outside => self.close_sheet(),
+            Act::Outside => {
+                self.beside = now;
+                self.close_sheet();
+            }
             Act::Toast => {
                 if let Some(t) = &mut self.toast {
                     t.leave();
@@ -1159,8 +1178,9 @@ impl App {
         self.learn(now);
         self.subscribe();
         if !self.model.seen && !self.owed {
-            if self.finger.take().is_some_and(|f| f.mode == Mode::Raw) {
-                self.finger_to(Input::Cancel, now);
+            // what it held goes its way: nobody tells when this finger leaves
+            if let Some(f) = self.finger.take() {
+                self.let_go(&f, Vec2::default(), now);
             }
             self.home.unask();
             self.keyboard.cancel();
@@ -1238,12 +1258,14 @@ impl App {
             }
             // kept with everything else: a curve stands still there
             o.mingle();
-            self.below = Some(Below { items: o.items, hits: o.hits, of: (screen, first) });
+            self.below = Some(Below { items: o.items, hits: o.hits, sures: o.sures, holds: o.holds, of: (screen, first) });
         }
         if let Some(b) = &self.below {
             out.items.extend(b.items.iter().cloned());
             if top == first {
                 out.hits.extend(b.hits.iter().cloned());
+                out.sures.extend(b.sures.iter().cloned());
+                out.holds.extend(b.holds.iter().cloned());
             }
         } else if first.is_none() {
             let aside = aside(&self.pages, 0);
