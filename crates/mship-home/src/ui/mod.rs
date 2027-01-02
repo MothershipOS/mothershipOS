@@ -41,11 +41,12 @@ use serde_json::Value;
 
 use crate::daemon::{Daemon, Incoming, Ticket};
 use crate::input::{Input, Key};
+use crate::keep::Keep;
 use crate::model::{Feed, Model, State, blocked, way_back};
 use crate::term;
 use home::Home;
 pub use keyboard::Kind;
-use keyboard::Keyboard;
+use keyboard::{Keyboard, Lang};
 use kit::{Act, Cx, Fx, Hit, Out, Press};
 use layout::Metrics;
 use page::{Full, Page};
@@ -182,7 +183,14 @@ impl Finger {
 
 pub struct App {
     daemon: Box<dyn Daemon>,
+    /// the theme in use: its `layout.width_dp` is the chosen size's
     theme: Theme,
+    /// the width the theme itself says
+    theme_wide: f32,
+    /// the UI's own choices
+    keep: Keep,
+    /// the keyboard's language as last kept
+    kept_lang: Lang,
     feed: Feed,
     model: Model,
     /// the feed changed
@@ -252,9 +260,13 @@ macro_rules! cx {
 impl App {
     pub fn new(daemon: Box<dyn Daemon>, theme: Theme) -> App {
         let metrics = Metrics::new(Screen { px: (1080, 2160), top_inset_px: 0 }, &theme);
+        let keyboard = Keyboard::new();
         App {
             daemon,
+            theme_wide: theme.layout.width_dp,
             theme,
+            keep: Keep::default(),
+            kept_lang: keyboard.lang(),
             feed: Feed::default(),
             model: Model { seen: true, ..Model::default() },
             dirty: false,
@@ -266,7 +278,7 @@ impl App {
             sheet: None,
             serial: 0,
             topics: vec![],
-            keyboard: Keyboard::new(),
+            keyboard,
             fresh: false,
             secret: false,
             below: None,
@@ -286,8 +298,33 @@ impl App {
     }
 
     pub fn set_theme(&mut self, theme: Theme) {
-        self.below = None;
+        self.theme_wide = theme.layout.width_dp;
         self.theme = theme;
+        self.resize();
+    }
+
+    /// The choices kept from before, and where the next ones go. Without this nothing is kept.
+    pub fn set_keep(&mut self, keep: Keep) {
+        let langs = keep.langs();
+        self.keyboard.set_langs(&langs);
+        if let Some(l) = keep.lang() {
+            self.keyboard.set_lang(l);
+        }
+        self.kept_lang = self.keyboard.lang();
+        self.model.size = keep.size();
+        self.keep = keep;
+        self.resize();
+    }
+
+    /// The screen's width in dp as it is drawn: what a backend has to convert a finger's place with.
+    pub fn width_dp(&self) -> f32 {
+        self.theme.layout.width_dp
+    }
+
+    /// The chosen size on the theme's width; what was drawn for the old one is gone.
+    fn resize(&mut self) {
+        self.theme.layout.width_dp = self.keep.size().width_dp(self.theme_wide);
+        self.below = None;
     }
 
     pub fn daemon(&self) -> &dyn Daemon {
@@ -783,6 +820,11 @@ impl App {
         if fx.clock {
             self.request(Op::RegionStatus, Ask::Region);
         }
+        if let Some(size) = fx.size {
+            self.keep.set_size(size);
+            self.model.size = size;
+            self.resize();
+        }
         if let Some(r) = fx.sample.and_then(|want| self.daemon.sample(want)) {
             let r = serde_json::to_value(r).map_err(|e| e.to_string());
             self.answer(Ask::Page(serial, "sample"), r, now);
@@ -951,6 +993,7 @@ impl App {
         if std::mem::take(&mut self.dirty) {
             let seen = self.model.seen;
             self.model = self.feed.model();
+            self.model.size = self.keep.size();
             if self.model.seen != seen {
                 self.daemon.seen(self.model.seen);
                 self.minute = None;
@@ -999,6 +1042,10 @@ impl App {
         self.tick(now, &mut out);
         if !self.inside() {
             self.hush();
+        }
+        if self.keyboard.lang() != self.kept_lang {
+            self.kept_lang = self.keyboard.lang();
+            self.keep.set_lang(self.kept_lang);
         }
         let (keys, next) = self.keyboard.tick(now);
         keys.into_iter().for_each(|i| self.take(i, now));

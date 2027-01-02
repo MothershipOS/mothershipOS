@@ -70,6 +70,8 @@ pub fn options(a: &Args) -> Options {
         size: a.size.unwrap_or((432, 864)),
         inset: a.inset.unwrap_or_else(|| if phone { cutout() } else { 0 }),
         timeout: phone,
+        // a simulation keeps nothing
+        keep: phone.then(crate::keep::place).flatten(),
     }
 }
 
@@ -105,6 +107,7 @@ mod tests {
     fn the_phone_follows_the_users_theme_and_a_simulation_none() {
         assert_eq!(options(&args("").unwrap()).theme, Some(THEME.into()));
         let sim = options(&args("--sim").unwrap());
+        assert_eq!(sim.keep, None);
         assert_eq!((sim.theme, sim.inset, sim.size), (None, 0, (432, 864)));
         assert_eq!(options(&args("--sim --theme a.toml --inset 60").unwrap()).theme, Some("a.toml".into()));
     }

@@ -269,10 +269,13 @@ pub fn choice(cx: &Cx, out: &mut Out, r: Rect, words: &[(&str, Act)], k: f32) {
     let w = (r.w - 8.0) / words.len().max(1) as f32;
     let drop = rect(r.x + 4.0 + w * k, r.y + 4.0, w, r.h - 8.0);
     out.glass(drop, drop.h / 2.0, t.text.normal.alpha(0.16), t.glass.button, None);
+    // all words in one size: smaller where the widest would run into its neighbours
+    let widest = words.iter().map(|(word, _)| Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot).size.x).fold(1.0, f32::max);
+    let dot = t.text.body_dot * ((w - 6.0) / widest).min(1.0);
     for (i, (word, act)) in words.iter().enumerate() {
         let cell = rect(r.x + 4.0 + w * i as f32, r.y, w, r.h);
         let near = (1.0 - (k - i as f32).abs()).clamp(0.0, 1.0);
-        let l = Line::new(&cx.m, word, Vec2::default(), Face::Bold, t.text.body_dot);
+        let l = Line::new(&cx.m, word, Vec2::default(), Face::Bold, dot);
         let c = cell.center();
         out.line("choice", word, &Line { pos: vec2(c.x - l.size.x / 2.0, c.y - l.size.y / 2.0), ..l }, Ink { glow: t.text.glow * near, ..cx.ink(t.text.normal.mix(t.icon.symbol_on, near)) });
         let tall = r.h.max(t.layout.touch_min);

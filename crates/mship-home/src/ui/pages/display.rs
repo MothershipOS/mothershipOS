@@ -1,7 +1,8 @@
-//! The screen: how bright, when it goes off, what the phone does then.
+//! The screen: how bright, how large everything on it, when it goes off, what the phone does then.
 //!
 //! Brightness is topic `host` (always subscribed); the rest is `power.status`, asked every few seconds while the page is seen.
-//! The old shell's "interface scale" has no place here: how large things are is the theme's `layout.width_dp`.
+//! The size of text and buttons is the UI's own choice ([`crate::keep`]): it takes the place of the old shell's "interface
+//! scale" and needs nobody.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +12,7 @@ use mship_liquid::geom::{Rect, rect, vec2};
 use mship_liquid::scene::{Face, Ink};
 use serde_json::Value;
 
+use crate::keep::Size;
 use crate::ui::cards::{GAP, Moves, Row, Tail, busy, card, choice, hair, heading, para, row, rows, slider};
 use crate::ui::kit::{Act, Cx, Fx, Out, Tone, button};
 use crate::ui::layout::Line;
@@ -196,6 +198,16 @@ impl Display {
         h + GAP
     }
 
+    /// The UI's own: how large it draws everything.
+    fn size(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
+        let head = heading(cx, out, at, "Size of text and buttons");
+        let options = Size::ALL.map(|s| (s.name(), Act::Of("size", s.name().into())));
+        let chosen = Size::ALL.iter().position(|&s| s == cx.model.size).unwrap_or(1);
+        let k = self.moves.to(cx, out, "size", chosen as f32);
+        choice(cx, out, rect(at.x, at.y + head, at.w, 48.0), &options, k);
+        head + 48.0 + GAP
+    }
+
     fn timeout(&mut self, cx: &Cx, out: &mut Out, at: Rect) -> f32 {
         const TITLE: &str = "Turn the screen off after";
         if let Some(why) = self.dead(cx) {
@@ -315,6 +327,7 @@ impl Page for Display {
         self.light.learn(cx);
         let mut y = at.y;
         y += self.brightness(cx, out, at);
+        y += self.size(cx, out, Rect { y, ..at });
         y += self.timeout(cx, out, Rect { y, ..at });
         y += self.off_now(cx, out, Rect { y, ..at });
         y += self.then(cx, out, Rect { y, ..at });
@@ -323,6 +336,10 @@ impl Page for Display {
     }
 
     fn act(&mut self, cx: &Cx, a: &Act, fx: &mut Fx) {
+        if let Act::Of("size", name) = a {
+            fx.size = Size::named(name);
+            return;
+        }
         if !cx.model.connected {
             return;
         }
@@ -446,6 +463,8 @@ pub fn shots() -> Vec<Shot> {
     let shot = |name| Shot::new(name, Place::Display);
     vec![
         shot("page-display"),
+        shot("page-display-large").then(1.5, Do::Tap(Act::Of("size", "large".into()))),
+        shot("page-display-small").then(1.5, Do::Tap(Act::Of("size", "small".into()))),
         shot("page-display-lower").then(1.5, lower()),
         shot("page-display-bare").sim(Sim::new("bare")).then(1.5, lower()),
         shot("page-display-down").sim(Sim::new("down")),
@@ -460,6 +479,9 @@ mod tests {
 
     use super::*;
     use crate::input::Input;
+    use crate::keep::Keep;
+    use crate::ui::keyboard::Lang;
+    use mship_liquid::theme::Theme;
     use crate::sim::Sim;
     use crate::ui::Ask;
     use crate::ui::tests::{NIO, Run, targets};
@@ -673,6 +695,67 @@ mod tests {
         r.tap(Act::Back);
         r.pass(6.0);
         assert!(r.place().is_none() && r.app.toast.is_none());
+    }
+
+    fn size(s: &str) -> Act {
+        Act::Of("size", s.into())
+    }
+
+    #[test]
+    fn the_size_of_text_and_buttons_changes_at_once_with_or_without_mothershipd() {
+        for scene in ["3", "down"] {
+            let mut r = open(scene);
+            for (name, wide) in [("large", 350.0), ("small", 430.0), ("normal", 393.0)] {
+                r.tap(size(name));
+                r.pass(1.0);
+                assert_eq!(r.app.width_dp().round(), wide, "{scene}: {name}");
+                targets(&r, name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_that_changes_keeps_the_chosen_size() {
+        let mut r = open("3");
+        r.tap(size("large"));
+        r.pass(1.0);
+        let mut theme = Theme::default();
+        theme.layout.width_dp = 786.0;
+        r.app.set_theme(theme);
+        r.pass(1.0);
+        assert_eq!(r.app.width_dp().round(), 700.0);
+    }
+
+    #[test]
+    fn the_keyboards_language_is_there_after_a_restart() {
+        let file = std::env::temp_dir().join(format!("mship-display-lang-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut r = open("3");
+        r.app.set_keep(Keep::open(Some(file.clone())));
+        r.pass(0.5);
+        assert!(!file.exists(), "nothing was chosen");
+        r.app.keyboard.set_lang(Lang::German);
+        r.app.dirty = true;
+        r.pass(0.5);
+        let mut r = open("3");
+        r.app.set_keep(Keep::open(Some(file.clone())));
+        assert_eq!(r.app.keyboard.lang(), Lang::German);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_size_chosen_is_there_after_a_restart() {
+        let file = std::env::temp_dir().join(format!("mship-display-size-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut r = open("3");
+        r.app.set_keep(Keep::open(Some(file.clone())));
+        r.tap(size("large"));
+        r.pass(1.0);
+        let mut r = open("3");
+        r.app.set_keep(Keep::open(Some(file.clone())));
+        r.pass(1.0);
+        assert_eq!(r.app.width_dp().round(), 350.0);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

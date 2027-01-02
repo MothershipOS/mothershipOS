@@ -12,6 +12,7 @@ use super::layout::{Line, Metrics, height};
 use super::page::Page;
 use super::place::Place;
 use crate::icons;
+use crate::keep::Size;
 use crate::model::Model;
 use crate::sample::Want;
 
@@ -301,6 +302,8 @@ pub struct Fx {
     pub down: Vec<Act>,
     /// the clock's form (12 or 24 h) was changed
     pub clock: bool,
+    /// how large everything is to be drawn from now on, and after a restart
+    pub size: Option<Size>,
     /// read the phone ([`crate::sample`]); the answer is named "sample". Only from a page's `tick`: asked again from the answer, it
     /// would never end.
     pub sample: Option<Want>,

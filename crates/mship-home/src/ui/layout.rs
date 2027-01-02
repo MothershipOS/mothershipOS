@@ -165,9 +165,10 @@ pub fn pill(m: &Metrics, t: &Theme, r: Rect, name: &str, (state, mark): (&str, f
     let icon = rect(r.x + pad, r.y + pad, l.icon_size, l.icon_size);
     let left = icon.right() + GAP;
     let wide = name_width(t);
-    // all names in one size; one that two lines can't hold gets a smaller one, so that it can be told from its likes
+    // all names in one size; one that two lines can't hold, or with a word that would be cut apart, gets a smaller one
     let at = vec2(left, 0.0);
-    let (dot, max) = if lines(m, name, at, Face::Bold, x.name_dot, wide, 9).len() <= 2 { (x.name_dot, 2) } else { (x.body_dot, 3) };
+    let whole = name.split_whitespace().all(|w| measure(w, Face::Bold, x.name_dot, m.scale).x <= wide);
+    let (dot, max) = if whole && lines(m, name, at, Face::Bold, x.name_dot, wide, 9).len() <= 2 { (x.name_dot, 2) } else { (x.body_dot, 3) };
     let name = lines(m, name, at, Face::Bold, dot, wide, max);
     let state = {
         let wide = wide - mark;
@@ -257,6 +258,19 @@ mod tests {
     fn clear(r: Rect, c: Rect) -> bool {
         let p = vec2(c.center().x.clamp(r.x, r.right()), c.center().y.clamp(r.y, r.bottom()));
         (p - c.center()).len() >= c.w / 2.0
+    }
+
+    #[test]
+    fn a_name_is_not_cut_inside_a_word_at_large_text() {
+        let mut t = Theme::default();
+        t.layout.width_dp = crate::keep::Size::Large.width_dp(t.layout.width_dp);
+        let m = Metrics::new(SCREENS[0], &t);
+        for name in ["PixelOS", "Sailfish OS", "Ubuntu"] {
+            let r = rect(t.layout.margin, 0.0, m.size.x - 2.0 * t.layout.margin, t.layout.pill_height);
+            let p = pill(&m, &t, r, name, ("running", 0.0), (1.0, 1.0));
+            let shown: Vec<&str> = p.name.iter().flat_map(|l| l.text.split_whitespace()).collect();
+            assert_eq!(shown, name.split_whitespace().collect::<Vec<_>>(), "{name}");
+        }
     }
 
     #[test]

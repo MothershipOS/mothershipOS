@@ -9,6 +9,8 @@ use mship_liquid::scene::Image;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::keep::Size;
+
 /// where the VMs' folders are
 pub const VMS: &str = "/var/lib/mothership/vms";
 
@@ -33,6 +35,8 @@ pub struct Model {
     pub shop: Option<StoreList>,
     /// whether anybody sees this screen: the host has the display and it is on
     pub seen: bool,
+    /// how large the UI draws everything: its own choice, not mothershipd's
+    pub size: Size,
 
     // the topics as mothershipd sends them, None: not yet
     pub host: Option<HostStatus>,
@@ -340,6 +344,7 @@ impl Feed {
             handles: self.handles.clone(),
             handover: self.handover.clone(),
             cpu: self.cpu.clone(),
+            size: Size::default(),
         }
     }
 }

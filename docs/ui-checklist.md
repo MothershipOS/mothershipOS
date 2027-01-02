@@ -143,7 +143,7 @@ Sources are files of `crates/mship-shell/src` unless a path is given (`file:line
 ## Display
 
 - [x] Brightness slider with `N %` | `brightness.set percent=1..100` (step 1, sent at most every 120 ms while dragged); starts at `host.brightness`, else 50 | settings.rs:1046 | mothershipOS's own level. BUG: no `%` text until dragged; not updated while open; done: ui/pages/display.rs
-- [ ] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - | settings.rs:1069 | error is a toast; gone at the next start. BUG: always shows 2×, whatever the scale is; not built: replaced by `layout.width_dp` in crates/mship-liquid/theme.toml
+- [x] Interface scale `mothershipOS (VMs always run 1:1)`: 1.5×, 2× (default), 2.5×, 3× | - | settings.rs:1069 | error is a toast; gone at the next start. BUG: always shows 2×, whatever the scale is; done: ui/pages/display.rs and src/keep.rs: "Size of text and buttons" small / normal / large, kept over a restart
 - [x] Says: the power key turns the screen off and on; hold it for the power menu | - | settings.rs:1080 | done: ui/pages/display.rs
 - [x] Turn screen off after: 15 seconds, 30 seconds, 1 minute, 2 minutes, 5 minutes, Never | `power.set key="screen_timeout" value="15"/"30"/"60"/"120"/"300"/"0"` | settings.rs:1020,1104 | BUG: another value shows as 1 minute; done: ui/pages/display.rs, an unlisted value is shown as it is
 - [x] "Sleep when the screen is off" `when every VM agrees (Power votes)` | `power.set key="sleep" value="on"/"off"` | settings.rs:1083 | done: ui/pages/display.rs

@@ -23,6 +23,7 @@ use mship_liquid::theme::{Theme, Watch};
 
 use crate::daemon::Daemon;
 use crate::input::Input;
+use crate::keep::Keep;
 use crate::term;
 use crate::ui::{App, Screen, Wall};
 use pace::{Do, Pace};
@@ -36,6 +37,8 @@ pub struct Options {
     pub inset: u32,
     /// the panel goes off when nobody touches it (Display's setting)
     pub timeout: bool,
+    /// the file of the UI's own choices; None: nothing is kept
+    pub keep: Option<PathBuf>,
 }
 
 /// Counted for the log (`MSHIP_LOG=debug`): at rest nothing of it grows.
@@ -77,8 +80,11 @@ impl Stage {
                 None
             }
         });
-        let theme = theme.unwrap_or_default();
-        let app = App::new(daemon, theme.clone());
+        let mut theme = theme.unwrap_or_default();
+        let mut app = App::new(daemon, theme.clone());
+        app.set_keep(Keep::open(o.keep.clone()));
+        // the chosen size: fingers are converted with the width that is drawn
+        theme.layout.width_dp = app.width_dp();
         let term = app.terminal();
         term.set_source(term::Source::Shell);
         Stage {
@@ -148,6 +154,7 @@ impl Stage {
         let (seen, changed) = (f.scene.is_some(), self.scene != f.scene);
         // None while nobody sees the screen: what comes after it is new, so the first picture on the way back is the right one
         self.scene = f.scene;
+        self.theme.layout.width_dp = self.app.width_dp();
         if seen { self.pace.asked(can, changed, f.next, now) } else { self.pace.unseen(f.next) }
     }
 
@@ -208,6 +215,7 @@ impl Stage {
         {
             self.app.set_theme(theme.clone());
             self.theme = theme;
+            self.theme.layout.width_dp = self.app.width_dp();
             self.pace.spoil();
         }
         if (own[2..].iter().any(ready) || self.term.due() == Some(0.0)) && self.term.ready() {
@@ -304,7 +312,7 @@ mod tests {
 
     #[test]
     fn a_terminal_is_read_in_the_event_loop_and_costs_nothing_at_rest_or_unseen() {
-        let o = Options { theme: None, size: (1080, 2160), inset: 0, timeout: false };
+        let o = Options { theme: None, size: (1080, 2160), inset: 0, timeout: false, keep: None };
         let mut stage = Stage::new(Box::new(Sim::new("3")), &o);
         stage.term.set_source(term::Source::Command(Box::new(|| {
             let mut c = Command::new("/bin/sh");
