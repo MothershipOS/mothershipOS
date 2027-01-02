@@ -41,7 +41,7 @@ static SYMBOL_DATA: &[(&str, &[u8])] = &svgs!(
     "eye-off", "key", "copy", "paste", "refresh", "download", "pin", "camera", "speaker", "earpiece", "headset", "mic", "cellular", "nfc",
     "usb", "internet", "buttons", "monitor", "touch", "fingerprint", "temperature", "cpu", "gpu", "video", "disk", "network", "phone",
     "computer", "keyboard", "hidden", "calendar", "charger", "fan-cool", "balanced", "fast", "undo", "chevron-down", "chevron-up", "minus",
-    "scan", "link", "unlink", "user", "dot",
+    "scan", "link", "unlink", "user", "dot", "shift", "shift-lock", "backspace", "enter",
 );
 
 /// Every name [`symbol`] knows ("dot" is what an unknown one gets).
@@ -52,7 +52,7 @@ pub const SYMBOLS: &[&str] = &[
     "eye-off", "key", "copy", "paste", "refresh", "download", "pin", "camera", "speaker", "earpiece", "headset", "mic", "cellular", "nfc",
     "usb", "internet", "buttons", "monitor", "touch", "fingerprint", "temperature", "cpu", "gpu", "video", "disk", "network", "phone",
     "computer", "keyboard", "hidden", "calendar", "charger", "fan-cool", "balanced", "fast", "undo", "chevron-down", "chevron-up", "minus",
-    "scan", "link", "unlink", "user",
+    "scan", "link", "unlink", "user", "shift", "shift-lock", "backspace", "enter",
 ];
 
 static SYMBOL_IMAGES: LazyLock<HashMap<&'static str, Image>> =
